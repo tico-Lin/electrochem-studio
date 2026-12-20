@@ -1,0 +1,182 @@
+import React from "react";
+import {
+  Contrast,
+  Download,
+  FileUp,
+  FlaskConical,
+  Globe,
+  Palette,
+  PanelLeft,
+  PanelRight,
+  Sliders,
+  Sparkles,
+} from "lucide-react";
+import { LOCALES, SUPPORTED_LOCALES, useI18n, type LocaleId } from "../i18n";
+import { useTheme, type ThemeMode } from "../theme";
+
+interface TopRibbonProps {
+  onImport: () => void;
+  onOpenWizard: () => void;
+  onLoadDemo: () => void;
+  onOpenExport: () => void;
+  onOpenThemeStudio: () => void;
+  leftOpen: boolean;
+  rightOpen: boolean;
+  onToggleLeft: () => void;
+  onToggleRight: () => void;
+  hasActiveDataset: boolean;
+}
+
+export const TopRibbon: React.FC<TopRibbonProps> = ({
+  onImport,
+  onOpenWizard,
+  onLoadDemo,
+  onOpenExport,
+  onOpenThemeStudio,
+  leftOpen,
+  rightOpen,
+  onToggleLeft,
+  onToggleRight,
+  hasActiveDataset,
+}) => {
+  const { locale, setLocale, t } = useI18n();
+  const { mode, setMode, toggleHybridCanvasInvert } = useTheme();
+
+  return (
+    <header
+      className="ec-panel flex items-center justify-between gap-2 border-b px-3 py-1.5 select-none shrink-0"
+      style={{ minHeight: 44 }}
+    >
+      {/* Left: Brand & Panel Toggles */}
+      <div className="flex items-center gap-2 min-w-0">
+        <button
+          type="button"
+          onClick={onToggleLeft}
+          className="ec-btn hidden md:inline-flex !p-1.5"
+          title={t("explorer.title")}
+          aria-pressed={leftOpen}
+        >
+          <PanelLeft size={15} />
+        </button>
+
+        <div className="flex items-center gap-1.5 min-w-0">
+          <div
+            className="flex items-center justify-center rounded-md shrink-0"
+            style={{
+              width: 26,
+              height: 26,
+              backgroundColor: "var(--ec-accent)",
+              color: "var(--ec-accent-fg)",
+            }}
+          >
+            <FlaskConical size={15} />
+          </div>
+          <div className="leading-tight truncate">
+            <div className="text-xs font-bold tracking-tight truncate">{t("app.title")}</div>
+            <div
+              className="text-[10px] hidden lg:block truncate"
+              style={{ color: "var(--ec-text-muted)" }}
+            >
+              {t("app.subtitle")}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Center: Primary Actions */}
+      <div className="flex items-center gap-1.5 overflow-x-auto">
+        <button type="button" onClick={onImport} className="ec-btn ec-btn-primary">
+          <FileUp size={14} />
+          <span className="hidden sm:inline">{t("ribbon.import")}</span>
+        </button>
+        <button type="button" onClick={onOpenWizard} className="ec-btn">
+          <Sliders size={14} />
+          <span className="hidden xl:inline">{t("ribbon.wizard")}</span>
+        </button>
+        <button type="button" onClick={onLoadDemo} className="ec-btn">
+          <Sparkles size={14} />
+          <span className="hidden lg:inline">{t("ribbon.demo")}</span>
+        </button>
+        <button
+          type="button"
+          onClick={onOpenExport}
+          disabled={!hasActiveDataset}
+          className="ec-btn disabled:opacity-40"
+        >
+          <Download size={14} />
+          <span className="hidden sm:inline">{t("ribbon.export")}</span>
+        </button>
+      </div>
+
+      {/* Right: Language & 4-Mode Theme Controls */}
+      <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1">
+          <Globe size={13} style={{ color: "var(--ec-text-muted)" }} className="hidden sm:block" />
+          <select
+            aria-label={t("ribbon.language")}
+            value={locale}
+            onChange={(e) => setLocale(e.target.value as LocaleId)}
+            className="ec-input !py-1 !text-xs"
+          >
+            {SUPPORTED_LOCALES.map((loc) => (
+              <option key={loc} value={loc}>
+                {LOCALES[loc].label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <Palette size={13} style={{ color: "var(--ec-text-muted)" }} className="hidden sm:block" />
+          <select
+            aria-label={t("ribbon.theme")}
+            value={mode}
+            onChange={(e) => {
+              const next = e.target.value as ThemeMode;
+              setMode(next);
+              if (next === "custom") onOpenThemeStudio();
+            }}
+            className="ec-input !py-1 !text-xs max-w-[130px]"
+          >
+            <option value="pure-black">{t("theme.pureBlack")}</option>
+            <option value="pure-white">{t("theme.pureWhite")}</option>
+            <option value="hybrid">{t("theme.hybrid")}</option>
+            <option value="custom">{t("theme.custom")}</option>
+          </select>
+        </div>
+
+        {mode === "hybrid" && (
+          <button
+            type="button"
+            onClick={toggleHybridCanvasInvert}
+            className="ec-btn !p-1.5"
+            title={t("ribbon.invertCanvas")}
+          >
+            <Contrast size={14} />
+          </button>
+        )}
+
+        {mode === "custom" && (
+          <button
+            type="button"
+            onClick={onOpenThemeStudio}
+            className="ec-btn !p-1.5"
+            title={t("theme.studioTitle")}
+          >
+            <Palette size={14} />
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onToggleRight}
+          className="ec-btn hidden md:inline-flex !p-1.5"
+          title={t("inspector.title")}
+          aria-pressed={rightOpen}
+        >
+          <PanelRight size={15} />
+        </button>
+      </div>
+    </header>
+  );
+};

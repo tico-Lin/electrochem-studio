@@ -1,0 +1,103 @@
+@import "tailwindcss";
+@import "uplot/dist/uPlot.min.css";
+
+:root {
+  --ec-font-sans: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  --ec-bg: #090b0f;
+  --ec-surface: #11141b;
+  --ec-surface-elevated: #191e28;
+  --ec-border: #272e3d;
+  --ec-text: #f1f5f9;
+  --ec-text-muted: #94a3b8;
+  --ec-accent: #38bdf8;
+  --ec-accent-fg: #090b0f;
+  --ec-plot-bg: #ffffff;
+  --ec-plot-text: #111827;
+  --ec-plot-axis: #0f172a;
+  --ec-plot-grid: #e2e8f0;
+  --ec-trace-0: #1f57a4;
+  --ec-trace-1: #dc2626;
+  --ec-trace-2: #0d9488;
+  --ec-trace-3: #d97706;
+  --ec-trace-4: #7c3aed;
+  --ec-trace-5: #059669;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: var(--ec-font-sans);
+  background-color: var(--ec-bg);
+  color: var(--ec-text);
+  -webkit-font-smoothing: antialiased;
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.ec-panel {
+  background-color: var(--ec-surface);
+  border-color: var(--ec-border);
+  color: var(--ec-text);
+}
+
+.ec-panel-elevated {
+  background-color: var(--ec-surface-elevated);
+  border-color: var(--ec-border);
+  color: var(--ec-text);
+}
+
+.ec-input {
+  background-color: var(--ec-bg);
+  border: 1px solid var(--ec-border);
+  color: var(--ec-text);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.ec-input:focus {
+  outline: 1px solid var(--ec-accent);
+  border-color: var(--ec-accent);
+}
+
+.ec-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  border: 1px solid var(--ec-border);
+  background-color: var(--ec-surface-elevated);
+  color: var(--ec-text);
+  transition: opacity 120ms ease, border-color 120ms ease;
+}
+
+.ec-btn:hover {
+  border-color: var(--ec-accent);
+}
+
+.ec-btn-primary {
+  background-color: var(--ec-accent);
+  color: var(--ec-accent-fg);
+  border-color: var(--ec-accent);
+  font-weight: 600;
+}
+
+.ec-btn-primary:hover {
+  opacity: 0.92;
+}
+
+/* Synchronized uPlot legend styling */
+.uplot .u-legend {
+  font-size: 11px;
+  color: var(--ec-plot-text);
+}

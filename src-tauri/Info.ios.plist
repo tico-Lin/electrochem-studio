@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>UISupportsDocumentBrowser</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Electrochemistry Measurement Data</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.electrochemstudio.mpr</string>
+                <string>com.electrochemstudio.mpt</string>
+                <string>com.electrochemstudio.hdf5</string>
+                <string>public.comma-separated-values-text</string>
+                <string>public.tab-separated-values-text</string>
+                <string>public.plain-text</string>
+                <string>public.data</string>
+            </array>
+        </dict>
+    </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.electrochemstudio.mpr</string>
+            <key>UTTypeDescription</key>
+            <string>BioLogic EC-Lab Binary Data</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array><string>mpr</string><string>mps</string><string>mpl</string><string>nda</string><string>ndax</string><string>nox</string><string>ism</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.electrochemstudio.mpt</string>
+            <key>UTTypeDescription</key>
+            <string>Electrochemistry ASCII Data</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.plain-text</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array><string>mpt</string><string>dta</string><string>idf</string><string>z</string><string>z60</string><string>pssession</string></array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>com.electrochemstudio.hdf5</string>
+            <key>UTTypeDescription</key>
+            <string>HDF5 / Parquet / NetCDF Scientific Archive</string>
+            <key>UTTypeConformsTo</key>
+            <array><string>public.data</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array><string>h5</string><string>hdf5</string><string>parquet</string><string>nc</string><string>mat</string></array>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>

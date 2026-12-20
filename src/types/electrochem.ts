@@ -1,0 +1,399 @@
+export type Technique =
+  | "CV"
+  | "LSV"
+  | "GCD"
+  | "PEIS"
+  | "GEIS"
+  | "GITT"
+  | "PITT"
+  | "CA"
+  | "CP"
+  | "OCV"
+  | "MottSchottky"
+  | "Generic";
+
+export type SegmentPhase =
+  | "Charge"
+  | "Discharge"
+  | "Anodic"
+  | "Cathodic"
+  | "Rest"
+  | "Pulse"
+  | "Relaxation"
+  | "ImpedanceSweep"
+  | "Unknown";
+
+export interface SegmentIndex {
+  start_idx: number;
+  end_idx: number;
+  cycle_id: number;
+  phase: SegmentPhase;
+  step_id: number;
+}
+
+export interface PhysicalMetadata {
+  active_mass_g: number | null;
+  electrode_area_cm2: number | null;
+  reference_electrode: string | null;
+  ref_potential_vs_she_v: number | null;
+  electrolyte: string | null;
+  scan_rate_v_s: number | null;
+  applied_current_a: number | null;
+  uncompensated_r_ohm: number | null;
+  temperature_k: number | null;
+  technique: Technique;
+  instrument: string;
+  source_format: string;
+  source_sha256: string;
+  timestamp_iso8601: string;
+  comments: string | null;
+  raw_header: string | null;
+  extra: Record<string, string>;
+}
+
+export interface DisplayUnitPrefs {
+  current_unit: "A" | "mA" | "uA" | "nA" | "mA/cm2" | "A/g";
+  potential_unit: "V" | "mV";
+  scan_rate_unit: "V/s" | "mV/s";
+  capacity_unit: "mAh/g" | "mAh/cm2" | "mAh" | "C/g";
+  capacitance_unit: "F/g" | "F/cm2" | "mF/cm2" | "F";
+  time_unit: "s" | "min" | "h";
+}
+
+export interface DatasetSummary {
+  id: string;
+  name: string;
+  source_path: string | null;
+  paired_mps_path: string | null;
+  linked_files: string[];
+  row_count: number;
+  available_columns: string[];
+  default_x_col: string;
+  default_y_col: string;
+  segments: SegmentIndex[];
+  cycles: number[];
+  metadata: PhysicalMetadata;
+  display_units: DisplayUnitPrefs;
+  warnings: string[];
+}
+
+export interface DownsampledSeries {
+  x: number[];
+  y: number[];
+  original_count: number;
+  rendered_count: number;
+  strategy: string;
+}
+
+export interface Diagnostic {
+  code: string;
+  severity: "Info" | "Warning" | "Error";
+  message: string;
+}
+
+export interface CvPeak {
+  curve_id: string;
+  scan_rate_v_s: number;
+  group: string;
+  polarity: "Anodic" | "Cathodic";
+  potential_v: number;
+  raw_current_a: number;
+  baseline_current_a: number;
+  corrected_current_a: number;
+  baseline_slope: number;
+  baseline_intercept: number;
+}
+
+export interface DunnScanContribution {
+  scan_rate_v_s: number;
+  capacitive_pct: number;
+  diffusion_pct: number;
+  total_area: number;
+  capacitive_area: number;
+  i_total_anodic: number[];
+  i_cap_anodic: number[];
+  i_total_cathodic: number[];
+  i_cap_cathodic: number[];
+}
+
+export interface DunnResult {
+  v_grid_anodic: number[];
+  v_grid_cathodic: number[];
+  k1_anodic: number[];
+  k2_anodic: number[];
+  r2_anodic: number[];
+  k1_cathodic: number[];
+  k2_cathodic: number[];
+  r2_cathodic: number[];
+  mean_r2: number;
+  contributions: DunnScanContribution[];
+  diagnostics: Diagnostic[];
+}
+
+export interface BValueFit {
+  b: number;
+  a: number;
+  r_squared: number;
+  std_err: number;
+  log_v: number[];
+  log_abs_ip: number[];
+  fitted_log_ip: number[];
+  residuals: number[];
+  regime: string;
+}
+
+export interface RandlesSevcikFit {
+  slope: number;
+  intercept: number;
+  r_squared: number;
+  diffusion_coeff_cm2_s: number;
+  diffusion_coeff_m2_s: number;
+  v_sqrt: number[];
+  ip_a: number[];
+  fitted_ip_a: number[];
+  residuals: number[];
+}
+
+export interface LavironResult {
+  alpha_a: number;
+  alpha_c: number;
+  alpha_avg: number;
+  e0_formal_v: number;
+  k0_s_inv: number;
+  r2_anodic: number;
+  r2_cathodic: number;
+  delta_ep_valid: boolean;
+  min_delta_ep_mv: number;
+  required_delta_ep_mv: number;
+  ln_v: number[];
+  epa_v: number[];
+  epc_v: number[];
+  fitted_epa_v: number[];
+  fitted_epc_v: number[];
+  diagnostics: Diagnostic[];
+}
+
+export interface NicholsonResult {
+  k0_cm_s: number;
+  slope_psi_vs_inv_sqrt_v: number;
+  r_squared: number;
+  inv_sqrt_v: number[];
+  psi_values: number[];
+  delta_ep_mv: number[];
+  fitted_psi: number[];
+  diagnostics: Diagnostic[];
+}
+
+export interface GroupKineticsResult {
+  group: string;
+  recommended_model: "Laviron" | "Nicholson";
+  b_anodic: BValueFit | null;
+  b_cathodic: BValueFit | null;
+  randles_anodic: RandlesSevcikFit | null;
+  randles_cathodic: RandlesSevcikFit | null;
+  laviron: LavironResult | null;
+  nicholson: NicholsonResult | null;
+  diagnostics: Diagnostic[];
+}
+
+export interface TrasattiResult {
+  q_total_c: number;
+  q_outer_c: number;
+  q_inner_c: number;
+  outer_pct: number;
+  inner_pct: number;
+  scan_rates_v_s: number[];
+  charges_c: number[];
+  diagnostics: Diagnostic[];
+}
+
+export interface EcsaResult {
+  c_dl_f: number;
+  c_dl_f_cm2: number;
+  ecsa_cm2: number;
+  roughness_factor: number;
+  eval_potential_v: number;
+  specific_capacitance_f_cm2: number;
+}
+
+export interface GcdCycleMetrics {
+  cycle: number;
+  dt_charge_s: number;
+  dt_discharge_s: number;
+  applied_current_a: number;
+  v_peak_v: number;
+  v_valley_v: number;
+  v_extrap_v: number;
+  ir_drop_v: number;
+  ir_fit_r2: number;
+  ir_mode_used: string;
+  esr_ohm: number;
+  mean_r_we_ohm: number | null;
+  c_mass_linear_f_g: number;
+  c_mass_iec_f_g: number;
+  c_area_linear_f_cm2: number;
+  c_area_iec_f_cm2: number;
+  q_discharge_mah_g: number;
+  q_discharge_mah_cm2: number;
+  q_charge_mah_g: number;
+  coulombic_efficiency_pct: number;
+  energy_efficiency_pct: number;
+  energy_wh_kg: number;
+  power_w_kg: number;
+  retention_pct: number;
+}
+
+export interface DqDvCurve {
+  cycle: number;
+  charge_v: number[];
+  charge_dq_dv: number[];
+  discharge_v: number[];
+  discharge_dq_dv: number[];
+  plateaus: { potential_v: number; dq_dv_mah_g_v: number; phase: string }[];
+}
+
+export interface GcdAnalysisResult {
+  segmentation_method: string;
+  cycles: GcdCycleMetrics[];
+  dqdv_curves: DqDvCurve[];
+  diagnostics: Diagnostic[];
+}
+
+export interface LinKkResult {
+  freq_hz: number[];
+  z_fit_re: number[];
+  z_fit_im: number[];
+  delta_re_pct: number[];
+  delta_im_pct: number[];
+  rms_re_pct: number;
+  rms_im_pct: number;
+  max_residual_pct: number;
+  mu: number;
+  n_voigt_elements: number;
+  is_valid: boolean;
+  diagnostics: Diagnostic[];
+}
+
+export interface FittedParameter {
+  name: string;
+  value: number;
+  std_err: number;
+  unit: string;
+}
+
+export interface CircuitFitResult {
+  circuit: string;
+  parameters: FittedParameter[];
+  chi_squared: number;
+  rms_rel_error_pct: number;
+  iterations: number;
+  converged: boolean;
+  freq_hz: number[];
+  z_fit_re: number[];
+  z_fit_im: number[];
+  residual_re: number[];
+  residual_im: number[];
+  diagnostics: Diagnostic[];
+}
+
+export interface DrtResult {
+  r_inf_ohm: number;
+  tau_s: number[];
+  ln_tau: number[];
+  gamma_ohm: number[];
+  peaks: { tau_s: number; freq_hz: number; gamma_ohm: number; resistance_ohm: number }[];
+  freq_hz: number[];
+  z_recon_re: number[];
+  z_recon_im: number[];
+  rms_residual_pct: number;
+  lambda: number;
+  diagnostics: Diagnostic[];
+}
+
+export interface LsvTafelResult {
+  e_corrected_v: number[];
+  current_density_ma_cm2: number[];
+  overpotential_v: number[];
+  log10_abs_j: number[];
+  tafel_slope_mv_dec: number;
+  tafel_intercept_v: number;
+  tafel_r_squared: number;
+  tafel_fit_log_j: number[];
+  tafel_fit_eta_v: number[];
+  exchange_current_density_ma_cm2: number;
+  eta_10_mv: number | null;
+  eta_100_mv: number | null;
+  e_corr_v: number | null;
+  polarization_resistance_ohm_cm2: number | null;
+  j_corr_ma_cm2: number | null;
+  diagnostics: Diagnostic[];
+}
+
+export interface GittResult {
+  pulses: {
+    pulse_index: number;
+    soc_pct: number;
+    tau_s: number;
+    delta_e_s_v: number;
+    delta_e_t_v: number;
+    ir_drop_v: number;
+    d_chem_cm2_s: number;
+    e_ocv_end_v: number;
+  }[];
+  mean_d_chem_cm2_s: number;
+  min_d_chem_cm2_s: number;
+  max_d_chem_cm2_s: number;
+  diagnostics: Diagnostic[];
+}
+
+export interface CustomImportProfile {
+  profile_name: string;
+  delimiter: string | null;
+  decimal_separator: string | null;
+  encoding: string | null;
+  skip_lines: number | null;
+  has_header: boolean;
+  hdf5_group_path: string | null;
+  column_mapping: Record<string, string>;
+  unit_scales: Record<string, number>;
+  technique_override: Technique | null;
+  active_mass_g: number | null;
+  electrode_area_cm2: number | null;
+  scan_rate_v_s: number | null;
+}
+
+export interface TextPreview {
+  detected_encoding: string;
+  detected_delimiter: string;
+  detected_decimal: string;
+  suggested_skip_lines: number;
+  headers: string[];
+  sample_rows: string[][];
+  raw_lines: string[];
+}
+
+export type ExportFormat =
+  | "Txt"
+  | "Csv"
+  | "Tsv"
+  | "OriginTsv"
+  | "OriginOpjuScript"
+  | "BioLogicMpt"
+  | "ZViewZ"
+  | "Hdf5Fair"
+  | "Parquet"
+  | "NetCdf4"
+  | "MatlabV5"
+  | "MatlabV73"
+  | "ExcelXlsx"
+  | "OriginXlsx"
+  | "Svg"
+  | "Pdf"
+  | "Eps"
+  | "Png600"
+  | "Tiff600"
+  | "HtmlReport"
+  | "FairJson"
+  | "FairYaml";
+
+export type PublicationPreset = "OriginClassic" | "NatureScience" | "Acs";

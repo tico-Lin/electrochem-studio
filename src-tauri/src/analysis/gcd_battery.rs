@@ -1,0 +1,658 @@
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::analysis::{
+    find_local_peaks, linear_regression, savgol_smooth, trapezoid, Diagnostic,
+};
+use crate::error::{ElectrochemError, Result};
+use crate::ir::ElectrochemDataset;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum IrDropMode {
+    #[default]
+    Auto,
+    ForcedLinear,
+    Traditional,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcdParams {
+    pub active_mass_g: f64,
+    pub electrode_area_cm2: f64,
+    pub applied_current_a: Option<f64>,
+    pub ir_drop_mode: IrDropMode,
+    pub dqdv_smooth_window: usize,
+    pub dqdv_poly_order: usize,
+}
+
+impl Default for GcdParams {
+    fn default() -> Self {
+        Self {
+            active_mass_g: 1e-3, // 1 mg
+            electrode_area_cm2: 1.0,
+            applied_current_a: None,
+            ir_drop_mode: IrDropMode::Auto,
+            dqdv_smooth_window: 11,
+            dqdv_poly_order: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcdCycleMetrics {
+    pub cycle: u32,
+    pub start_idx: usize,
+    pub peak_idx: usize,
+    pub valley_idx: usize,
+    pub dt_charge_s: f64,
+    pub dt_discharge_s: f64,
+    pub applied_current_a: f64,
+    pub v_peak_v: f64,
+    pub v_valley_v: f64,
+    pub v_extrap_v: f64,
+    pub ir_drop_v: f64,
+    pub ir_fit_r2: f64,
+    pub ir_mode_used: String,
+    pub esr_ohm: f64,
+    pub mean_r_we_ohm: Option<f64>,
+    /// Ideal linear gravimetric capacitance: I * dt / (m * dV) [F/g]
+    pub c_mass_linear_f_g: f64,
+    /// EN IEC 62391-1 nonlinear integral gravimetric capacitance: 2 * I * ∫(V-Vmin)dt / (m * dV^2) [F/g]
+    pub c_mass_iec_f_g: f64,
+    pub c_area_linear_f_cm2: f64,
+    pub c_area_iec_f_cm2: f64,
+    pub q_discharge_mah_g: f64,
+    pub q_discharge_mah_cm2: f64,
+    pub q_charge_mah_g: f64,
+    pub coulombic_efficiency_pct: f64,
+    pub energy_efficiency_pct: f64,
+    /// Ragone specific energy E = I * ∫V(t)dt / (3.6 * m) [Wh/kg]
+    pub energy_wh_kg: f64,
+    /// Ragone specific power P = 3600 * E / dt [W/kg]
+    pub power_w_kg: f64,
+    pub retention_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DqDvPlateau {
+    pub potential_v: f64,
+    pub dq_dv_mah_g_v: f64,
+    pub phase: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DqDvCurve {
+    pub cycle: u32,
+    pub charge_v: Vec<f64>,
+    pub charge_dq_dv: Vec<f64>,
+    pub discharge_v: Vec<f64>,
+    pub discharge_dq_dv: Vec<f64>,
+    pub plateaus: Vec<DqDvPlateau>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcdAnalysisResult {
+    pub segmentation_method: String,
+    pub cycles: Vec<GcdCycleMetrics>,
+    pub dqdv_curves: Vec<DqDvCurve>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// First-principles GCD & battery cycling analysis engine.
+pub fn analyze_gcd(dataset: &ElectrochemDataset, params: &GcdParams) -> Result<GcdAnalysisResult> {
+    let t = &dataset.time_s;
+    let v = &dataset.e_we_v;
+    let n = t.len().min(v.len());
+    if n < 6 {
+        return Err(ElectrochemError::Analysis {
+            module: "gcd_battery".to_string(),
+            message: "Dataset has fewer than 6 time-voltage points.".to_string(),
+        });
+    }
+
+    let i_slice = if dataset.current_a.len() >= n {
+        Some(&dataset.current_a[..n])
+    } else {
+        None
+    };
+    let r_slice = dataset
+        .r_we_ohm
+        .as_deref()
+        .filter(|r| r.len() >= n);
+
+    let v_max = v[..n].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let v_min = v[..n].iter().copied().fold(f64::INFINITY, f64::min);
+    let dv_total = v_max - v_min;
+    if dv_total <= 1e-9 {
+        return Err(ElectrochemError::Analysis {
+            module: "gcd_battery".to_string(),
+            message: "No measurable potential variation in GCD dataset.".to_string(),
+        });
+    }
+
+    let mut diagnostics = Vec::new();
+    let sys_i_a = params
+        .applied_current_a
+        .or(dataset.metadata.applied_current_a)
+        .unwrap_or_else(|| {
+            i_slice
+                .map(|arr| {
+                    let sum: f64 = arr.iter().map(|x| x.abs()).sum();
+                    (sum / arr.len() as f64).max(1e-6)
+                })
+                .unwrap_or(1e-3)
+        });
+
+    let (triples, seg_method) = segment_gcd_cycles(t, v, i_slice, sys_i_a, dv_total);
+    if triples.is_empty() {
+        return Err(ElectrochemError::Analysis {
+            module: "gcd_battery".to_string(),
+            message: "Unable to identify complete charge/discharge cycles.".to_string(),
+        });
+    }
+
+    if seg_method == "voltage_prominence_fallback" {
+        diagnostics.push(Diagnostic::warn(
+            "GCD_VOLTAGE_FALLBACK",
+            "Current step transitions were absent or weak; segmented cycles via voltage prominence fallback."
+                .to_string(),
+        ));
+    }
+
+    let mass_g = params.active_mass_g.max(1e-12);
+    let area_cm2 = params.electrode_area_cm2.max(1e-12);
+
+    // Parallel per-cycle physics computation using rayon
+    let mut cycles: Vec<GcdCycleMetrics> = triples
+        .par_iter()
+        .enumerate()
+        .filter_map(|(idx, &(s_idx, p_idx, v_idx))| {
+            compute_single_cycle(
+                (idx + 1) as u32,
+                s_idx,
+                p_idx,
+                v_idx,
+                t,
+                v,
+                i_slice,
+                r_slice,
+                params.ir_drop_mode,
+                sys_i_a,
+                mass_g,
+                area_cm2,
+            )
+        })
+        .collect();
+
+    cycles.sort_by_key(|c| c.cycle);
+
+    // Compute capacity retention relative to cycle 1
+    let q0 = cycles
+        .first()
+        .map(|c| c.q_discharge_mah_g)
+        .unwrap_or(0.0);
+    for c in &mut cycles {
+        c.retention_pct = if q0 > 1e-12 {
+            (c.q_discharge_mah_g / q0) * 100.0
+        } else {
+            100.0
+        };
+    }
+
+    // Compute dQ/dV with Savitzky-Golay smoothing for representative cycles (up to 10 evenly spaced cycles)
+    let dqdv_indices = select_representative_cycles(cycles.len(), 10);
+    let dqdv_curves: Vec<DqDvCurve> = dqdv_indices
+        .into_par_iter()
+        .map(|ci| {
+            let cyc = &cycles[ci];
+            compute_dq_dv(
+                cyc,
+                t,
+                v,
+                i_slice,
+                mass_g,
+                params.dqdv_smooth_window,
+                params.dqdv_poly_order,
+            )
+        })
+        .collect();
+
+    // Physical validity diagnostic checks
+    if let Some(bad_ce) = cycles.iter().find(|c| c.coulombic_efficiency_pct > 105.0) {
+        diagnostics.push(Diagnostic::warn(
+            "GCD_CE_OVER_105",
+            format!(
+                "Cycle {} Coulombic Efficiency = {:.1}% (>105%); check initial polarization or parasitic side reactions.",
+                bad_ce.cycle, bad_ce.coulombic_efficiency_pct
+            ),
+        ));
+    }
+
+    Ok(GcdAnalysisResult {
+        segmentation_method: seg_method.to_string(),
+        cycles,
+        dqdv_curves,
+        diagnostics,
+    })
+}
+
+fn segment_gcd_cycles(
+    t: &[f64],
+    v: &[f64],
+    i_slice: Option<&[f64]>,
+    sys_i_a: f64,
+    dv_total: f64,
+) -> (Vec<(usize, usize, usize)>, &'static str) {
+    let n = t.len().min(v.len());
+    let mut peaks = Vec::new();
+    let mut valleys = Vec::new();
+
+    let current_valid = i_slice.is_some_and(|arr| {
+        let imax = arr.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let imin = arr.iter().copied().fold(f64::INFINITY, f64::min);
+        (imax - imin) > sys_i_a.abs() * 0.1 && imax > 0.0 && imin < 0.0
+    });
+
+    if current_valid {
+        let i_arr = i_slice.unwrap();
+        let max_abs_i = i_arr.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
+        let step_thresh = max_abs_i * 0.5;
+        let mut last_sign = i_arr[0].signum();
+        let mut last_nonzero_idx = 0usize;
+
+        for k in 1..n {
+            let cur_sign = if i_arr[k].abs() > max_abs_i * 0.05 {
+                i_arr[k].signum()
+            } else {
+                0.0
+            };
+            if cur_sign != 0.0 && last_sign != 0.0 && cur_sign != last_sign {
+                let jump = (i_arr[k] - i_arr[last_nonzero_idx]).abs();
+                if jump > step_thresh {
+                    // Transition from positive (charge) -> negative (discharge) occurs at peak_idx = k - 1
+                    let win_s = last_nonzero_idx.saturating_sub(3);
+                    let win_e = (k + 3).min(n);
+                    if last_sign > 0.0 && cur_sign < 0.0 {
+                        // Peak is the last point of charge before current reverses
+                        let mut p = last_nonzero_idx;
+                        for j in win_s..k {
+                            if i_arr[j] > 0.0 && v[j] >= v[p] {
+                                p = j;
+                            }
+                        }
+                        if peaks.last().is_none_or(|&prev| p > prev + 3) {
+                            peaks.push(p);
+                        }
+                    } else if last_sign < 0.0 && cur_sign > 0.0 {
+                        let mut val = last_nonzero_idx;
+                        for j in win_s..win_e {
+                            if v[j] <= v[val] {
+                                val = j;
+                            }
+                        }
+                        if valleys.last().is_none_or(|&prev| val > prev + 3) {
+                            valleys.push(val);
+                        }
+                    }
+                }
+                last_sign = cur_sign;
+                last_nonzero_idx = k;
+            } else if cur_sign != 0.0 {
+                last_sign = cur_sign;
+                last_nonzero_idx = k;
+            }
+        }
+
+        if !peaks.is_empty() {
+            if valleys.is_empty() || peaks[0] < valleys[0] {
+                let first_v = (0..peaks[0])
+                    .min_by(|&a, &b| v[a].total_cmp(&v[b]))
+                    .unwrap_or(0);
+                valleys.insert(0, first_v);
+            }
+            if valleys.len() <= peaks.len() {
+                let last_p = *peaks.last().unwrap();
+                let last_v = (last_p..n)
+                    .min_by(|&a, &b| v[a].total_cmp(&v[b]))
+                    .unwrap_or(n - 1);
+                valleys.push(last_v);
+            }
+            let triples = build_valid_triples(t, v, i_slice, &peaks, &valleys, dv_total);
+            if !triples.is_empty() {
+                return (triples, "current_step_first_principles");
+            }
+        }
+    }
+
+    // Fallback: voltage prominence peak anchoring
+    let prom = dv_total * 0.10;
+    let dist = (n / 1000).max(5);
+    let mut fb_peaks = find_local_peaks(v, prom, dist);
+    if fb_peaks.is_empty() {
+        if let Some((idx, _)) = v
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+        {
+            fb_peaks.push(idx);
+        }
+    }
+    let mut fb_valleys = Vec::with_capacity(fb_peaks.len() + 1);
+    let v0 = (0..fb_peaks[0].max(1))
+        .min_by(|&a, &b| v[a].total_cmp(&v[b]))
+        .unwrap_or(0);
+    fb_valleys.push(v0);
+    for w in fb_peaks.windows(2) {
+        let vm = (w[0]..=w[1])
+            .min_by(|&a, &b| v[a].total_cmp(&v[b]))
+            .unwrap_or(w[0]);
+        fb_valleys.push(vm);
+    }
+    let vlast = (*fb_peaks.last().unwrap()..n)
+        .min_by(|&a, &b| v[a].total_cmp(&v[b]))
+        .unwrap_or(n - 1);
+    fb_valleys.push(vlast);
+
+    let triples = build_valid_triples(t, v, i_slice, &fb_peaks, &fb_valleys, dv_total);
+    (triples, "voltage_prominence_fallback")
+}
+
+fn build_valid_triples(
+    t: &[f64],
+    v: &[f64],
+    i_slice: Option<&[f64]>,
+    peaks: &[usize],
+    valleys: &[usize],
+    dv_total: f64,
+) -> Vec<(usize, usize, usize)> {
+    let mut triples = Vec::new();
+    let count = peaks.len().min(valleys.len().saturating_sub(1));
+    for k in 0..count {
+        let s = valleys[k];
+        let p = peaks[k];
+        let e = valleys[k + 1];
+        if p <= s || e <= p + 1 {
+            continue;
+        }
+        let dt_d = t[e] - t[p];
+        if dt_d <= 0.0 {
+            continue;
+        }
+        if (v[p] - v[e]) < dv_total * 0.2 {
+            continue;
+        }
+        if let Some(i_arr) = i_slice {
+            let mean_abs_i =
+                i_arr[p + 1..=e].iter().map(|x| x.abs()).sum::<f64>() / (e - p) as f64;
+            if mean_abs_i < 1e-9 {
+                continue;
+            }
+        }
+        triples.push((s, p, e));
+    }
+    triples
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_single_cycle(
+    cycle: u32,
+    s_idx: usize,
+    p_idx: usize,
+    v_idx: usize,
+    t: &[f64],
+    v: &[f64],
+    i_slice: Option<&[f64]>,
+    r_slice: Option<&[f64]>,
+    ir_mode: IrDropMode,
+    sys_i_a: f64,
+    mass_g: f64,
+    area_cm2: f64,
+) -> Option<GcdCycleMetrics> {
+    let dt_charge = (t[p_idx] - t[s_idx]).max(1e-9);
+    let dt_discharge = t[v_idx] - t[p_idx];
+    if dt_discharge <= 0.0 || v_idx <= p_idx + 1 {
+        return None;
+    }
+
+    let d_len = v_idx - p_idx;
+    let i_start = p_idx + ((0.02 * d_len as f64) as usize).max(1);
+    let i_end = (p_idx + ((0.15 * d_len as f64) as usize).max(4)).min(v_idx);
+
+    let (v_extrap_lin, r2_lin) = if i_end > i_start + 1 {
+        if let Some(fit) = linear_regression(&t[i_start..=i_end], &v[i_start..=i_end]) {
+            (fit.slope * t[p_idx] + fit.intercept, fit.r_squared)
+        } else {
+            (v[p_idx + 1], 0.0)
+        }
+    } else {
+        (v[p_idx + 1], 0.0)
+    };
+
+    let v_peak = v[p_idx];
+    let v_next = v[p_idx + 1];
+    let v_valley = v[v_idx];
+
+    let is_lin_valid = r2_lin >= 0.85 && v_extrap_lin >= v_valley && v_extrap_lin <= v_peak;
+    let (v_extrap, ir_mode_used) = match ir_mode {
+        IrDropMode::ForcedLinear => (v_extrap_lin, "ForcedLinear"),
+        IrDropMode::Traditional => (v_next, "Traditional"),
+        IrDropMode::Auto => {
+            if is_lin_valid {
+                (v_extrap_lin, "Auto(Linear)")
+            } else {
+                (v_next, "Auto(First-Point)")
+            }
+        }
+    };
+
+    let ir_drop_v = (v_peak - v_extrap).max(0.0);
+    let dv_eff = (v_extrap - v_valley).max(1e-9);
+
+    let (i_dis_a, i_chg_a, delta_i_step) = if let Some(i_arr) = i_slice {
+        let id = i_arr[p_idx + 1..=v_idx]
+            .iter()
+            .map(|x| x.abs())
+            .sum::<f64>()
+            / (v_idx - p_idx) as f64;
+        let ic = i_arr[s_idx..=p_idx]
+            .iter()
+            .map(|x| x.abs())
+            .sum::<f64>()
+            / (p_idx - s_idx + 1) as f64;
+        let di = (i_arr[p_idx] - i_arr[p_idx + 1]).abs().max(2.0 * id);
+        (id, ic, di)
+    } else {
+        (sys_i_a.abs(), sys_i_a.abs(), 2.0 * sys_i_a.abs())
+    };
+
+    let esr_ohm = if delta_i_step > 1e-12 {
+        ir_drop_v / delta_i_step
+    } else {
+        0.0
+    };
+
+    // Ideal linear capacitance: I * dt / (m * dV)
+    let c_mass_linear_f_g = (i_dis_a * dt_discharge) / (mass_g * dv_eff);
+    let c_area_linear_f_cm2 = (i_dis_a * dt_discharge) / (area_cm2 * dv_eff);
+
+    // Nonlinear integral capacitance (EN IEC 62391-1):
+    // C_m = 2 * I * ∫_{t_p}^{t_v} (V(t) - V_min) dt / (m * dV_eff^2)
+    // Integrates from discharge start after instantaneous IR drop (v_extrap at t[p_idx]) through v_idx.
+    let mut t_dis = Vec::with_capacity(v_idx - p_idx + 1);
+    let mut v_dis_rel = Vec::with_capacity(v_idx - p_idx + 1);
+    let mut v_dis_abs = Vec::with_capacity(v_idx - p_idx + 1);
+    t_dis.push(t[p_idx]);
+    v_dis_rel.push((v_extrap - v_valley).max(0.0));
+    v_dis_abs.push(v_extrap);
+    for k in (p_idx + 1)..=v_idx {
+        t_dis.push(t[k]);
+        v_dis_rel.push((v[k] - v_valley).max(0.0));
+        v_dis_abs.push(v[k]);
+    }
+    let int_v_rel_dt = trapezoid(&t_dis, &v_dis_rel);
+    let int_v_abs_dt = trapezoid(&t_dis, &v_dis_abs);
+
+    let c_mass_iec_f_g = (2.0 * i_dis_a * int_v_rel_dt) / (mass_g * dv_eff * dv_eff);
+    let c_area_iec_f_cm2 = (2.0 * i_dis_a * int_v_rel_dt) / (area_cm2 * dv_eff * dv_eff);
+
+    // Capacity [mAh/g] = (I[A] * dt[s]) / (3.6 * m[g])
+    let q_discharge_mah_g = (i_dis_a * dt_discharge) / (3.6 * mass_g);
+    let q_discharge_mah_cm2 = (i_dis_a * dt_discharge) / (3.6 * area_cm2);
+    let q_charge_mah_g = (i_chg_a * dt_charge) / (3.6 * mass_g);
+
+    let ce_pct = if q_charge_mah_g > 1e-12 {
+        (q_discharge_mah_g / q_charge_mah_g) * 100.0
+    } else {
+        (dt_discharge / dt_charge) * 100.0
+    };
+
+    // Charge & discharge energies for Energy Efficiency (EE) & Ragone Plot
+    let int_v_chg_dt = trapezoid(&t[s_idx..=p_idx], &v[s_idx..=p_idx]);
+    let e_chg_j = i_chg_a * int_v_chg_dt;
+    let e_dis_j = i_dis_a * int_v_abs_dt;
+    let ee_pct = if e_chg_j > 1e-12 {
+        (e_dis_j / e_chg_j) * 100.0
+    } else {
+        0.0
+    };
+
+    // Ragone: E [Wh/kg] = I * ∫V(t)dt / (3.6 * m[g]), P [W/kg] = 3600 * E / dt
+    let energy_wh_kg = e_dis_j / (3.6 * mass_g);
+    let power_w_kg = (3600.0 * energy_wh_kg) / dt_discharge;
+
+    let mean_r_we_ohm = r_slice.map(|r| {
+        let slice = &r[p_idx..=v_idx];
+        let valid: Vec<f64> = slice.iter().copied().filter(|x| x.is_finite()).collect();
+        if valid.is_empty() {
+            0.0
+        } else {
+            valid.iter().sum::<f64>() / valid.len() as f64
+        }
+    });
+
+    Some(GcdCycleMetrics {
+        cycle,
+        start_idx: s_idx,
+        peak_idx: p_idx,
+        valley_idx: v_idx,
+        dt_charge_s: dt_charge,
+        dt_discharge_s: dt_discharge,
+        applied_current_a: i_dis_a,
+        v_peak_v: v_peak,
+        v_valley_v: v_valley,
+        v_extrap_v: v_extrap,
+        ir_drop_v,
+        ir_fit_r2: r2_lin,
+        ir_mode_used: ir_mode_used.to_string(),
+        esr_ohm,
+        mean_r_we_ohm,
+        c_mass_linear_f_g,
+        c_mass_iec_f_g,
+        c_area_linear_f_cm2,
+        c_area_iec_f_cm2,
+        q_discharge_mah_g,
+        q_discharge_mah_cm2,
+        q_charge_mah_g,
+        coulombic_efficiency_pct: ce_pct,
+        energy_efficiency_pct: ee_pct,
+        energy_wh_kg,
+        power_w_kg,
+        retention_pct: 100.0,
+    })
+}
+
+fn select_representative_cycles(total: usize, max_curves: usize) -> Vec<usize> {
+    if total <= max_curves {
+        return (0..total).collect();
+    }
+    let mut out = Vec::with_capacity(max_curves);
+    for k in 0..max_curves {
+        let idx = (k * (total - 1)) / (max_curves - 1);
+        out.push(idx);
+    }
+    out.dedup();
+    out
+}
+
+fn compute_dq_dv(
+    cyc: &GcdCycleMetrics,
+    t: &[f64],
+    v: &[f64],
+    i_slice: Option<&[f64]>,
+    mass_g: f64,
+    smooth_window: usize,
+    poly_order: usize,
+) -> DqDvCurve {
+    let branch_dqdv = |start: usize, end: usize, sign: f64| -> (Vec<f64>, Vec<f64>) {
+        if end <= start + 3 {
+            return (Vec::new(), Vec::new());
+        }
+        let len = end - start + 1;
+        let v_raw = &v[start..=end];
+        let v_sm = if smooth_window >= 5 && len > smooth_window {
+            savgol_smooth(v_raw, smooth_window | 1, poly_order.min(3))
+        } else {
+            v_raw.to_vec()
+        };
+
+        // Cumulative specific capacity Q(t) in mAh/g
+        let mut q = vec![0.0; len];
+        for k in 1..len {
+            let dt = (t[start + k] - t[start + k - 1]).max(0.0);
+            let i_a = i_slice
+                .map(|arr| 0.5 * (arr[start + k].abs() + arr[start + k - 1].abs()))
+                .unwrap_or(cyc.applied_current_a);
+            q[k] = q[k - 1] + (i_a * dt) / (3.6 * mass_g);
+        }
+
+        let mut out_v = Vec::with_capacity(len);
+        let mut out_dqdv = Vec::with_capacity(len);
+        for k in 1..len - 1 {
+            let dv = v_sm[k + 1] - v_sm[k - 1];
+            let dq = q[k + 1] - q[k - 1];
+            if dv.abs() > 1e-5 {
+                out_v.push(v_sm[k]);
+                out_dqdv.push(sign * (dq / dv).abs());
+            }
+        }
+        if out_dqdv.len() > smooth_window && smooth_window >= 5 {
+            out_dqdv = savgol_smooth(&out_dqdv, smooth_window | 1, poly_order.min(3));
+        }
+        (out_v, out_dqdv)
+    };
+
+    let (chg_v, chg_dqdv) = branch_dqdv(cyc.start_idx, cyc.peak_idx, 1.0);
+    let (dis_v, dis_dqdv) = branch_dqdv(cyc.peak_idx + 1, cyc.valley_idx, -1.0);
+
+    let mut plateaus = Vec::new();
+    if chg_dqdv.len() >= 5 {
+        let max_c = chg_dqdv.iter().copied().fold(0.0f64, f64::max);
+        for idx in find_local_peaks(&chg_dqdv, max_c * 0.2, (chg_dqdv.len() / 10).max(3)) {
+            plateaus.push(DqDvPlateau {
+                potential_v: chg_v[idx],
+                dq_dv_mah_g_v: chg_dqdv[idx],
+                phase: "charge".to_string(),
+            });
+        }
+    }
+    if dis_dqdv.len() >= 5 {
+        let abs_d: Vec<f64> = dis_dqdv.iter().map(|x| x.abs()).collect();
+        let max_d = abs_d.iter().copied().fold(0.0f64, f64::max);
+        for idx in find_local_peaks(&abs_d, max_d * 0.2, (abs_d.len() / 10).max(3)) {
+            plateaus.push(DqDvPlateau {
+                potential_v: dis_v[idx],
+                dq_dv_mah_g_v: dis_dqdv[idx],
+                phase: "discharge".to_string(),
+            });
+        }
+    }
+
+    DqDvCurve {
+        cycle: cyc.cycle,
+        charge_v: chg_v,
+        charge_dq_dv: chg_dqdv,
+        discharge_v: dis_v,
+        discharge_dq_dv: dis_dqdv,
+        plateaus,
+    }
+}

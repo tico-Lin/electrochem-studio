@@ -1,0 +1,672 @@
+pub mod analysis;
+pub mod cli;
+pub mod error;
+pub mod export;
+pub mod ingest;
+pub mod ir;
+
+use std::collections::BTreeMap;
+use std::f64::consts::PI;
+use std::sync::Mutex;
+
+use crate::analysis::eis::parse_circuit;
+use crate::ir::{DatasetSummary, ElectrochemDataset, Technique};
+
+#[cfg(feature = "gui")]
+use std::path::PathBuf;
+#[cfg(feature = "gui")]
+use crate::analysis::cv_kinetics::{
+    auto_pick_peaks, pick_peak_by_point, pick_peaks_by_box, pick_peaks_by_line, run_dunns_method,
+    run_ecsa, run_kinetics_analysis, run_trasatti, CvCurveInput, CvPeak, DunnResult, EcsaResult,
+    GroupKineticsResult, KineticsParams, TrasattiResult,
+};
+#[cfg(feature = "gui")]
+use crate::analysis::eis::{
+    fit_equivalent_circuit, run_drt, run_lin_kk, run_mott_schottky, CircuitFitResult, DrtResult,
+    LinKkResult, MottSchottkyParams, MottSchottkyResult,
+};
+#[cfg(feature = "gui")]
+use crate::analysis::gcd_battery::{analyze_gcd, GcdAnalysisResult, GcdParams};
+#[cfg(feature = "gui")]
+use crate::analysis::lsv_tafel::{analyze_lsv_tafel, LsvTafelParams, LsvTafelResult};
+#[cfg(feature = "gui")]
+use crate::analysis::transient::{
+    analyze_ca_cp_ocv, analyze_gitt, analyze_pitt, CottrellParams, GittParams, GittResult,
+    PittResult, TransientCaOcvResult,
+};
+#[cfg(feature = "gui")]
+use crate::export::{export_dataset, ExportOptions};
+#[cfg(feature = "gui")]
+use crate::ingest::generic_text::{inspect_text_file, CustomImportProfile, TextPreview};
+#[cfg(feature = "gui")]
+use crate::ingest::load_dataset;
+#[cfg(feature = "gui")]
+use crate::ir::{DownsampledSeries, PhysicalMetadata};
+
+/// In-memory workspace state shared across Tauri IPC commands.
+#[derive(Default)]
+pub struct WorkspaceState {
+    pub datasets: Mutex<BTreeMap<String, ElectrochemDataset>>,
+}
+
+impl WorkspaceState {
+    pub fn insert(&self, mut ds: ElectrochemDataset) -> DatasetSummary {
+        let mut map = self.datasets.lock().unwrap();
+        let base_id = ds.id.clone();
+        let mut unique_id = base_id.clone();
+        let mut suffix = 2usize;
+        while map.contains_key(&unique_id) {
+            unique_id = format!("{base_id}_{suffix}");
+            suffix += 1;
+        }
+        ds.id = unique_id.clone();
+        let summary = ds.summary();
+        map.insert(unique_id, ds);
+        summary
+    }
+}
+
+/// Generate a rich built-in scientific demo workspace (multi-rate CV, GCD, EIS, LSV, GITT)
+/// so desktop and iOS users can explore all 5 analysis modules immediately offline.
+pub fn build_demo_datasets() -> Vec<ElectrochemDataset> {
+    let mut out = Vec::new();
+
+    // 1. Multi-scan-rate CV suite (5, 10, 25, 50 mV/s) with known k1, k2 + Faradaic redox pair
+    for &sr_mv in &[5.0f64, 10.0, 25.0, 50.0] {
+        let sr = sr_mv * 1e-3;
+        let mut ds = ElectrochemDataset::new(
+            format!("demo_cv_{}mVs", sr_mv as u32),
+            format!("Demo_CV_{}mVs.mpr", sr_mv as u32),
+        );
+        ds.metadata.technique = Technique::CV;
+        ds.metadata.instrument = "ElectroChem Studio Reference Simulator".to_string();
+        ds.metadata.source_format = "synthetic_cv".to_string();
+        ds.metadata.scan_rate_v_s = Some(sr);
+        ds.metadata.active_mass_g = Some(2.0e-3);
+        ds.metadata.electrode_area_cm2 = Some(1.0);
+        ds.metadata.reference_electrode = Some("Ag/AgCl".to_string());
+        ds.metadata.electrolyte = Some("1 M H2SO4".to_string());
+
+        let n_half = 250usize;
+        let v_min = 0.0;
+        let v_max = 1.0;
+        let mut t = 0.0;
+        let dt = ((v_max - v_min) / n_half as f64) / sr;
+        let shift = 0.025 * (sr / 0.005).ln();
+
+        // Forward (anodic) sweep
+        for k in 0..=n_half {
+            let v = v_min + (v_max - v_min) * (k as f64 / n_half as f64);
+            let k1_v = 0.012 + 0.004 * v;
+            let peak_a = 0.008 * (-((v - (0.48 + shift)) / 0.085).powi(2)).exp();
+            let i_a = k1_v * sr + peak_a * sr.sqrt();
+            ds.time_s.push(t);
+            ds.e_we_v.push(v);
+            ds.current_a.push(i_a);
+            t += dt;
+        }
+        // Reverse (cathodic) sweep
+        for k in 1..=n_half {
+            let v = v_max - (v_max - v_min) * (k as f64 / n_half as f64);
+            let k1_v = -(0.012 + 0.004 * v);
+            let peak_c = -0.008 * (-((v - (0.36 - shift)) / 0.085).powi(2)).exp();
+            let i_a = k1_v * sr + peak_c * sr.sqrt();
+            ds.time_s.push(t);
+            ds.e_we_v.push(v);
+            ds.current_a.push(i_a);
+            t += dt;
+        }
+        ds.ensure_segments();
+        out.push(ds);
+    }
+
+    // 2. GCD 5-cycle supercapacitor/pseudocapacitor with realistic IR drop
+    {
+        let mut ds = ElectrochemDataset::new("demo_gcd_1Ag", "Demo_GCD_1Ag.mpr");
+        ds.metadata.technique = Technique::GCD;
+        ds.metadata.instrument = "ElectroChem Studio Reference Simulator".to_string();
+        ds.metadata.source_format = "synthetic_gcd".to_string();
+        ds.metadata.active_mass_g = Some(2.0e-3);
+        ds.metadata.electrode_area_cm2 = Some(1.0);
+        ds.metadata.applied_current_a = Some(2.0e-3); // 1 A/g
+
+        let mut t = 0.0;
+        let dt = 0.5;
+        let i_app = 2.0e-3;
+        for cyc in 0..5 {
+            let retention = 1.0 - 0.015 * cyc as f64;
+            let t_chg = 100.0 * retention;
+            let t_dis = 98.5 * retention;
+            let ir_drop = 0.045 + 0.004 * cyc as f64;
+            let n_c = (t_chg / dt) as usize;
+            let n_d = (t_dis / dt) as usize;
+            for k in 0..=n_c {
+                let f = k as f64 / n_c as f64;
+                let v = 0.0 + 1.0 * (0.85 * f + 0.15 * f * f);
+                ds.time_s.push(t);
+                ds.e_we_v.push(v);
+                ds.current_a.push(i_app);
+                t += dt;
+            }
+            for k in 1..=n_d {
+                let f = k as f64 / n_d as f64;
+                let v = (1.0 - ir_drop) * (1.0 - 0.85 * f - 0.15 * f * f);
+                ds.time_s.push(t);
+                ds.e_we_v.push(v.max(0.0));
+                ds.current_a.push(-i_app);
+                t += dt;
+            }
+        }
+        ds.ensure_segments();
+        out.push(ds);
+    }
+
+    // 3. PEIS Randles + CPE + Warburg (`R0-p(Q1,R1-W1)`)
+    {
+        let mut ds = ElectrochemDataset::new("demo_peis_randles", "Demo_PEIS_Randles.mpr");
+        ds.metadata.technique = Technique::PEIS;
+        ds.metadata.instrument = "ElectroChem Studio Reference Simulator".to_string();
+        ds.metadata.source_format = "synthetic_peis".to_string();
+        ds.metadata.electrode_area_cm2 = Some(1.0);
+
+        let circuit = parse_circuit("R0-p(Q1,R1-W1)").unwrap();
+        let true_params = [8.5, 4.5e-5, 0.88, 42.0, 12.0]; // Rs=8.5, Q=45u, n=0.88, Rct=42, sigma=12
+        let n_f = 55usize;
+        let mut freq = Vec::with_capacity(n_f);
+        let mut zr = Vec::with_capacity(n_f);
+        let mut zi = Vec::with_capacity(n_f);
+        for k in 0..n_f {
+            let log_f = 5.0 - 7.0 * (k as f64 / (n_f - 1) as f64); // 100 kHz -> 0.01 Hz
+            let f = 10f64.powf(log_f);
+            let z = circuit.eval_impedance(2.0 * PI * f, &true_params);
+            ds.time_s.push(k as f64 * 0.5);
+            freq.push(f);
+            zr.push(z.re);
+            zi.push(z.im);
+        }
+        ds.freq_hz = Some(freq);
+        ds.z_re_ohm = Some(zr);
+        ds.z_im_ohm = Some(zi);
+        ds.ensure_segments();
+        out.push(ds);
+    }
+
+    // 4. LSV OER Electrocatalysis curve (Tafel slope = 60 mV/dec, Rs = 5 Ohm)
+    {
+        let mut ds = ElectrochemDataset::new("demo_lsv_oer", "Demo_LSV_OER.mpt");
+        ds.metadata.technique = Technique::LSV;
+        ds.metadata.instrument = "ElectroChem Studio Reference Simulator".to_string();
+        ds.metadata.source_format = "synthetic_lsv".to_string();
+        ds.metadata.electrode_area_cm2 = Some(1.0);
+        ds.metadata.uncompensated_r_ohm = Some(5.0);
+
+        let j0_ma = 1e-3;
+        let b_v = 0.060; // 60 mV/dec
+        let e_eq = 1.23;
+        let rs = 5.0;
+        for k in 0..160 {
+            let eta = 0.05 + 0.35 * (k as f64 / 159.0);
+            let j_ma = j0_ma * 10f64.powf(eta / b_v);
+            let i_a = j_ma * 1e-3;
+            let e_meas = e_eq + eta + i_a * rs;
+            ds.time_s.push(k as f64 * 0.2);
+            ds.e_we_v.push(e_meas);
+            ds.current_a.push(i_a);
+        }
+        ds.ensure_segments();
+        out.push(ds);
+    }
+
+    // 5. GITT 8-pulse titration curve
+    {
+        let mut ds = ElectrochemDataset::new("demo_gitt_li", "Demo_GITT_LiCoO2.mpr");
+        ds.metadata.technique = Technique::GITT;
+        ds.metadata.instrument = "ElectroChem Studio Reference Simulator".to_string();
+        ds.metadata.source_format = "synthetic_gitt".to_string();
+        ds.metadata.active_mass_g = Some(5.0e-3);
+        ds.metadata.electrode_area_cm2 = Some(1.0);
+
+        let mut t = 0.0;
+        let mut e_ocv = 3.60;
+        let tau = 600.0;
+        for _pulse in 0..8 {
+            // Initial OCV sample
+            for _ in 0..5 {
+                ds.time_s.push(t);
+                ds.e_we_v.push(e_ocv);
+                ds.current_a.push(0.0);
+                t += 10.0;
+            }
+            // Galvanostatic pulse (20 steps of 30s = 600s)
+            let de_ir = 0.015;
+            let de_t = 0.065;
+            let de_s = 0.042;
+            for k in 0..=20 {
+                let frac = (k as f64 / 20.0).sqrt();
+                ds.time_s.push(t);
+                ds.e_we_v.push(e_ocv + de_ir + de_t * frac);
+                ds.current_a.push(0.5e-3);
+                if k < 20 {
+                    t += tau / 20.0;
+                }
+            }
+            // Relaxation to new OCV
+            let e_new = e_ocv + de_s;
+            let e_start_relax = e_ocv + de_t;
+            for k in 1..=20 {
+                let f = (-(k as f64) / 4.5).exp();
+                t += 60.0;
+                ds.time_s.push(t);
+                ds.e_we_v.push(e_new + (e_start_relax - e_new) * f);
+                ds.current_a.push(0.0);
+            }
+            e_ocv = e_new;
+        }
+        ds.ensure_segments();
+        out.push(ds);
+    }
+
+    out
+}
+
+// =========================================================================
+// Tauri v2 IPC Commands (Desktop Windows/Linux/macOS + Mobile iOS)
+// =========================================================================
+
+#[cfg(feature = "gui")]
+mod tauri_commands {
+    use super::*;
+    use tauri::State;
+
+    #[tauri::command]
+    pub fn load_file_cmd(
+        path: String,
+        profile: Option<CustomImportProfile>,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<DatasetSummary, String> {
+        let ds = load_dataset(&PathBuf::from(&path), profile.as_ref()).map_err(String::from)?;
+        Ok(state.insert(ds))
+    }
+
+    #[tauri::command]
+    pub fn inspect_text_preview_cmd(path: String) -> Result<TextPreview, String> {
+        inspect_text_file(&PathBuf::from(&path)).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn load_demo_workspace_cmd(
+        state: State<'_, WorkspaceState>,
+    ) -> Result<Vec<DatasetSummary>, String> {
+        let demos = build_demo_datasets();
+        let summaries = demos.into_iter().map(|d| state.insert(d)).collect();
+        Ok(summaries)
+    }
+
+    #[tauri::command]
+    pub fn list_datasets_cmd(state: State<'_, WorkspaceState>) -> Vec<DatasetSummary> {
+        let map = state.datasets.lock().unwrap();
+        map.values().map(ElectrochemDataset::summary).collect()
+    }
+
+    #[tauri::command]
+    pub fn remove_dataset_cmd(id: String, state: State<'_, WorkspaceState>) -> bool {
+        let mut map = state.datasets.lock().unwrap();
+        map.remove(&id).is_some()
+    }
+
+    #[tauri::command]
+    pub fn update_metadata_cmd(
+        id: String,
+        metadata: PhysicalMetadata,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<DatasetSummary, String> {
+        let mut map = state.datasets.lock().unwrap();
+        let ds = map
+            .get_mut(&id)
+            .ok_or_else(|| format!("Dataset '{id}' not found"))?;
+        ds.metadata = metadata;
+        Ok(ds.summary())
+    }
+
+    #[tauri::command]
+    pub fn get_plot_series_cmd(
+        id: String,
+        x_col: String,
+        y_col: String,
+        cycle_id: Option<u32>,
+        target_points: Option<usize>,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<DownsampledSeries, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&id)
+            .ok_or_else(|| format!("Dataset '{id}' not found"))?;
+        ds.preview_series(&x_col, &y_col, cycle_id, target_points.unwrap_or(4000))
+            .ok_or_else(|| format!("Columns ({x_col}, {y_col}) unavailable for '{id}'"))
+    }
+
+    fn collect_cv_curves(
+        ids: &[String],
+        cycle_id: Option<u32>,
+        state: &WorkspaceState,
+    ) -> Result<Vec<CvCurveInput>, String> {
+        let map = state.datasets.lock().unwrap();
+        let mut curves = Vec::new();
+        for id in ids {
+            let ds = map
+                .get(id)
+                .ok_or_else(|| format!("Dataset '{id}' not found"))?;
+            let (v, i) = if let Some(cid) = cycle_id {
+                let mut fv = Vec::new();
+                let mut fi = Vec::new();
+                for seg in ds.segments.iter().filter(|s| s.cycle_id == cid) {
+                    let s = seg.start_idx.min(ds.e_we_v.len()).min(ds.current_a.len());
+                    let e = seg.end_idx.min(ds.e_we_v.len()).min(ds.current_a.len());
+                    fv.extend_from_slice(&ds.e_we_v[s..e]);
+                    fi.extend_from_slice(&ds.current_a[s..e]);
+                }
+                (fv, fi)
+            } else {
+                (ds.e_we_v.clone(), ds.current_a.clone())
+            };
+            curves.push(CvCurveInput {
+                id: ds.id.clone(),
+                scan_rate_v_s: ds.metadata.scan_rate_v_s.unwrap_or(0.01),
+                potential_v: v,
+                current_a: i,
+            });
+        }
+        Ok(curves)
+    }
+
+    #[tauri::command]
+    pub fn cv_auto_peaks_cmd(
+        dataset_ids: Vec<String>,
+        cycle_id: Option<u32>,
+        prominence_frac: f64,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<Vec<CvPeak>, String> {
+        let curves = collect_cv_curves(&dataset_ids, cycle_id, &state)?;
+        Ok(auto_pick_peaks(&curves, prominence_frac))
+    }
+
+    #[tauri::command]
+    pub fn cv_pick_point_cmd(
+        dataset_id: String,
+        target_v: f64,
+        target_i: f64,
+        group: String,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<Option<CvPeak>, String> {
+        let curves = collect_cv_curves(&[dataset_id], None, &state)?;
+        Ok(curves
+            .first()
+            .and_then(|c| pick_peak_by_point(c, target_v, target_i, &group)))
+    }
+
+    #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
+    pub fn cv_pick_line_cmd(
+        dataset_ids: Vec<String>,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        group: String,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<Vec<CvPeak>, String> {
+        let curves = collect_cv_curves(&dataset_ids, None, &state)?;
+        Ok(pick_peaks_by_line(&curves, x1, y1, x2, y2, &group))
+    }
+
+    #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
+    pub fn cv_pick_box_cmd(
+        dataset_ids: Vec<String>,
+        xmin: f64,
+        xmax: f64,
+        ymin: f64,
+        ymax: f64,
+        group: String,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<Vec<CvPeak>, String> {
+        let curves = collect_cv_curves(&dataset_ids, None, &state)?;
+        Ok(pick_peaks_by_box(&curves, xmin, xmax, ymin, ymax, &group))
+    }
+
+    #[tauri::command]
+    pub fn cv_run_dunn_cmd(
+        dataset_ids: Vec<String>,
+        grid_points: usize,
+        smooth_window: usize,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<DunnResult, String> {
+        let curves = collect_cv_curves(&dataset_ids, None, &state)?;
+        run_dunns_method(&curves, grid_points, smooth_window).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn cv_run_kinetics_cmd(
+        peaks: Vec<CvPeak>,
+        params: KineticsParams,
+    ) -> Result<Vec<GroupKineticsResult>, String> {
+        run_kinetics_analysis(&peaks, &params).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn cv_run_trasatti_cmd(
+        dataset_ids: Vec<String>,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<TrasattiResult, String> {
+        let curves = collect_cv_curves(&dataset_ids, None, &state)?;
+        run_trasatti(&curves).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn cv_run_ecsa_cmd(
+        dataset_ids: Vec<String>,
+        eval_potential_v: Option<f64>,
+        geometric_area_cm2: f64,
+        specific_capacitance_f_cm2: f64,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<EcsaResult, String> {
+        let curves = collect_cv_curves(&dataset_ids, None, &state)?;
+        run_ecsa(
+            &curves,
+            eval_potential_v,
+            geometric_area_cm2,
+            specific_capacitance_f_cm2,
+        )
+        .map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn gcd_analyze_cmd(
+        dataset_id: String,
+        params: GcdParams,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<GcdAnalysisResult, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        analyze_gcd(ds, &params).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn eis_lin_kk_cmd(
+        dataset_id: String,
+        n_voigt: Option<usize>,
+        lambda: f64,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<LinKkResult, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        let f = ds.freq_hz.as_deref().ok_or("Missing freq_hz")?;
+        let zr = ds.z_re_ohm.as_deref().ok_or("Missing z_re_ohm")?;
+        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
+        run_lin_kk(f, zr, zi, n_voigt, lambda).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn eis_fit_circuit_cmd(
+        dataset_id: String,
+        circuit_expr: String,
+        initial_guess: Option<Vec<f64>>,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<CircuitFitResult, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        let f = ds.freq_hz.as_deref().ok_or("Missing freq_hz")?;
+        let zr = ds.z_re_ohm.as_deref().ok_or("Missing z_re_ohm")?;
+        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
+        fit_equivalent_circuit(&circuit_expr, f, zr, zi, initial_guess.as_deref())
+            .map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn eis_drt_cmd(
+        dataset_id: String,
+        n_tau: usize,
+        lambda: f64,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<DrtResult, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        let f = ds.freq_hz.as_deref().ok_or("Missing freq_hz")?;
+        let zr = ds.z_re_ohm.as_deref().ok_or("Missing z_re_ohm")?;
+        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
+        run_drt(f, zr, zi, n_tau, lambda).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn eis_mott_schottky_cmd(
+        dataset_id: String,
+        params: MottSchottkyParams,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<MottSchottkyResult, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
+        run_mott_schottky(&ds.e_we_v, zi, &params).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn lsv_tafel_cmd(
+        dataset_id: String,
+        params: LsvTafelParams,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<LsvTafelResult, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        analyze_lsv_tafel(ds, &params).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn transient_gitt_cmd(
+        dataset_id: String,
+        params: GittParams,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<GittResult, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        analyze_gitt(ds, &params).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn transient_pitt_cmd(
+        dataset_id: String,
+        diffusion_length_cm: f64,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<PittResult, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        analyze_pitt(ds, diffusion_length_cm).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn transient_ca_ocv_cmd(
+        dataset_id: String,
+        params: CottrellParams,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<TransientCaOcvResult, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        analyze_ca_cp_ocv(ds, &params).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn export_dataset_cmd(
+        dataset_id: String,
+        target_path: String,
+        options: ExportOptions,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<String, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        export_dataset(ds, &PathBuf::from(&target_path), &options).map_err(String::from)?;
+        Ok(target_path)
+    }
+}
+
+/// Unified single entry point for Windows desktop and iOS mobile (`aarch64-apple-ios`).
+#[cfg(feature = "gui")]
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .manage(WorkspaceState::default())
+        .invoke_handler(tauri::generate_handler![
+            tauri_commands::load_file_cmd,
+            tauri_commands::inspect_text_preview_cmd,
+            tauri_commands::load_demo_workspace_cmd,
+            tauri_commands::list_datasets_cmd,
+            tauri_commands::remove_dataset_cmd,
+            tauri_commands::update_metadata_cmd,
+            tauri_commands::get_plot_series_cmd,
+            tauri_commands::cv_auto_peaks_cmd,
+            tauri_commands::cv_pick_point_cmd,
+            tauri_commands::cv_pick_line_cmd,
+            tauri_commands::cv_pick_box_cmd,
+            tauri_commands::cv_run_dunn_cmd,
+            tauri_commands::cv_run_kinetics_cmd,
+            tauri_commands::cv_run_trasatti_cmd,
+            tauri_commands::cv_run_ecsa_cmd,
+            tauri_commands::gcd_analyze_cmd,
+            tauri_commands::eis_lin_kk_cmd,
+            tauri_commands::eis_fit_circuit_cmd,
+            tauri_commands::eis_drt_cmd,
+            tauri_commands::eis_mott_schottky_cmd,
+            tauri_commands::lsv_tafel_cmd,
+            tauri_commands::transient_gitt_cmd,
+            tauri_commands::transient_pitt_cmd,
+            tauri_commands::transient_ca_ocv_cmd,
+            tauri_commands::export_dataset_cmd,
+        ])
+        .run(tauri::generate_context!())
+        .expect("Failed to launch ElectroChem Studio Tauri runtime");
+}
+
+#[cfg(not(feature = "gui"))]
+pub fn run() {
+    eprintln!("Built without 'gui' feature; invoke with CLI subcommands (`convert`, `analyze`, `batch`).");
+}
