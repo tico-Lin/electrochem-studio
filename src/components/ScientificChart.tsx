@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import uPlot from "uplot";
 import { Crosshair, Move, RotateCcw, Slash, SquareDashed } from "lucide-react";
-import { useI18n } from "../i18n";
+import { LOCALES, useI18n } from "../i18n";
 import { useTheme } from "../theme";
 import type { CvPeak } from "../types/electrochem";
 
@@ -51,7 +51,7 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
   onPickLine,
   onPickBox,
 }) => {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const { tokens } = useTheme();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const plotRef = useRef<uPlot | null>(null);
@@ -123,12 +123,14 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
       [yMin, yMax],
     ];
 
+    const fontStack = LOCALES[locale].fontStack;
+
     const opts: uPlot.Options = {
       width,
       height,
       scales: {
-        x: { time: false, range: () => [xMin, xMax] },
-        y: { range: () => [yMin, yMax] },
+        x: { time: false, range: (_u, min, max) => [min, max] },
+        y: { range: (_u, min, max) => [min, max] },
       },
       cursor: {
         drag: { x: tool === "pan", y: tool === "pan", uni: 10 },
@@ -140,16 +142,16 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
           stroke: tokens.plotText,
           grid: { stroke: tokens.plotGrid, width: 1 },
           ticks: { stroke: tokens.plotAxis, width: 1 },
-          font: "11px var(--ec-font-sans)",
-          labelFont: "600 12px var(--ec-font-sans)",
+          font: `11px ${fontStack}`,
+          labelFont: `600 12px ${fontStack}`,
         },
         {
           label: yLabel,
           stroke: tokens.plotText,
           grid: { stroke: tokens.plotGrid, width: 1 },
           ticks: { stroke: tokens.plotAxis, width: 1 },
-          font: "11px var(--ec-font-sans)",
-          labelFont: "600 12px var(--ec-font-sans)",
+          font: `11px ${fontStack}`,
+          labelFont: `600 12px ${fontStack}`,
           size: 64,
         },
       ],
@@ -198,7 +200,7 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
               ctx.beginPath();
               ctx.arc(px, py, 4.5 * devicePixelRatio, 0, Math.PI * 2);
               ctx.fill();
-              ctx.font = `bold ${10 * devicePixelRatio}px sans-serif`;
+              ctx.font = `600 ${10 * devicePixelRatio}px ${fontStack}`;
               ctx.fillText(p.group, px + 6 * devicePixelRatio, py - 5 * devicePixelRatio);
             }
 
@@ -238,7 +240,7 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
       u.destroy();
       plotRef.current = null;
     };
-  }, [traces, xLabel, yLabel, equalAspect, peaks, tokens, tool, zoomKey]);
+  }, [traces, xLabel, yLabel, equalAspect, peaks, tokens, tool, zoomKey, locale]);
 
   const toDataCoords = (clientX: number, clientY: number): [number, number] | null => {
     const u = plotRef.current;
