@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag to publish Windows release assets to (e.g. v1.0.0)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -165,11 +171,29 @@ jobs:
             exit 1
           fi
           SCHEME=$(xcodebuild -list -json -project "$XCODEPROJ" | python3 -c 'import json,sys; schemes=json.load(sys.stdin)["project"]["schemes"]; ios=[s for s in schemes if "iOS" in s]; print(ios[0] if ios else schemes[0])')
-          echo "Building unsigned iOS project: $XCODEPROJ (scheme: $SCHEME)"
+          CONFIG=$(xcodebuild -list -json -project "$XCODEPROJ" | python3 -c 'import json,sys; cfgs=json.load(sys.stdin)["project"]["configurations"]; rel=[c for c in cfgs if c.lower()=="release"]; print(rel[0] if rel else cfgs[0])')
+          echo "Staging prebuilt aarch64-apple-ios staticlib for config=$CONFIG..."
+          mkdir -p "src-tauri/gen/apple/Externals/arm64/${CONFIG}" "src-tauri/gen/apple/assets"
+          cp src-tauri/target/aarch64-apple-ios/release/libelectrochem_studio_lib.a \
+             "src-tauri/gen/apple/Externals/arm64/${CONFIG}/libapp.a"
+          python3 - <<'PY'
+          import pathlib, re
+          pbx = next(pathlib.Path("src-tauri/gen/apple").glob("*.xcodeproj/project.pbxproj"))
+          text = pbx.read_text()
+          patched, n = re.subn(
+              r'shellScript = "(?:[^"\\]|\\.)*xcode-script(?:[^"\\]|\\.)*";',
+              'shellScript = "echo Using prebuilt aarch64-apple-ios libapp.a";',
+              text,
+          )
+          assert n >= 1, "Failed to find xcode-script Build Rust Code phase in project.pbxproj"
+          pbx.write_text(patched)
+          print(f"Patched {n} Build Rust Code phase(s) in {pbx}")
+          PY
+          echo "Building unsigned iOS project: $XCODEPROJ (scheme: $SCHEME, config: $CONFIG)"
           xcodebuild \
             -project "$XCODEPROJ" \
             -scheme "$SCHEME" \
-            -configuration Release \
+            -configuration "$CONFIG" \
             -sdk iphoneos \
             -arch arm64 \
             CODE_SIGNING_ALLOWED=NO \
@@ -181,7 +205,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-windows, verify-ios]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     runs-on: ubuntu-latest
     steps:
       - name: Download Windows installers artifact
@@ -193,8 +217,9 @@ jobs:
       - name: Create or update GitHub Release with Windows .exe & .msi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           ls -la release-assets
           cat <<EOF > release-notes.md
           ElectroChem Studio ${TAG} — Universal desktop (Windows WebView2) & mobile (iOS) electrochemistry suite built with Tauri v2 & Rust.
