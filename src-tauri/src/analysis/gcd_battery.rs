@@ -15,6 +15,15 @@ pub enum IrDropMode {
     Traditional,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionBaseMode {
+    Cycle1,
+    #[default]
+    MaxFirst5,
+    CustomCycle,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcdParams {
     pub active_mass_g: f64,
@@ -23,6 +32,10 @@ pub struct GcdParams {
     pub ir_drop_mode: IrDropMode,
     pub dqdv_smooth_window: usize,
     pub dqdv_poly_order: usize,
+    #[serde(default)]
+    pub retention_base_mode: RetentionBaseMode,
+    #[serde(default)]
+    pub retention_custom_cycle: Option<u32>,
 }
 
 impl Default for GcdParams {
@@ -34,6 +47,8 @@ impl Default for GcdParams {
             ir_drop_mode: IrDropMode::Auto,
             dqdv_smooth_window: 11,
             dqdv_poly_order: 3,
+            retention_base_mode: RetentionBaseMode::MaxFirst5,
+            retention_custom_cycle: None,
         }
     }
 }
@@ -52,6 +67,10 @@ pub struct GcdCycleMetrics {
     pub v_extrap_v: f64,
     pub ir_drop_v: f64,
     pub ir_fit_r2: f64,
+    pub ir_fit_slope: f64,
+    pub ir_fit_intercept: f64,
+    pub ir_fit_start_idx: usize,
+    pub ir_fit_end_idx: usize,
     pub ir_mode_used: String,
     pub esr_ohm: f64,
     pub mean_r_we_ohm: Option<f64>,
@@ -91,10 +110,41 @@ pub struct DqDvCurve {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcdPlateauCurve {
+    pub cycle: u32,
+    pub charge_q_mah_g: Vec<f64>,
+    pub charge_v: Vec<f64>,
+    pub discharge_q_mah_g: Vec<f64>,
+    pub discharge_v: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcdCycleIrProfile {
+    pub cycle: u32,
+    pub t_peak_s: f64,
+    pub v_peak_v: f64,
+    pub v_extrap_v: f64,
+    pub t_fit_start_s: f64,
+    pub t_fit_end_s: f64,
+    pub ir_fit_slope: f64,
+    pub ir_fit_intercept: f64,
+    pub ir_fit_r2: f64,
+    pub ir_drop_v: f64,
+    pub esr_ohm: f64,
+    pub ir_mode_used: String,
+    pub time_s: Vec<f64>,
+    pub voltage_v: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcdAnalysisResult {
     pub segmentation_method: String,
+    pub retention_base_mode: RetentionBaseMode,
+    pub retention_base_cycle: u32,
+    pub retention_base_q_mah_g: f64,
     pub cycles: Vec<GcdCycleMetrics>,
     pub dqdv_curves: Vec<DqDvCurve>,
+    pub plateau_curves: Vec<GcdPlateauCurve>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -186,24 +236,44 @@ pub fn analyze_gcd(dataset: &ElectrochemDataset, params: &GcdParams) -> Result<G
 
     cycles.sort_by_key(|c| c.cycle);
 
-    // Compute capacity retention relative to cycle 1
-    let q0 = cycles
-        .first()
-        .map(|c| c.q_discharge_mah_g)
-        .unwrap_or(0.0);
+    // Compute capacity retention relative to selected reference mode
+    let (retention_base_cycle, retention_base_q_mah_g) = match params.retention_base_mode {
+        RetentionBaseMode::Cycle1 => cycles
+            .first()
+            .map(|c| (c.cycle, c.q_discharge_mah_g))
+            .unwrap_or((1, 0.0)),
+        RetentionBaseMode::MaxFirst5 => cycles
+            .iter()
+            .take(5)
+            .max_by(|a, b| a.q_discharge_mah_g.total_cmp(&b.q_discharge_mah_g))
+            .map(|c| (c.cycle, c.q_discharge_mah_g))
+            .unwrap_or((1, 0.0)),
+        RetentionBaseMode::CustomCycle => {
+            let target = params.retention_custom_cycle.unwrap_or(1);
+            cycles
+                .iter()
+                .find(|c| c.cycle == target)
+                .or_else(|| {
+                    cycles.iter().min_by_key(|c| c.cycle.abs_diff(target))
+                })
+                .map(|c| (c.cycle, c.q_discharge_mah_g))
+                .unwrap_or((1, 0.0))
+        }
+    };
     for c in &mut cycles {
-        c.retention_pct = if q0 > 1e-12 {
-            (c.q_discharge_mah_g / q0) * 100.0
+        c.retention_pct = if retention_base_q_mah_g > 1e-12 {
+            (c.q_discharge_mah_g / retention_base_q_mah_g) * 100.0
         } else {
             100.0
         };
     }
 
-    // Compute dQ/dV with Savitzky-Golay smoothing for representative cycles (up to 10 evenly spaced cycles)
-    let dqdv_indices = select_representative_cycles(cycles.len(), 10);
-    let dqdv_curves: Vec<DqDvCurve> = dqdv_indices
-        .into_par_iter()
-        .map(|ci| {
+    // Compute dQ/dV with Savitzky-Golay smoothing and V-vs-Capacity plateau evolution curves
+    // for representative cycles (up to 10 evenly spaced cycles)
+    let rep_indices = select_representative_cycles(cycles.len(), 10);
+    let dqdv_curves: Vec<DqDvCurve> = rep_indices
+        .par_iter()
+        .map(|&ci| {
             let cyc = &cycles[ci];
             compute_dq_dv(
                 cyc,
@@ -215,6 +285,11 @@ pub fn analyze_gcd(dataset: &ElectrochemDataset, params: &GcdParams) -> Result<G
                 params.dqdv_poly_order,
             )
         })
+        .collect();
+
+    let plateau_curves: Vec<GcdPlateauCurve> = rep_indices
+        .par_iter()
+        .map(|&ci| compute_plateau_curve(&cycles[ci], t, v, i_slice, mass_g))
         .collect();
 
     // Physical validity diagnostic checks
@@ -230,8 +305,12 @@ pub fn analyze_gcd(dataset: &ElectrochemDataset, params: &GcdParams) -> Result<G
 
     Ok(GcdAnalysisResult {
         segmentation_method: seg_method.to_string(),
+        retention_base_mode: params.retention_base_mode,
+        retention_base_cycle,
+        retention_base_q_mah_g,
         cycles,
         dqdv_curves,
+        plateau_curves,
         diagnostics,
     })
 }
@@ -418,14 +497,19 @@ fn compute_single_cycle(
     let i_start = p_idx + ((0.02 * d_len as f64) as usize).max(1);
     let i_end = (p_idx + ((0.15 * d_len as f64) as usize).max(4)).min(v_idx);
 
-    let (v_extrap_lin, r2_lin) = if i_end > i_start + 1 {
+    let (v_extrap_lin, r2_lin, ir_fit_slope, ir_fit_intercept) = if i_end > i_start + 1 {
         if let Some(fit) = linear_regression(&t[i_start..=i_end], &v[i_start..=i_end]) {
-            (fit.slope * t[p_idx] + fit.intercept, fit.r_squared)
+            (
+                fit.slope * t[p_idx] + fit.intercept,
+                fit.r_squared,
+                fit.slope,
+                fit.intercept,
+            )
         } else {
-            (v[p_idx + 1], 0.0)
+            (v[p_idx + 1], 0.0, 0.0, v[p_idx + 1])
         }
     } else {
-        (v[p_idx + 1], 0.0)
+        (v[p_idx + 1], 0.0, 0.0, v[p_idx + 1])
     };
 
     let v_peak = v[p_idx];
@@ -543,6 +627,10 @@ fn compute_single_cycle(
         v_extrap_v: v_extrap,
         ir_drop_v,
         ir_fit_r2: r2_lin,
+        ir_fit_slope,
+        ir_fit_intercept,
+        ir_fit_start_idx: i_start,
+        ir_fit_end_idx: i_end,
         ir_mode_used: ir_mode_used.to_string(),
         esr_ohm,
         mean_r_we_ohm,
@@ -572,6 +660,105 @@ fn select_representative_cycles(total: usize, max_curves: usize) -> Vec<usize> {
     }
     out.dedup();
     out
+}
+
+fn compute_plateau_curve(
+    cyc: &GcdCycleMetrics,
+    t: &[f64],
+    v: &[f64],
+    i_slice: Option<&[f64]>,
+    mass_g: f64,
+) -> GcdPlateauCurve {
+    let build_branch = |start: usize, end: usize| -> (Vec<f64>, Vec<f64>) {
+        if end <= start {
+            return (Vec::new(), Vec::new());
+        }
+        let len = end - start + 1;
+        let stride = (len / 240).max(1);
+        let mut q_out = Vec::with_capacity((len / stride) + 2);
+        let mut v_out = Vec::with_capacity((len / stride) + 2);
+        let mut cum_q = 0.0;
+        q_out.push(0.0);
+        v_out.push(v[start]);
+        for k in 1..len {
+            let dt = (t[start + k] - t[start + k - 1]).max(0.0);
+            let i_a = i_slice
+                .map(|arr| 0.5 * (arr[start + k].abs() + arr[start + k - 1].abs()))
+                .unwrap_or(cyc.applied_current_a);
+            cum_q += (i_a * dt) / (3.6 * mass_g);
+            if k % stride == 0 || k == len - 1 {
+                q_out.push(cum_q);
+                v_out.push(v[start + k]);
+            }
+        }
+        (q_out, v_out)
+    };
+
+    let (charge_q_mah_g, charge_v) = build_branch(cyc.start_idx, cyc.peak_idx);
+    let (discharge_q_mah_g, discharge_v) = build_branch(cyc.peak_idx, cyc.valley_idx);
+    GcdPlateauCurve {
+        cycle: cyc.cycle,
+        charge_q_mah_g,
+        charge_v,
+        discharge_q_mah_g,
+        discharge_v,
+    }
+}
+
+/// Extract exact single-cycle discharge waveform and linear IR fit anchors for interactive inspection.
+pub fn extract_gcd_cycle_ir_profile(
+    dataset: &ElectrochemDataset,
+    cyc: &GcdCycleMetrics,
+) -> Result<GcdCycleIrProfile> {
+    let n = dataset.time_s.len().min(dataset.e_we_v.len());
+    if n == 0 || cyc.peak_idx >= n || cyc.valley_idx >= n || cyc.valley_idx <= cyc.peak_idx {
+        return Err(ElectrochemError::Analysis {
+            module: "gcd_battery".to_string(),
+            message: format!("Cycle {} indices out of range for IR profile extraction.", cyc.cycle),
+        });
+    }
+
+    let pre_ctx = cyc.peak_idx.saturating_sub(cyc.start_idx).min(8);
+    let win_start = cyc.peak_idx - pre_ctx;
+    let win_end = cyc.valley_idx;
+    let total_len = win_end - win_start + 1;
+    let stride = (total_len / 600).max(1);
+
+    let mut time_s = Vec::with_capacity((total_len / stride) + 12);
+    let mut voltage_v = Vec::with_capacity((total_len / stride) + 12);
+    for idx in win_start..=win_end {
+        let must_keep = idx == win_start
+            || idx == cyc.peak_idx
+            || idx == cyc.peak_idx + 1
+            || idx == cyc.ir_fit_start_idx
+            || idx == cyc.ir_fit_end_idx
+            || idx == win_end
+            || (idx >= cyc.peak_idx && idx <= cyc.ir_fit_end_idx);
+        if must_keep || (idx - win_start) % stride == 0 {
+            time_s.push(dataset.time_s[idx]);
+            voltage_v.push(dataset.e_we_v[idx]);
+        }
+    }
+
+    let fit_s = cyc.ir_fit_start_idx.min(n - 1);
+    let fit_e = cyc.ir_fit_end_idx.min(n - 1);
+
+    Ok(GcdCycleIrProfile {
+        cycle: cyc.cycle,
+        t_peak_s: dataset.time_s[cyc.peak_idx],
+        v_peak_v: cyc.v_peak_v,
+        v_extrap_v: cyc.v_extrap_v,
+        t_fit_start_s: dataset.time_s[fit_s],
+        t_fit_end_s: dataset.time_s[fit_e],
+        ir_fit_slope: cyc.ir_fit_slope,
+        ir_fit_intercept: cyc.ir_fit_intercept,
+        ir_fit_r2: cyc.ir_fit_r2,
+        ir_drop_v: cyc.ir_drop_v,
+        esr_ohm: cyc.esr_ohm,
+        ir_mode_used: cyc.ir_mode_used.clone(),
+        time_s,
+        voltage_v,
+    })
 }
 
 fn compute_dq_dv(

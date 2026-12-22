@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "uplot/dist/uPlot.min.css";
 
 :root {
   --ec-font-sans: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
@@ -81,8 +80,13 @@ body,
   transition: opacity 120ms ease, border-color 120ms ease;
 }
 
-.ec-btn:hover {
+.ec-btn:hover:not(:disabled) {
   border-color: var(--ec-accent);
+}
+
+.ec-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .ec-btn-primary {
@@ -92,12 +96,6 @@ body,
   font-weight: 600;
 }
 
-.ec-btn-primary:hover {
+.ec-btn-primary:hover:not(:disabled) {
   opacity: 0.92;
-}
-
-/* Synchronized uPlot legend styling */
-.uplot .u-legend {
-  font-size: 11px;
-  color: var(--ec-plot-text);
 }

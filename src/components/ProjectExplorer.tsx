@@ -8,6 +8,7 @@ interface ProjectExplorerProps {
   activeId: string | null;
   selectedIds: string[];
   selectedCycle: number | null;
+  isDragging?: boolean;
   onSelectActive: (id: string) => void;
   onToggleMultiSelect: (id: string) => void;
   onRemoveDataset: (id: string) => void;
@@ -21,6 +22,7 @@ export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
   activeId,
   selectedIds,
   selectedCycle,
+  isDragging = false,
   onSelectActive,
   onToggleMultiSelect,
   onRemoveDataset,
@@ -33,26 +35,33 @@ export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
 
   return (
     <aside className="ec-panel flex flex-col h-full border-r overflow-hidden">
-      <div className="px-3 py-2 border-b flex items-center justify-between" style={{ borderColor: "var(--ec-border)" }}>
+      <div
+        className="px-3 py-2 border-b flex items-center justify-between"
+        style={{ borderColor: "var(--ec-border)" }}
+      >
         <span className="text-xs font-semibold uppercase tracking-wider">{t("explorer.title")}</span>
         <span className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
           {datasets.length}
         </span>
       </div>
 
-      {/* Dropzone / quick import CTA */}
+      {/* Interactive Dropzone / Quick Import CTA */}
       <button
         type="button"
         onClick={onImportClick}
-        className="m-2 p-2.5 rounded-lg border border-dashed text-left transition-colors hover:opacity-90 flex items-center gap-2 cursor-pointer"
+        className="m-2 p-2.5 rounded-lg border-2 border-dashed text-left transition-all flex items-center gap-2 cursor-pointer"
         style={{
-          borderColor: "var(--ec-border)",
-          backgroundColor: "var(--ec-bg)",
+          borderColor: isDragging ? "var(--ec-accent)" : "var(--ec-border)",
+          backgroundColor: isDragging ? "var(--ec-surface-elevated)" : "var(--ec-bg)",
+          boxShadow: isDragging ? "0 0 0 2px var(--ec-accent)" : undefined,
         }}
       >
         <UploadCloud size={16} style={{ color: "var(--ec-accent)" }} className="shrink-0" />
-        <span className="text-[11px] leading-snug" style={{ color: "var(--ec-text-muted)" }}>
-          {t("explorer.dropHint")}
+        <span
+          className="text-[11px] leading-snug"
+          style={{ color: isDragging ? "var(--ec-text)" : "var(--ec-text-muted)" }}
+        >
+          {isDragging ? t("drop.overlayTitle") : t("explorer.dropHint")}
         </span>
       </button>
 
@@ -86,7 +95,7 @@ export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
                       }}
                       className="p-0.5 cursor-pointer"
                       style={{ color: isChecked ? "var(--ec-accent)" : "var(--ec-text-muted)" }}
-                      title="Multi-select for CV Kinetics"
+                      title={t("cv.selectedCurves")}
                     >
                       {isChecked ? <CheckSquare size={14} /> : <Square size={14} />}
                     </button>
@@ -149,7 +158,7 @@ export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
                 <option value="">{t("explorer.allCycles")}</option>
                 {activeDs.cycles.map((c) => (
                   <option key={c} value={c}>
-                    Cycle {c}
+                    {t("axis.cycle")} #{c}
                   </option>
                 ))}
               </select>

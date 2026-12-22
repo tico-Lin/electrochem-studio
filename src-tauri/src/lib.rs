@@ -26,7 +26,10 @@ use crate::analysis::eis::{
     LinKkResult, MottSchottkyParams, MottSchottkyResult,
 };
 #[cfg(feature = "gui")]
-use crate::analysis::gcd_battery::{analyze_gcd, GcdAnalysisResult, GcdParams};
+use crate::analysis::gcd_battery::{
+    analyze_gcd, extract_gcd_cycle_ir_profile, GcdAnalysisResult, GcdCycleIrProfile,
+    GcdCycleMetrics, GcdParams,
+};
 #[cfg(feature = "gui")]
 use crate::analysis::lsv_tafel::{analyze_lsv_tafel, LsvTafelParams, LsvTafelResult};
 #[cfg(feature = "gui")]
@@ -120,7 +123,7 @@ pub fn build_demo_datasets() -> Vec<ElectrochemDataset> {
         out.push(ds);
     }
 
-    // 2. GCD 5-cycle supercapacitor/pseudocapacitor with realistic IR drop
+    // 2. GCD 20-cycle pseudocapacitor/battery with realistic 3-cycle activation, fade, IR drop & Rwe
     {
         let mut ds = ElectrochemDataset::new("demo_gcd_1Ag", "Demo_GCD_1Ag.mpr");
         ds.metadata.technique = Technique::GCD;
@@ -133,30 +136,40 @@ pub fn build_demo_datasets() -> Vec<ElectrochemDataset> {
         let mut t = 0.0;
         let dt = 0.5;
         let i_app = 2.0e-3;
-        for cyc in 0..5 {
-            let retention = 1.0 - 0.015 * cyc as f64;
-            let t_chg = 100.0 * retention;
-            let t_dis = 98.5 * retention;
-            let ir_drop = 0.045 + 0.004 * cyc as f64;
+        let mut r_we = Vec::new();
+        for cyc in 0..20 {
+            let activation = match cyc {
+                0 => 0.92,
+                1 => 0.97,
+                2 => 1.00,
+                _ => 1.0 - 0.008 * (cyc - 2) as f64,
+            };
+            let t_chg = 100.0 * activation;
+            let t_dis = (97.5 + 0.1 * (cyc.min(5) as f64)) * activation;
+            let ir_drop = 0.042 + 0.0018 * cyc as f64;
+            let r_val = 10.5 + 0.35 * cyc as f64;
             let n_c = (t_chg / dt) as usize;
             let n_d = (t_dis / dt) as usize;
             for k in 0..=n_c {
                 let f = k as f64 / n_c as f64;
-                let v = 0.0 + 1.0 * (0.85 * f + 0.15 * f * f);
+                let v = 0.0 + 1.0 * (0.80 * f + 0.20 * f * f);
                 ds.time_s.push(t);
                 ds.e_we_v.push(v);
                 ds.current_a.push(i_app);
+                r_we.push(r_val);
                 t += dt;
             }
             for k in 1..=n_d {
                 let f = k as f64 / n_d as f64;
-                let v = (1.0 - ir_drop) * (1.0 - 0.85 * f - 0.15 * f * f);
+                let v = (1.0 - ir_drop) * (1.0 - 0.80 * f - 0.20 * f * f);
                 ds.time_s.push(t);
                 ds.e_we_v.push(v.max(0.0));
                 ds.current_a.push(-i_app);
+                r_we.push(r_val);
                 t += dt;
             }
         }
+        ds.r_we_ohm = Some(r_we);
         ds.ensure_segments();
         out.push(ds);
     }
@@ -494,6 +507,64 @@ mod tauri_commands {
     }
 
     #[tauri::command]
+    pub fn get_gcd_cycle_ir_profile_cmd(
+        dataset_id: String,
+        cycle_metrics: GcdCycleMetrics,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<GcdCycleIrProfile, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        extract_gcd_cycle_ir_profile(ds, &cycle_metrics).map_err(String::from)
+    }
+
+    #[derive(serde::Serialize)]
+    pub struct EisBodeSpectrum {
+        pub freq_hz: Vec<f64>,
+        pub z_re_ohm: Vec<f64>,
+        pub z_im_ohm: Vec<f64>,
+        pub z_mag_ohm: Vec<f64>,
+        pub phase_deg: Vec<f64>,
+    }
+
+    #[tauri::command]
+    pub fn get_eis_bode_cmd(
+        dataset_id: String,
+        state: State<'_, WorkspaceState>,
+    ) -> Result<EisBodeSpectrum, String> {
+        let map = state.datasets.lock().unwrap();
+        let ds = map
+            .get(&dataset_id)
+            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+        let f = ds.freq_hz.as_deref().ok_or("Missing freq_hz")?;
+        let zr = ds.z_re_ohm.as_deref().ok_or("Missing z_re_ohm")?;
+        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
+        let n = f.len().min(zr.len()).min(zi.len());
+        let mut freq_hz = Vec::with_capacity(n);
+        let mut z_re_ohm = Vec::with_capacity(n);
+        let mut z_im_ohm = Vec::with_capacity(n);
+        let mut z_mag_ohm = Vec::with_capacity(n);
+        let mut phase_deg = Vec::with_capacity(n);
+        for k in 0..n {
+            if f[k].is_finite() && f[k] > 0.0 && zr[k].is_finite() && zi[k].is_finite() {
+                freq_hz.push(f[k]);
+                z_re_ohm.push(zr[k]);
+                z_im_ohm.push(zi[k]);
+                z_mag_ohm.push(zr[k].hypot(zi[k]));
+                phase_deg.push(zi[k].atan2(zr[k]).to_degrees());
+            }
+        }
+        Ok(EisBodeSpectrum {
+            freq_hz,
+            z_re_ohm,
+            z_im_ohm,
+            z_mag_ohm,
+            phase_deg,
+        })
+    }
+
+    #[tauri::command]
     pub fn eis_lin_kk_cmd(
         dataset_id: String,
         n_voigt: Option<usize>,
@@ -652,6 +723,8 @@ pub fn run() {
             tauri_commands::cv_run_trasatti_cmd,
             tauri_commands::cv_run_ecsa_cmd,
             tauri_commands::gcd_analyze_cmd,
+            tauri_commands::get_gcd_cycle_ir_profile_cmd,
+            tauri_commands::get_eis_bode_cmd,
             tauri_commands::eis_lin_kk_cmd,
             tauri_commands::eis_fit_circuit_cmd,
             tauri_commands::eis_drt_cmd,

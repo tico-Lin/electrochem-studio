@@ -196,12 +196,23 @@ export interface GroupKineticsResult {
   diagnostics: Diagnostic[];
 }
 
+export interface LinearFit {
+  slope: number;
+  intercept: number;
+  r_squared: number;
+  std_err: number;
+  fitted_y: number[];
+  residuals: number[];
+}
+
 export interface TrasattiResult {
   q_total_c: number;
   q_outer_c: number;
   q_inner_c: number;
   outer_pct: number;
   inner_pct: number;
+  fit_inv_q_vs_sqrt_v?: LinearFit;
+  fit_q_vs_inv_sqrt_v?: LinearFit;
   scan_rates_v_s: number[];
   charges_c: number[];
   diagnostics: Diagnostic[];
@@ -214,10 +225,18 @@ export interface EcsaResult {
   roughness_factor: number;
   eval_potential_v: number;
   specific_capacitance_f_cm2: number;
+  scan_rates_v_s?: number[];
+  half_delta_i_a?: number[];
+  fit?: LinearFit;
 }
+
+export type RetentionBaseMode = "cycle1" | "max_first5" | "custom_cycle";
 
 export interface GcdCycleMetrics {
   cycle: number;
+  start_idx: number;
+  peak_idx: number;
+  valley_idx: number;
   dt_charge_s: number;
   dt_discharge_s: number;
   applied_current_a: number;
@@ -226,6 +245,10 @@ export interface GcdCycleMetrics {
   v_extrap_v: number;
   ir_drop_v: number;
   ir_fit_r2: number;
+  ir_fit_slope: number;
+  ir_fit_intercept: number;
+  ir_fit_start_idx: number;
+  ir_fit_end_idx: number;
   ir_mode_used: string;
   esr_ohm: number;
   mean_r_we_ohm: number | null;
@@ -252,11 +275,48 @@ export interface DqDvCurve {
   plateaus: { potential_v: number; dq_dv_mah_g_v: number; phase: string }[];
 }
 
+export interface GcdPlateauCurve {
+  cycle: number;
+  charge_q_mah_g: number[];
+  charge_v: number[];
+  discharge_q_mah_g: number[];
+  discharge_v: number[];
+}
+
+export interface GcdCycleIrProfile {
+  cycle: number;
+  t_peak_s: number;
+  v_peak_v: number;
+  v_extrap_v: number;
+  t_fit_start_s: number;
+  t_fit_end_s: number;
+  ir_fit_slope: number;
+  ir_fit_intercept: number;
+  ir_fit_r2: number;
+  ir_drop_v: number;
+  esr_ohm: number;
+  ir_mode_used: string;
+  time_s: number[];
+  voltage_v: number[];
+}
+
 export interface GcdAnalysisResult {
   segmentation_method: string;
+  retention_base_mode: RetentionBaseMode;
+  retention_base_cycle: number;
+  retention_base_q_mah_g: number;
   cycles: GcdCycleMetrics[];
   dqdv_curves: DqDvCurve[];
+  plateau_curves: GcdPlateauCurve[];
   diagnostics: Diagnostic[];
+}
+
+export interface EisBodeSpectrum {
+  freq_hz: number[];
+  z_re_ohm: number[];
+  z_im_ohm: number[];
+  z_mag_ohm: number[];
+  phase_deg: number[];
 }
 
 export interface LinKkResult {
@@ -311,6 +371,7 @@ export interface DrtResult {
 }
 
 export interface LsvTafelResult {
+  e_raw_v: number[];
   e_corrected_v: number[];
   current_density_ma_cm2: number[];
   overpotential_v: number[];
@@ -329,17 +390,25 @@ export interface LsvTafelResult {
   diagnostics: Diagnostic[];
 }
 
+export interface GittPulseMetric {
+  pulse_index: number;
+  soc_pct: number;
+  tau_s: number;
+  delta_e_s_v: number;
+  delta_e_t_v: number;
+  ir_drop_v: number;
+  d_chem_cm2_s: number;
+  e_ocv_end_v: number;
+  pulse_start_idx?: number;
+  pulse_end_idx?: number;
+  relax_end_idx?: number;
+  pulse_start_time_s?: number;
+  pulse_end_time_s?: number;
+  relax_end_time_s?: number;
+}
+
 export interface GittResult {
-  pulses: {
-    pulse_index: number;
-    soc_pct: number;
-    tau_s: number;
-    delta_e_s_v: number;
-    delta_e_t_v: number;
-    ir_drop_v: number;
-    d_chem_cm2_s: number;
-    e_ocv_end_v: number;
-  }[];
+  pulses: GittPulseMetric[];
   mean_d_chem_cm2_s: number;
   min_d_chem_cm2_s: number;
   max_d_chem_cm2_s: number;

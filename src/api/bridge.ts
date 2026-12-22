@@ -9,14 +9,18 @@ import type {
   DrtResult,
   DunnResult,
   EcsaResult,
+  EisBodeSpectrum,
   ExportFormat,
   GcdAnalysisResult,
+  GcdCycleIrProfile,
+  GcdCycleMetrics,
   GittResult,
   GroupKineticsResult,
   LinKkResult,
   LsvTafelResult,
   PhysicalMetadata,
   PublicationPreset,
+  RetentionBaseMode,
   TextPreview,
   TrasattiResult,
 } from "../types/electrochem";
@@ -167,9 +171,20 @@ export const backend = {
       ir_drop_mode: "Auto" | "ForcedLinear" | "Traditional";
       dqdv_smooth_window: number;
       dqdv_poly_order: number;
+      retention_base_mode: RetentionBaseMode;
+      retention_custom_cycle: number | null;
     }
   ): Promise<GcdAnalysisResult> =>
     invoke("gcd_analyze_cmd", { datasetId, params }),
+
+  getGcdCycleIrProfile: (
+    datasetId: string,
+    cycleMetrics: GcdCycleMetrics
+  ): Promise<GcdCycleIrProfile> =>
+    invoke("get_gcd_cycle_ir_profile_cmd", { datasetId, cycleMetrics }),
+
+  getEisBode: (datasetId: string): Promise<EisBodeSpectrum> =>
+    invoke("get_eis_bode_cmd", { datasetId }),
 
   eisLinKk: (datasetId: string, nVoigt: number | null, lambda = 1e-6): Promise<LinKkResult> =>
     invoke("eis_lin_kk_cmd", { datasetId, nVoigt, lambda }),

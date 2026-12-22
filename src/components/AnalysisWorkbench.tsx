@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Play } from "lucide-react";
 import { useI18n } from "../i18n";
 import type {
@@ -13,6 +13,7 @@ import type {
   GroupKineticsResult,
   LinKkResult,
   LsvTafelResult,
+  RetentionBaseMode,
   TrasattiResult,
 } from "../types/electrochem";
 
@@ -32,6 +33,13 @@ export interface AnalysisResultsBundle {
   gitt: GittResult | null;
 }
 
+export interface GcdRunConfig {
+  irMode: "Auto" | "ForcedLinear" | "Traditional";
+  smoothWin: number;
+  retentionBaseMode: RetentionBaseMode;
+  retentionCustomCycle: number | null;
+}
+
 interface AnalysisWorkbenchProps {
   activeTab: AnalysisTab;
   onChangeTab: (tab: AnalysisTab) => void;
@@ -39,6 +47,7 @@ interface AnalysisWorkbenchProps {
   selectedCvCount: number;
   busy: boolean;
   results: AnalysisResultsBundle;
+  recomputeSignal?: number;
   onCvAutoPeaks: () => void;
   onCvDunn: (gridPoints: number, smoothWindow: number) => void;
   onCvKinetics: (params: {
@@ -49,7 +58,7 @@ interface AnalysisWorkbenchProps {
     use_baseline_corrected: boolean;
   }) => void;
   onCvTrasattiEcsa: () => void;
-  onGcdAnalyze: (irMode: "Auto" | "ForcedLinear" | "Traditional", smoothWin: number) => void;
+  onGcdAnalyze: (cfg: GcdRunConfig) => void;
   onEisLinKk: () => void;
   onEisFit: (circuit: string) => void;
   onEisDrt: (lambda: number) => void;
@@ -64,6 +73,7 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
   selectedCvCount,
   busy,
   results,
+  recomputeSignal = 0,
   onCvAutoPeaks,
   onCvDunn,
   onCvKinetics,
@@ -84,15 +94,17 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
   const [useBaseline, setUseBaseline] = useState(true);
   const [dunnGrid, setDunnGrid] = useState(200);
 
-  // GCD parameters
+  // GCD parameters (default MaxFirst5 to avoid initial activation distortion)
   const [irMode, setIrMode] = useState<"Auto" | "ForcedLinear" | "Traditional">("Auto");
   const [dqdvSmooth, setDqdvSmooth] = useState(11);
+  const [retentionBaseMode, setRetentionBaseMode] = useState<RetentionBaseMode>("max_first5");
+  const [retentionCustomCycle, setRetentionCustomCycle] = useState<number>(1);
 
   // EIS parameters
   const [circuitExpr, setCircuitExpr] = useState("R0-p(Q1,R1-W1)");
   const [drtLambda, setDrtLambda] = useState(0.01);
 
-  // LSV parameters
+  // LSV parameters — synchronized with activeDataset whenever file or Rs metadata changes
   const [eqPotential, setEqPotential] = useState(1.23);
   const [irFrac, setIrFrac] = useState(100);
   const [manualRs, setManualRs] = useState(
@@ -102,6 +114,43 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
   // GITT parameters
   const [molarVol, setMolarVol] = useState(30.0);
   const [molarMass, setMolarMass] = useState(100.0);
+
+  // Sync manualRs whenever active dataset or its uncompensated_r_ohm metadata changes
+  useEffect(() => {
+    setManualRs(activeDataset?.metadata.uncompensated_r_ohm ?? 5.0);
+  }, [activeDataset?.id, activeDataset?.metadata.uncompensated_r_ohm]);
+
+  // Respond to one-click Recompute triggered from InspectorPanel after metadata edits
+  useEffect(() => {
+    if (recomputeSignal <= 0 || !activeDataset) return;
+    if (activeTab === "gcd") {
+      onGcdAnalyze({
+        irMode,
+        smoothWin: dqdvSmooth,
+        retentionBaseMode,
+        retentionCustomCycle: retentionBaseMode === "custom_cycle" ? retentionCustomCycle : null,
+      });
+    } else if (activeTab === "lsv") {
+      onLsvAnalyze(eqPotential, irFrac / 100, manualRs);
+    } else if (activeTab === "transient") {
+      onGittAnalyze(molarVol, molarMass);
+    } else if (activeTab === "eis") {
+      onEisFit(circuitExpr);
+    } else if (activeTab === "cv") {
+      if (results.peaks.length >= 2) {
+        onCvKinetics({
+          n_electrons: nElectrons,
+          temperature_k: activeDataset.metadata.temperature_k ?? 298.15,
+          electrode_area_cm2: activeDataset.metadata.electrode_area_cm2 ?? 1.0,
+          concentration_mol_cm3: concMolCm3,
+          use_baseline_corrected: useBaseline,
+        });
+      } else if (selectedCvCount >= 2) {
+        onCvDunn(dunnGrid, 11);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recomputeSignal]);
 
   const tabs: { id: AnalysisTab; label: string }[] = [
     { id: "cv", label: t("analysis.cv") },
@@ -133,7 +182,7 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
       {activeTab === "cv" && (
         <div className="space-y-2">
           <div className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
-            CV curves selected: <strong>{selectedCvCount}</strong> · {t("cv.peaksFound")}:{" "}
+            {t("cv.selectedCurves")}: <strong>{selectedCvCount}</strong> · {t("cv.peaksFound")}:{" "}
             <strong>{results.peaks.length}</strong>
           </div>
           <div className="grid grid-cols-1 gap-1.5">
@@ -240,7 +289,7 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
         </div>
       )}
 
-      {/* GCD & Battery Controls */}
+      {/* GCD & Battery Controls (with Retention Reference Mode) */}
       {activeTab === "gcd" && (
         <div className="space-y-2">
           <label className="block">
@@ -259,6 +308,32 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
               <option value="Traditional">{t("gcd.irTrad")}</option>
             </select>
           </label>
+          <label className="block">
+            <span className="text-[11px] block mb-1" style={{ color: "var(--ec-text-muted)" }}>
+              {t("gcd.retentionBase")}
+            </span>
+            <select
+              value={retentionBaseMode}
+              onChange={(e) => setRetentionBaseMode(e.target.value as RetentionBaseMode)}
+              className="ec-input w-full"
+            >
+              <option value="max_first5">{t("gcd.retMaxFirst5")}</option>
+              <option value="cycle1">{t("gcd.retCycle1")}</option>
+              <option value="custom_cycle">{t("gcd.retCustom")}</option>
+            </select>
+          </label>
+          {retentionBaseMode === "custom_cycle" && (
+            <label className="flex items-center justify-between gap-2">
+              <span style={{ color: "var(--ec-text-muted)" }}>{t("gcd.retCustom")}</span>
+              <input
+                type="number"
+                min={1}
+                value={retentionCustomCycle}
+                onChange={(e) => setRetentionCustomCycle(Math.max(1, Number(e.target.value) || 1))}
+                className="ec-input w-20"
+              />
+            </label>
+          )}
           <label className="flex items-center justify-between gap-2">
             <span style={{ color: "var(--ec-text-muted)" }}>dQ/dV Savitzky-Golay</span>
             <input
@@ -274,7 +349,15 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
           <button
             type="button"
             disabled={busy || !activeDataset}
-            onClick={() => onGcdAnalyze(irMode, dqdvSmooth)}
+            onClick={() =>
+              onGcdAnalyze({
+                irMode,
+                smoothWin: dqdvSmooth,
+                retentionBaseMode,
+                retentionCustomCycle:
+                  retentionBaseMode === "custom_cycle" ? retentionCustomCycle : null,
+              })
+            }
             className="ec-btn ec-btn-primary w-full"
           >
             <Play size={13} />

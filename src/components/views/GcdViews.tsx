@@ -1,0 +1,845 @@
+import React, { useEffect, useMemo, useState } from "react";
+import type { EChartsOption } from "echarts";
+import { ArrowUpDown, Download } from "lucide-react";
+import { backend, isTauriRuntime } from "../../api/bridge";
+import { useI18n } from "../../i18n";
+import { useTheme } from "../../theme";
+import type {
+  DatasetSummary,
+  GcdAnalysisResult,
+  GcdCycleIrProfile,
+  GcdCycleMetrics,
+} from "../../types/electrochem";
+import { EChartCanvas } from "../EChartCanvas";
+
+function EmptyAnalysisPrompt() {
+  const { t } = useI18n();
+  return (
+    <div
+      className="flex items-center justify-center h-full text-xs px-6 text-center"
+      style={{ color: "var(--ec-text-muted)" }}
+    >
+      {t("deck.emptyRunAnalysis")}
+    </div>
+  );
+}
+
+/** 1. GCD Cycle Life: Dual Y-axis (C_IEC/C_linear or Q or Retention vs CE%) + Stride */
+export const GcdCyclingView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }) => {
+  const { t } = useI18n();
+  const { tokens } = useTheme();
+  const [leftMetric, setLeftMetric] = useState<"cap" | "capacity" | "retention">("cap");
+  const [stride, setStride] = useState<number>(1);
+
+  const sampledCycles = useMemo(() => {
+    if (!gcd) return [];
+    const s = Math.max(1, stride);
+    return gcd.cycles.filter((_, idx) => idx % s === 0 || idx === gcd.cycles.length - 1);
+  }, [gcd, stride]);
+
+  const option: EChartsOption = useMemo(() => {
+    const xData = sampledCycles.map((c) => c.cycle);
+    const leftName =
+      leftMetric === "cap"
+        ? t("gcd.metricCap")
+        : leftMetric === "capacity"
+        ? t("gcd.metricCapacity")
+        : t("gcd.metricRetention");
+
+    const series: NonNullable<EChartsOption["series"]> = [];
+    if (leftMetric === "cap") {
+      series.push(
+        {
+          name: t("gcd.cIec"),
+          type: "line",
+          yAxisIndex: 0,
+          symbolSize: sampledCycles.length > 60 ? 3 : 6,
+          data: sampledCycles.map((c) => [c.cycle, Number(c.c_mass_iec_f_g.toFixed(3))]),
+          lineStyle: { width: 2, color: tokens.palette[0] },
+          itemStyle: { color: tokens.palette[0] },
+        },
+        {
+          name: t("gcd.cLinear"),
+          type: "line",
+          yAxisIndex: 0,
+          symbolSize: sampledCycles.length > 60 ? 3 : 5,
+          data: sampledCycles.map((c) => [c.cycle, Number(c.c_mass_linear_f_g.toFixed(3))]),
+          lineStyle: { width: 1.6, type: "dashed", color: tokens.palette[2] },
+          itemStyle: { color: tokens.palette[2] },
+        }
+      );
+    } else if (leftMetric === "capacity") {
+      series.push({
+        name: t("gcd.capacity"),
+        type: "line",
+        yAxisIndex: 0,
+        symbolSize: sampledCycles.length > 60 ? 3 : 6,
+        data: sampledCycles.map((c) => [c.cycle, Number(c.q_discharge_mah_g.toFixed(4))]),
+        lineStyle: { width: 2, color: tokens.palette[0] },
+        itemStyle: { color: tokens.palette[0] },
+      });
+    } else {
+      series.push({
+        name: t("gcd.retention"),
+        type: "line",
+        yAxisIndex: 0,
+        symbolSize: sampledCycles.length > 60 ? 3 : 6,
+        data: sampledCycles.map((c) => [c.cycle, Number(c.retention_pct.toFixed(2))]),
+        lineStyle: { width: 2, color: tokens.palette[0] },
+        itemStyle: { color: tokens.palette[0] },
+      });
+    }
+
+    series.push({
+      name: t("gcd.ce"),
+      type: "line",
+      yAxisIndex: 1,
+      symbolSize: sampledCycles.length > 60 ? 3 : 5,
+      data: sampledCycles.map((c) => [c.cycle, Number(c.coulombic_efficiency_pct.toFixed(2))]),
+      lineStyle: { width: 1.8, color: tokens.palette[1] },
+      itemStyle: { color: tokens.palette[1] },
+    });
+
+    return {
+      grid: { left: 72, right: 72, top: 42, bottom: 48 },
+      xAxis: {
+        type: "value",
+        name: t("axis.cycle"),
+        nameLocation: "middle",
+        nameGap: 28,
+        minInterval: 1,
+        min: xData.length ? xData[0] : 1,
+        max: xData.length ? xData[xData.length - 1] : 1,
+      },
+      yAxis: [
+        {
+          type: "value",
+          name: leftName,
+          nameLocation: "middle",
+          nameGap: 50,
+          scale: true,
+        },
+        {
+          type: "value",
+          name: t("gcd.ce"),
+          nameLocation: "middle",
+          nameGap: 50,
+          scale: true,
+          position: "right",
+        },
+      ],
+      series,
+    };
+  }, [sampledCycles, leftMetric, tokens, t]);
+
+  if (!gcd || gcd.cycles.length === 0) return <EmptyAnalysisPrompt />;
+
+  return (
+    <div className="flex flex-col h-full w-full overflow-hidden">
+      <div
+        className="ec-panel border-b px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0"
+        style={{ borderColor: "var(--ec-border)" }}
+      >
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
+            {t("gcd.leftMetric")}:
+          </span>
+          {(
+            [
+              ["cap", t("gcd.metricCap")],
+              ["capacity", t("gcd.metricCapacity")],
+              ["retention", t("gcd.metricRetention")],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setLeftMetric(id)}
+              className={`ec-btn !px-2 !py-0.5 !text-[11px] ${
+                leftMetric === id ? "ec-btn-primary" : ""
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-3 text-[11px]">
+          <span
+            className="px-2 py-0.5 rounded font-mono"
+            style={{ backgroundColor: "var(--ec-bg)", color: "var(--ec-accent)" }}
+          >
+            {t("gcd.retBaseBadge")}: #{gcd.retention_base_cycle} (
+            {gcd.retention_base_q_mah_g.toFixed(2)} mAh/g)
+          </span>
+          <label className="flex items-center gap-1.5">
+            <span style={{ color: "var(--ec-text-muted)" }}>{t("gcd.stride")}:</span>
+            <input
+              type="number"
+              min={1}
+              max={Math.max(1, Math.floor(gcd.cycles.length / 2))}
+              value={stride}
+              onChange={(e) => setStride(Math.max(1, Number(e.target.value) || 1))}
+              className="ec-input w-16 !py-0.5 !text-[11px]"
+            />
+          </label>
+        </div>
+      </div>
+
+      <div className="flex-1 min-h-0">
+        <EChartCanvas chartId="gcd-cycling-chart" option={option} />
+      </div>
+    </div>
+  );
+};
+
+/** 2. Single-Cycle IR Drop View with Cycle Slider & 2%–15% Linear Extrapolation Line */
+export const GcdIrDropView: React.FC<{
+  dataset: DatasetSummary | null;
+  gcd: GcdAnalysisResult | null;
+}> = ({ dataset, gcd }) => {
+  const { t } = useI18n();
+  const { tokens } = useTheme();
+  const [cycleIdx, setCycleIdx] = useState(0);
+  const [profile, setProfile] = useState<GcdCycleIrProfile | null>(null);
+
+  const safeIdx = gcd ? Math.min(cycleIdx, Math.max(0, gcd.cycles.length - 1)) : 0;
+  const activeCycle: GcdCycleMetrics | null = gcd?.cycles[safeIdx] ?? null;
+
+  useEffect(() => {
+    setCycleIdx(0);
+  }, [dataset?.id, gcd?.cycles.length]);
+
+  useEffect(() => {
+    if (!dataset || !activeCycle) {
+      setProfile(null);
+      return;
+    }
+    let cancelled = false;
+    if (isTauriRuntime()) {
+      backend
+        .getGcdCycleIrProfile(dataset.id, activeCycle)
+        .then((p) => {
+          if (!cancelled) setProfile(p);
+        })
+        .catch(() => {
+          if (!cancelled) setProfile(null);
+        });
+    } else {
+      // Synthetic fallback for unit tests / browser preview without Tauri backend
+      const dt = Math.max(activeCycle.dt_discharge_s, 1);
+      const tPeak = 0;
+      const tFitStart = dt * 0.02;
+      const tFitEnd = dt * 0.15;
+      const slope =
+        activeCycle.ir_fit_slope !== 0
+          ? activeCycle.ir_fit_slope
+          : -(activeCycle.v_extrap_v - activeCycle.v_valley_v) / dt;
+      const intercept =
+        activeCycle.ir_fit_slope !== 0
+          ? activeCycle.ir_fit_intercept
+          : activeCycle.v_extrap_v;
+      const ts: number[] = [tPeak];
+      const vs: number[] = [activeCycle.v_peak_v];
+      for (let k = 1; k <= 40; k++) {
+        const tk = (k / 40) * dt;
+        ts.push(tk);
+        vs.push(Math.max(activeCycle.v_valley_v, activeCycle.v_extrap_v + slope * tk));
+      }
+      setProfile({
+        cycle: activeCycle.cycle,
+        t_peak_s: tPeak,
+        v_peak_v: activeCycle.v_peak_v,
+        v_extrap_v: activeCycle.v_extrap_v,
+        t_fit_start_s: tFitStart,
+        t_fit_end_s: tFitEnd,
+        ir_fit_slope: slope,
+        ir_fit_intercept: intercept,
+        ir_fit_r2: activeCycle.ir_fit_r2,
+        ir_drop_v: activeCycle.ir_drop_v,
+        esr_ohm: activeCycle.esr_ohm,
+        ir_mode_used: activeCycle.ir_mode_used,
+        time_s: ts,
+        voltage_v: vs,
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [dataset, activeCycle]);
+
+  const option: EChartsOption = useMemo(() => {
+    if (!profile) return {};
+    const t0 = profile.t_peak_s;
+    const rawPts: [number, number][] = profile.time_s.map((ts, i) => [
+      Number((ts - t0).toFixed(4)),
+      profile.voltage_v[i],
+    ]);
+
+    const tEndRel = Math.max(0.01, profile.t_fit_end_s - t0);
+    const vAtFitEnd = profile.ir_fit_slope * profile.t_fit_end_s + profile.ir_fit_intercept;
+    const vAtPeakLin = profile.ir_fit_slope * profile.t_peak_s + profile.ir_fit_intercept;
+
+    const extrapLine: [number, number][] = [
+      [0, vAtPeakLin],
+      [Number(tEndRel.toFixed(4)), vAtFitEnd],
+    ];
+
+    return {
+      grid: { left: 72, right: 28, top: 40, bottom: 48 },
+      xAxis: {
+        type: "value",
+        name: `Δ${t("axis.time")} (s)`,
+        nameLocation: "middle",
+        nameGap: 28,
+        scale: true,
+      },
+      yAxis: {
+        type: "value",
+        name: `${t("axis.potential")} (V)`,
+        nameLocation: "middle",
+        nameGap: 50,
+        scale: true,
+      },
+      series: [
+        {
+          name: t("gcd.rawDischarge"),
+          type: "line",
+          showSymbol: false,
+          data: rawPts,
+          lineStyle: { width: 2, color: tokens.palette[0] },
+          itemStyle: { color: tokens.palette[0] },
+        },
+        {
+          name: t("gcd.extrapLine"),
+          type: "line",
+          showSymbol: false,
+          data: extrapLine,
+          lineStyle: { width: 2.2, type: "dashed", color: tokens.palette[1] },
+          itemStyle: { color: tokens.palette[1] },
+        },
+        {
+          name: t("gcd.peakPoint"),
+          type: "scatter",
+          symbolSize: 10,
+          data: [[0, profile.v_peak_v]],
+          itemStyle: { color: "#EF4444" },
+        },
+        {
+          name: t("gcd.extrapPoint"),
+          type: "scatter",
+          symbol: "diamond",
+          symbolSize: 11,
+          data: [[0, profile.v_extrap_v]],
+          itemStyle: { color: "#10B981" },
+        },
+      ],
+    };
+  }, [profile, tokens, t]);
+
+  if (!gcd || !activeCycle) return <EmptyAnalysisPrompt />;
+
+  return (
+    <div className="flex flex-col h-full w-full overflow-hidden">
+      <div
+        className="ec-panel border-b px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0"
+        style={{ borderColor: "var(--ec-border)" }}
+      >
+        <div className="flex items-center gap-2">
+          <span className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
+            {t("gcd.cycleSlider")}:
+          </span>
+          <input
+            aria-label={t("gcd.cycleSlider")}
+            type="range"
+            min={0}
+            max={Math.max(0, gcd.cycles.length - 1)}
+            value={safeIdx}
+            onChange={(e) => setCycleIdx(Number(e.target.value))}
+            className="w-36 accent-sky-400"
+          />
+          <span className="font-mono font-semibold">
+            #{activeCycle.cycle} / {gcd.cycles.length}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-3 font-mono text-[11px] flex-wrap">
+          <span>
+            {t("gcd.irDrop")}:{" "}
+            <strong>{(activeCycle.ir_drop_v * 1e3).toFixed(2)} mV</strong>
+          </span>
+          <span>
+            R² = <strong>{activeCycle.ir_fit_r2.toFixed(4)}</strong>
+          </span>
+          <span>
+            {t("gcd.esr")}: <strong>{activeCycle.esr_ohm.toFixed(2)} Ω</strong>
+          </span>
+          <span
+            className="px-1.5 py-0.5 rounded text-[10px]"
+            style={{ backgroundColor: "var(--ec-bg)", color: "var(--ec-accent)" }}
+          >
+            {activeCycle.ir_mode_used}
+          </span>
+        </div>
+      </div>
+
+      <div className="flex-1 min-h-0">
+        <EChartCanvas chartId="gcd-ir-drop-chart" option={option} />
+      </div>
+    </div>
+  );
+};
+
+/** 3. Voltage Plateau Evolution (Multi-cycle Gradient V vs Capacity) */
+export const GcdPlateauView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }) => {
+  const { t } = useI18n();
+
+  const option: EChartsOption = useMemo(() => {
+    if (!gcd || !gcd.plateau_curves || gcd.plateau_curves.length === 0) return {};
+    const curves = gcd.plateau_curves;
+    const n = curves.length;
+    const gradientColor = (i: number) => {
+      const frac = n <= 1 ? 0 : i / (n - 1);
+      // Smooth scientific evolution gradient: blue (215°) -> teal (170°) -> amber (35°) -> red (5°)
+      const hue = Math.round(215 - frac * 210);
+      return `hsl(${hue}, 78%, 48%)`;
+    };
+
+    const series: NonNullable<EChartsOption["series"]> = [];
+    curves.forEach((c, idx) => {
+      const color = gradientColor(idx);
+      const label = `${t("axis.cycle")} #${c.cycle}`;
+      series.push({
+        name: `${label} (${t("gcd.chargeBranch")})`,
+        type: "line",
+        showSymbol: false,
+        data: c.charge_q_mah_g.map((q, k) => [q, c.charge_v[k]]),
+        lineStyle: { width: 1.6, type: "dashed", color },
+        itemStyle: { color },
+      });
+      series.push({
+        name: `${label} (${t("gcd.dischargeBranch")})`,
+        type: "line",
+        showSymbol: false,
+        data: c.discharge_q_mah_g.map((q, k) => [q, c.discharge_v[k]]),
+        lineStyle: { width: 2, color },
+        itemStyle: { color },
+      });
+    });
+
+    return {
+      grid: { left: 72, right: 24, top: 44, bottom: 48 },
+      xAxis: {
+        type: "value",
+        name: `${t("axis.capacity")} (mAh/g)`,
+        nameLocation: "middle",
+        nameGap: 28,
+        scale: true,
+      },
+      yAxis: {
+        type: "value",
+        name: `${t("axis.potential")} (V)`,
+        nameLocation: "middle",
+        nameGap: 50,
+        scale: true,
+      },
+      series,
+    };
+  }, [gcd, t]);
+
+  if (!gcd || !gcd.plateau_curves?.length) return <EmptyAnalysisPrompt />;
+
+  return (
+    <div className="h-full w-full">
+      <EChartCanvas chartId="gcd-plateau-chart" option={option} />
+    </div>
+  );
+};
+
+/** 4. Differential Capacity dQ/dV with Plateau Peak Annotations */
+export const GcdDqDvView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }) => {
+  const { t } = useI18n();
+  const { tokens } = useTheme();
+  const [selectedIdx, setSelectedIdx] = useState<number>(-1); // -1 = overlay all representative cycles
+
+  const option: EChartsOption = useMemo(() => {
+    if (!gcd || gcd.dqdv_curves.length === 0) return {};
+    const targetCurves =
+      selectedIdx >= 0 && selectedIdx < gcd.dqdv_curves.length
+        ? [gcd.dqdv_curves[selectedIdx]]
+        : gcd.dqdv_curves;
+
+    const series: NonNullable<EChartsOption["series"]> = [];
+    targetCurves.forEach((curve, idx) => {
+      const color = tokens.palette[idx % tokens.palette.length];
+      const chargePeaks = curve.plateaus
+        .filter((p) => p.phase === "charge")
+        .map((p) => ({
+          name: `${p.potential_v.toFixed(2)}V`,
+          coord: [p.potential_v, p.dq_dv_mah_g_v],
+          value: `${p.potential_v.toFixed(2)}V`,
+        }));
+      const dischargePeaks = curve.plateaus
+        .filter((p) => p.phase === "discharge")
+        .map((p) => ({
+          name: `${p.potential_v.toFixed(2)}V`,
+          coord: [p.potential_v, p.dq_dv_mah_g_v],
+          value: `${p.potential_v.toFixed(2)}V`,
+        }));
+
+      series.push({
+        name: `#${curve.cycle} ${t("gcd.chargeBranch")}`,
+        type: "line",
+        showSymbol: false,
+        data: curve.charge_v.map((v, k) => [v, curve.charge_dq_dv[k]]),
+        lineStyle: { width: 1.8, color },
+        itemStyle: { color },
+        markPoint:
+          chargePeaks.length > 0 && targetCurves.length <= 2
+            ? { symbolSize: 32, data: chargePeaks }
+            : undefined,
+      });
+      series.push({
+        name: `#${curve.cycle} ${t("gcd.dischargeBranch")}`,
+        type: "line",
+        showSymbol: false,
+        data: curve.discharge_v.map((v, k) => [v, curve.discharge_dq_dv[k]]),
+        lineStyle: { width: 1.8, type: "dashed", color },
+        itemStyle: { color },
+        markPoint:
+          dischargePeaks.length > 0 && targetCurves.length <= 2
+            ? { symbolSize: 32, data: dischargePeaks }
+            : undefined,
+      });
+    });
+
+    return {
+      grid: { left: 74, right: 24, top: 42, bottom: 48 },
+      xAxis: {
+        type: "value",
+        name: `${t("axis.potential")} (V)`,
+        nameLocation: "middle",
+        nameGap: 28,
+        scale: true,
+      },
+      yAxis: {
+        type: "value",
+        name: "dQ/dV (mAh·g⁻¹·V⁻¹)",
+        nameLocation: "middle",
+        nameGap: 54,
+        scale: true,
+      },
+      series,
+    };
+  }, [gcd, selectedIdx, tokens, t]);
+
+  if (!gcd || gcd.dqdv_curves.length === 0) return <EmptyAnalysisPrompt />;
+
+  return (
+    <div className="flex flex-col h-full w-full overflow-hidden">
+      <div
+        className="ec-panel border-b px-3 py-1.5 flex items-center gap-2 text-xs shrink-0"
+        style={{ borderColor: "var(--ec-border)" }}
+      >
+        <span className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
+          {t("explorer.cycleSelector")}:
+        </span>
+        <select
+          value={selectedIdx}
+          onChange={(e) => setSelectedIdx(Number(e.target.value))}
+          className="ec-input !py-0.5 !text-[11px]"
+        >
+          <option value={-1}>{t("explorer.allCycles")}</option>
+          {gcd.dqdv_curves.map((c, idx) => (
+            <option key={c.cycle} value={idx}>
+              {t("axis.cycle")} #{c.cycle} ({c.plateaus.length})
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="flex-1 min-h-0">
+        <EChartCanvas chartId="gcd-dqdv-chart" option={option} />
+      </div>
+    </div>
+  );
+};
+
+/** 5. Ragone Plot & Dynamic ESR / R_we Impedance Degradation */
+export const GcdRagoneRweView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }) => {
+  const { t } = useI18n();
+  const { tokens } = useTheme();
+
+  const ragoneOption: EChartsOption = useMemo(() => {
+    if (!gcd) return {};
+    return {
+      grid: { left: 72, right: 24, top: 36, bottom: 46 },
+      xAxis: {
+        type: "value",
+        name: t("gcd.ragonePower"),
+        nameLocation: "middle",
+        nameGap: 26,
+        scale: true,
+      },
+      yAxis: {
+        type: "value",
+        name: t("gcd.ragoneEnergy"),
+        nameLocation: "middle",
+        nameGap: 50,
+        scale: true,
+      },
+      series: [
+        {
+          name: `${t("gcd.ragoneEnergy")} vs ${t("gcd.ragonePower")}`,
+          type: "scatter",
+          symbolSize: 8,
+          data: gcd.cycles.map((c) => [
+            Number(c.power_w_kg.toFixed(2)),
+            Number(c.energy_wh_kg.toFixed(3)),
+          ]),
+          itemStyle: { color: tokens.palette[0] },
+        },
+      ],
+    };
+  }, [gcd, tokens, t]);
+
+  const rweOption: EChartsOption = useMemo(() => {
+    if (!gcd) return {};
+    const hasRwe = gcd.cycles.some((c) => c.mean_r_we_ohm !== null);
+    const series: NonNullable<EChartsOption["series"]> = [
+      {
+        name: t("gcd.esr"),
+        type: "line",
+        data: gcd.cycles.map((c) => [c.cycle, Number(c.esr_ohm.toFixed(3))]),
+        lineStyle: { width: 2, color: tokens.palette[1] },
+        itemStyle: { color: tokens.palette[1] },
+      },
+    ];
+    if (hasRwe) {
+      series.push({
+        name: `${t("axis.rWe")} (Ω)`,
+        type: "line",
+        data: gcd.cycles
+          .filter((c) => c.mean_r_we_ohm !== null)
+          .map((c) => [c.cycle, Number((c.mean_r_we_ohm ?? 0).toFixed(3))]),
+        lineStyle: { width: 2, type: "dashed", color: tokens.palette[3] },
+        itemStyle: { color: tokens.palette[3] },
+      });
+    }
+    return {
+      grid: { left: 72, right: 24, top: 36, bottom: 46 },
+      xAxis: {
+        type: "value",
+        name: t("axis.cycle"),
+        nameLocation: "middle",
+        nameGap: 26,
+        minInterval: 1,
+      },
+      yAxis: {
+        type: "value",
+        name: `${t("gcd.esr")} / R_we (Ω)`,
+        nameLocation: "middle",
+        nameGap: 50,
+        scale: true,
+      },
+      series,
+    };
+  }, [gcd, tokens, t]);
+
+  if (!gcd || gcd.cycles.length === 0) return <EmptyAnalysisPrompt />;
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-2 h-full w-full gap-1 p-1 overflow-hidden">
+      <div className="border rounded overflow-hidden min-h-0" style={{ borderColor: "var(--ec-border)" }}>
+        <EChartCanvas chartId="gcd-ragone-chart" option={ragoneOption} />
+      </div>
+      <div className="border rounded overflow-hidden min-h-0" style={{ borderColor: "var(--ec-border)" }}>
+        <EChartCanvas chartId="gcd-rwe-chart" option={rweOption} />
+      </div>
+    </div>
+  );
+};
+
+/** 6. Full Sortable / Scrollable GCD Cycle Data Table (Zero 20-Row Truncation) */
+type SortKey =
+  | "cycle"
+  | "c_mass_iec_f_g"
+  | "c_mass_linear_f_g"
+  | "q_discharge_mah_g"
+  | "coulombic_efficiency_pct"
+  | "energy_efficiency_pct"
+  | "retention_pct"
+  | "ir_drop_v"
+  | "esr_ohm"
+  | "energy_wh_kg"
+  | "power_w_kg";
+
+export const GcdFullTableView: React.FC<{
+  gcd: GcdAnalysisResult | null;
+  onOpenExport: () => void;
+}> = ({ gcd, onOpenExport }) => {
+  const { t } = useI18n();
+  const [sortKey, setSortKey] = useState<SortKey>("cycle");
+  const [sortAsc, setSortAsc] = useState(true);
+  const [filterText, setFilterText] = useState("");
+
+  const rows = useMemo(() => {
+    if (!gcd) return [];
+    const q = filterText.trim();
+    const filtered = q
+      ? gcd.cycles.filter((c) => String(c.cycle).includes(q))
+      : gcd.cycles;
+    return [...filtered].sort((a, b) => {
+      const diff = a[sortKey] - b[sortKey];
+      return sortAsc ? diff : -diff;
+    });
+  }, [gcd, sortKey, sortAsc, filterText]);
+
+  const toggleSort = (k: SortKey) => {
+    if (sortKey === k) setSortAsc((v) => !v);
+    else {
+      setSortKey(k);
+      setSortAsc(true);
+    }
+  };
+
+  const downloadCsv = () => {
+    if (!gcd) return;
+    const headers = [
+      "Cycle",
+      "C_IEC (F/g)",
+      "C_linear (F/g)",
+      "Q_discharge (mAh/g)",
+      "CE (%)",
+      "EE (%)",
+      "Retention (%)",
+      "IR_Drop (V)",
+      "IR_R2",
+      "ESR (Ohm)",
+      "Energy (Wh/kg)",
+      "Power (W/kg)",
+    ];
+    const lines = [
+      headers.join(","),
+      ...rows.map((c) =>
+        [
+          c.cycle,
+          c.c_mass_iec_f_g.toFixed(4),
+          c.c_mass_linear_f_g.toFixed(4),
+          c.q_discharge_mah_g.toFixed(4),
+          c.coulombic_efficiency_pct.toFixed(3),
+          c.energy_efficiency_pct.toFixed(3),
+          c.retention_pct.toFixed(3),
+          c.ir_drop_v.toFixed(6),
+          c.ir_fit_r2.toFixed(5),
+          c.esr_ohm.toFixed(4),
+          c.energy_wh_kg.toFixed(4),
+          c.power_w_kg.toFixed(3),
+        ].join(",")
+      ),
+    ];
+    const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "gcd_full_cycle_metrics.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  if (!gcd || gcd.cycles.length === 0) return <EmptyAnalysisPrompt />;
+
+  const cols: { key: SortKey; label: string }[] = [
+    { key: "cycle", label: "#" },
+    { key: "c_mass_iec_f_g", label: "C_IEC (F/g)" },
+    { key: "c_mass_linear_f_g", label: "C_lin (F/g)" },
+    { key: "q_discharge_mah_g", label: "Q (mAh/g)" },
+    { key: "coulombic_efficiency_pct", label: "CE (%)" },
+    { key: "energy_efficiency_pct", label: "EE (%)" },
+    { key: "retention_pct", label: "Ret (%)" },
+    { key: "ir_drop_v", label: "IR (mV)" },
+    { key: "esr_ohm", label: "ESR (Ω)" },
+    { key: "energy_wh_kg", label: "E (Wh/kg)" },
+    { key: "power_w_kg", label: "P (W/kg)" },
+  ];
+
+  return (
+    <div className="flex flex-col h-full w-full overflow-hidden text-xs">
+      <div
+        className="ec-panel border-b px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        style={{ borderColor: "var(--ec-border)" }}
+      >
+        <div className="flex items-center gap-2">
+          <span className="font-semibold">
+            {t("gcd.totalCycles")}: {rows.length} / {gcd.cycles.length}
+          </span>
+          <input
+            type="text"
+            value={filterText}
+            onChange={(e) => setFilterText(e.target.value)}
+            placeholder={t("gcd.searchCycle")}
+            className="ec-input w-28 !py-0.5 !text-[11px]"
+          />
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button type="button" onClick={downloadCsv} className="ec-btn !py-1 !text-[11px]">
+            <Download size={12} />
+            {t("gcd.exportCsv")}
+          </button>
+          <button
+            type="button"
+            onClick={onOpenExport}
+            className="ec-btn ec-btn-primary !py-1 !text-[11px]"
+          >
+            {t("deck.openExport")}
+          </button>
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-auto min-h-0">
+        <table className="w-full text-[11px] font-mono border-collapse">
+          <thead
+            className="sticky top-0 z-10 ec-panel-elevated border-b"
+            style={{ borderColor: "var(--ec-border)" }}
+          >
+            <tr>
+              {cols.map((col) => (
+                <th
+                  key={col.key}
+                  onClick={() => toggleSort(col.key)}
+                  className="px-2 py-1.5 text-right first:text-left cursor-pointer select-none whitespace-nowrap"
+                  style={{ color: sortKey === col.key ? "var(--ec-accent)" : "var(--ec-text-muted)" }}
+                >
+                  <span className="inline-flex items-center gap-1">
+                    {col.label}
+                    <ArrowUpDown size={10} />
+                  </span>
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((c) => (
+              <tr
+                key={c.cycle}
+                className="border-b hover:opacity-90"
+                style={{ borderColor: "var(--ec-border)" }}
+              >
+                <td className="px-2 py-1 text-left font-semibold">{c.cycle}</td>
+                <td className="px-2 py-1 text-right">{c.c_mass_iec_f_g.toFixed(2)}</td>
+                <td className="px-2 py-1 text-right">{c.c_mass_linear_f_g.toFixed(2)}</td>
+                <td className="px-2 py-1 text-right">{c.q_discharge_mah_g.toFixed(3)}</td>
+                <td className="px-2 py-1 text-right">{c.coulombic_efficiency_pct.toFixed(2)}</td>
+                <td className="px-2 py-1 text-right">{c.energy_efficiency_pct.toFixed(2)}</td>
+                <td className="px-2 py-1 text-right">{c.retention_pct.toFixed(2)}</td>
+                <td className="px-2 py-1 text-right">{(c.ir_drop_v * 1e3).toFixed(2)}</td>
+                <td className="px-2 py-1 text-right">{c.esr_ohm.toFixed(2)}</td>
+                <td className="px-2 py-1 text-right">{c.energy_wh_kg.toFixed(2)}</td>
+                <td className="px-2 py-1 text-right">{c.power_w_kg.toFixed(1)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+};

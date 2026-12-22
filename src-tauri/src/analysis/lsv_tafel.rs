@@ -33,6 +33,7 @@ impl Default for LsvTafelParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LsvTafelResult {
+    pub e_raw_v: Vec<f64>,
     pub e_corrected_v: Vec<f64>,
     pub current_density_ma_cm2: Vec<f64>,
     pub overpotential_v: Vec<f64>,
@@ -76,6 +77,7 @@ pub fn analyze_lsv_tafel(
     let area = params.electrode_area_cm2.max(1e-9);
     let r_comp = params.uncompensated_r_ohm * params.ir_compensation_fraction.clamp(0.0, 1.0);
 
+    let mut e_raw_v = Vec::with_capacity(n);
     let mut e_corr_v = Vec::with_capacity(n);
     let mut j_ma_cm2 = Vec::with_capacity(n);
     let mut eta_v = Vec::with_capacity(n);
@@ -87,6 +89,7 @@ pub fn analyze_lsv_tafel(
         let ec = e - i_a * r_comp;
         let j = (i_a * 1e3) / area;
         let eta = (ec - params.equilibrium_potential_v).abs();
+        e_raw_v.push(e);
         e_corr_v.push(ec);
         j_ma_cm2.push(j);
         eta_v.push(eta);
@@ -204,6 +207,7 @@ pub fn analyze_lsv_tafel(
     }
 
     Ok(LsvTafelResult {
+        e_raw_v,
         e_corrected_v: e_corr_v,
         current_density_ma_cm2: j_ma_cm2,
         overpotential_v: eta_v,

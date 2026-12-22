@@ -1,5 +1,5 @@
 import React from "react";
-import { AlertTriangle, CheckCircle2, Info } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Info, RefreshCw } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { DatasetSummary, Diagnostic, PhysicalMetadata } from "../types/electrochem";
 import type { AnalysisResultsBundle } from "./AnalysisWorkbench";
@@ -7,13 +7,19 @@ import type { AnalysisResultsBundle } from "./AnalysisWorkbench";
 interface InspectorPanelProps {
   dataset: DatasetSummary | null;
   results: AnalysisResultsBundle;
+  paramsDirty?: boolean;
   onUpdateMetadata: (meta: PhysicalMetadata) => void;
+  onRecompute?: () => void;
+  onJumpToGcdTable?: () => void;
 }
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   dataset,
   results,
+  paramsDirty = false,
   onUpdateMetadata,
+  onRecompute,
+  onJumpToGcdTable,
 }) => {
   const { t } = useI18n();
 
@@ -40,6 +46,30 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   return (
     <div className="p-2.5 space-y-3 text-xs overflow-y-auto">
+      {/* Parameters-Changed Recompute Banner */}
+      {paramsDirty && onRecompute && (
+        <div
+          className="rounded-md border p-2 flex flex-col gap-1.5"
+          style={{
+            borderColor: "#F59E0B",
+            backgroundColor: "rgba(245, 158, 11, 0.12)",
+          }}
+        >
+          <div className="flex items-start gap-1.5 text-[11px] font-medium">
+            <AlertTriangle size={14} className="text-amber-500 shrink-0 mt-0.5" />
+            <span>{t("meta.paramsChanged")}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onRecompute}
+            className="ec-btn ec-btn-primary w-full !py-1 !text-[11px]"
+          >
+            <RefreshCw size={12} />
+            {t("meta.recompute")}
+          </button>
+        </div>
+      )}
+
       {/* 1. Computed Metrics Section */}
       <section className="space-y-1.5">
         <div
@@ -53,7 +83,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         {results.dunn && (
           <div className="ec-panel-elevated rounded-md border p-2 space-y-1">
             <div className="font-semibold">
-              Dunn&apos;s Method (Mean R² = {results.dunn.mean_r2.toFixed(4)})
+              {t("deck.cv.dunn")} (R² = {results.dunn.mean_r2.toFixed(4)})
             </div>
             <table className="w-full text-[11px] font-mono">
               <thead>
@@ -82,11 +112,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             {results.kinetics.map((g) => (
               <div key={g.group} className="space-y-0.5 font-mono text-[11px]">
                 <div className="font-sans font-semibold">
-                  {t("cv.peakGroup")} {g.group} · Rec: {g.recommended_model}
+                  {t("cv.peakGroup")} {g.group} · {g.recommended_model}
                 </div>
                 {g.b_anodic && (
                   <div>
-                    b(anodic) = {g.b_anodic.b.toFixed(3)} (R²={g.b_anodic.r_squared.toFixed(4)})
+                    b(+) = {g.b_anodic.b.toFixed(3)} (R²={g.b_anodic.r_squared.toFixed(4)})
                   </div>
                 )}
                 {g.randles_anodic && (
@@ -126,38 +156,51 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </div>
         )}
 
-        {/* GCD Cycling Table */}
+        {/* GCD Full Scrollable Cycle Summary (No 20-Row Truncation!) */}
         {results.gcd && results.gcd.cycles.length > 0 && (
-          <div className="ec-panel-elevated rounded-md border p-2 space-y-1">
-            <div className="font-semibold">
-              GCD ({results.gcd.cycles.length} cycles)
+          <div className="ec-panel-elevated rounded-md border p-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-1">
+              <span className="font-semibold">
+                GCD ({results.gcd.cycles.length} {t("gcd.totalCycles")})
+              </span>
+              {onJumpToGcdTable && (
+                <button
+                  type="button"
+                  onClick={onJumpToGcdTable}
+                  className="text-[10px] underline cursor-pointer"
+                  style={{ color: "var(--ec-accent)" }}
+                >
+                  {t("deck.gcd.table")}
+                </button>
+              )}
             </div>
-            <div className="max-h-36 overflow-y-auto">
+            <div className="max-h-48 overflow-y-auto">
               <table className="w-full text-[10px] font-mono">
-                <thead>
+                <thead className="sticky top-0 ec-panel-elevated">
                   <tr style={{ color: "var(--ec-text-muted)" }}>
                     <th className="text-left">#</th>
-                    <th className="text-right">C_lin</th>
                     <th className="text-right">C_IEC</th>
                     <th className="text-right">CE%</th>
-                    <th className="text-right">IR(V)</th>
+                    <th className="text-right">Ret%</th>
+                    <th className="text-right">IR(mV)</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {results.gcd.cycles.slice(0, 20).map((c) => (
+                  {results.gcd.cycles.map((c) => (
                     <tr key={c.cycle}>
                       <td>{c.cycle}</td>
-                      <td className="text-right">{c.c_mass_linear_f_g.toFixed(1)}</td>
                       <td className="text-right">{c.c_mass_iec_f_g.toFixed(1)}</td>
                       <td className="text-right">{c.coulombic_efficiency_pct.toFixed(1)}</td>
-                      <td className="text-right">{c.ir_drop_v.toFixed(3)}</td>
+                      <td className="text-right">{c.retention_pct.toFixed(1)}</td>
+                      <td className="text-right">{(c.ir_drop_v * 1e3).toFixed(1)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
             <div className="text-[10px] font-mono" style={{ color: "var(--ec-text-muted)" }}>
-              Ragone C1: E={results.gcd.cycles[0].energy_wh_kg.toFixed(2)} Wh/kg · P=
+              {t("gcd.retBaseBadge")}: #{results.gcd.retention_base_cycle} · E=
+              {results.gcd.cycles[0].energy_wh_kg.toFixed(2)} Wh/kg · P=
               {results.gcd.cycles[0].power_w_kg.toFixed(1)} W/kg
             </div>
           </div>
@@ -192,7 +235,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
         {results.drt && (
           <div className="ec-panel-elevated rounded-md border p-2 font-mono text-[11px]">
-            DRT: R_∞={results.drt.r_inf_ohm.toFixed(2)} Ω · {results.drt.peaks.length} peak(s)
+            DRT: R_∞={results.drt.r_inf_ohm.toFixed(2)} Ω · {t("cv.peaksFound")}:{" "}
+            {results.drt.peaks.length}
           </div>
         )}
 
@@ -268,7 +312,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
       </section>
 
-      {/* 3. Editable Physical Metadata & FAIR Provenance */}
+      {/* 3. Editable Physical Metadata (including Applied Current in mA) & FAIR Provenance */}
       {dataset && (
         <section className="space-y-1.5 pt-1 border-t" style={{ borderColor: "var(--ec-border)" }}>
           <div
@@ -304,6 +348,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 onChange={(e) => {
                   const v = parseFloat(e.target.value);
                   updateField("electrode_area_cm2", Number.isFinite(v) ? v : null);
+                }}
+                className="ec-input w-24"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-2">
+              <span style={{ color: "var(--ec-text-muted)" }}>{t("meta.appliedCurrent")}</span>
+              <input
+                type="number"
+                step="0.1"
+                value={
+                  dataset.metadata.applied_current_a !== null
+                    ? Number((dataset.metadata.applied_current_a * 1e3).toFixed(4))
+                    : ""
+                }
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  updateField("applied_current_a", Number.isFinite(v) ? v * 1e-3 : null);
                 }}
                 className="ec-input w-24"
               />

@@ -49,6 +49,9 @@ pub struct GittPulseMetric {
     pub pulse_start_idx: usize,
     pub pulse_end_idx: usize,
     pub relax_end_idx: usize,
+    pub pulse_start_time_s: f64,
+    pub pulse_end_time_s: f64,
+    pub relax_end_time_s: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +159,9 @@ pub fn analyze_gitt(dataset: &ElectrochemDataset, params: &GittParams) -> Result
                 pulse_start_idx: ps,
                 pulse_end_idx: pe,
                 relax_end_idx: relax_end,
+                pulse_start_time_s: t[ps],
+                pulse_end_time_s: t[pe],
+                relax_end_time_s: t[relax_end],
             });
         }
         prev_ocv = e_relax_end;

@@ -223,12 +223,19 @@ fn gcd_recovers_linear_and_iec_capacitance_ce_and_ir_drop_within_0_1_pct() {
             ir_drop_mode: IrDropMode::Auto,
             dqdv_smooth_window: 11,
             dqdv_poly_order: 3,
+            ..Default::default()
         },
     )
     .unwrap();
     let c1 = &res_lin.cycles[0];
     let expected_c_lin = (i_app * dt_dis) / (mass_g * v_after_ir);
     assert!(rel_err(c1.ir_drop_v, true_ir) < 1e-3, "IR drop: {}", c1.ir_drop_v);
+    assert!(
+        rel_err(
+            c1.ir_fit_slope * ds_lin.time_s[c1.peak_idx] + c1.ir_fit_intercept,
+            c1.v_extrap_v
+        ) < 1e-6
+    );
     assert!(rel_err(c1.c_mass_linear_f_g, expected_c_lin) < 1e-3);
     assert!(rel_err(c1.c_mass_iec_f_g, expected_c_lin) < 1e-3);
     assert!(rel_err(c1.coulombic_efficiency_pct, 96.0) < 1e-3);
@@ -271,6 +278,7 @@ fn gcd_recovers_linear_and_iec_capacitance_ce_and_ir_drop_within_0_1_pct() {
             ir_drop_mode: IrDropMode::Auto,
             dqdv_smooth_window: 11,
             dqdv_poly_order: 3,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -292,6 +300,84 @@ fn gcd_recovers_linear_and_iec_capacitance_ce_and_ir_drop_within_0_1_pct() {
     assert!(rel_err(c_nl.ir_drop_v, true_ir) < 1e-3);
     assert!(rel_err(c_nl.coulombic_efficiency_pct, 96.0) < 1e-3);
     assert!(!res_nl.dqdv_curves.is_empty());
+    assert!(!res_nl.plateau_curves.is_empty());
+
+    // Case C: Multi-cycle activation period -> verify RetentionBaseMode (Cycle1 vs MaxFirst5 vs CustomCycle)
+    // and single-cycle IR profile extraction
+    let mut ds_act = ElectrochemDataset::new("gcd_act", "gcd_act.mpr");
+    ds_act.metadata.technique = Technique::GCD;
+    let durations = [80.0, 95.0, 100.0, 90.0, 85.0, 75.0]; // peaks at cycle 3 (100 s)
+    let mut t_cur = 0.0;
+    for (ci, &dur) in durations.iter().enumerate() {
+        let step = dur / 40.0;
+        let k_start = if ci == 0 { 0 } else { 1 };
+        for k in k_start..=40 {
+            if k > 0 {
+                t_cur += step;
+            }
+            let f = k as f64 / 40.0;
+            ds_act.time_s.push(t_cur);
+            ds_act.e_we_v.push(v_peak * f);
+            ds_act.current_a.push(i_app);
+        }
+        for k in 1..=40 {
+            t_cur += step;
+            let f = k as f64 / 40.0;
+            ds_act.time_s.push(t_cur);
+            ds_act.e_we_v.push(v_after_ir * (1.0 - f));
+            ds_act.current_a.push(-i_app);
+        }
+    }
+    let res_max5 = analyze_gcd(
+        &ds_act,
+        &GcdParams {
+            active_mass_g: mass_g,
+            applied_current_a: Some(i_app),
+            retention_base_mode: electrochem_studio_lib::analysis::gcd_battery::RetentionBaseMode::MaxFirst5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res_max5.retention_base_cycle, 3);
+    assert!((res_max5.cycles[2].retention_pct - 100.0).abs() < 1e-6);
+    assert!((res_max5.cycles[5].retention_pct - 75.0).abs() < 0.5);
+
+    let res_c1 = analyze_gcd(
+        &ds_act,
+        &GcdParams {
+            active_mass_g: mass_g,
+            applied_current_a: Some(i_app),
+            retention_base_mode: electrochem_studio_lib::analysis::gcd_battery::RetentionBaseMode::Cycle1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res_c1.retention_base_cycle, 1);
+    assert!((res_c1.cycles[0].retention_pct - 100.0).abs() < 1e-6);
+    assert!(res_c1.cycles[2].retention_pct > 120.0);
+
+    let res_custom = analyze_gcd(
+        &ds_act,
+        &GcdParams {
+            active_mass_g: mass_g,
+            applied_current_a: Some(i_app),
+            retention_base_mode: electrochem_studio_lib::analysis::gcd_battery::RetentionBaseMode::CustomCycle,
+            retention_custom_cycle: Some(4),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res_custom.retention_base_cycle, 4);
+    assert!((res_custom.cycles[3].retention_pct - 100.0).abs() < 1e-6);
+
+    let ir_prof = electrochem_studio_lib::analysis::gcd_battery::extract_gcd_cycle_ir_profile(
+        &ds_act,
+        &res_max5.cycles[2],
+    )
+    .unwrap();
+    assert_eq!(ir_prof.cycle, 3);
+    assert!(!ir_prof.time_s.is_empty());
+    assert!((ir_prof.ir_fit_slope * ir_prof.t_peak_s + ir_prof.ir_fit_intercept - ir_prof.v_extrap_v).abs() < 1e-6);
 }
 
 // Synthetic EIS Randles + CPE + Warburg passes Lin-KK (< 1% residual)
