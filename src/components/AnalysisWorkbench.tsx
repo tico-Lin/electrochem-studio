@@ -8,6 +8,8 @@ import type {
   DrtResult,
   DunnResult,
   EcsaResult,
+  EisCircuitRecommendation,
+  EisInitialGuessResult,
   GcdAnalysisResult,
   GittResult,
   GroupKineticsResult,
@@ -16,6 +18,8 @@ import type {
   RetentionBaseMode,
   TrasattiResult,
 } from "../types/electrochem";
+import { CircuitPuzzleBuilder } from "./CircuitPuzzleBuilder";
+import { HelpTooltip } from "./HelpTooltip";
 
 export type AnalysisTab = "cv" | "gcd" | "eis" | "lsv" | "transient";
 
@@ -40,6 +44,14 @@ export interface GcdRunConfig {
   retentionCustomCycle: number | null;
 }
 
+export interface CvKineticsParamsInput {
+  n_electrons: number;
+  temperature_k: number;
+  electrode_area_cm2: number;
+  concentration_mol_cm3: number;
+  use_baseline_corrected: boolean;
+}
+
 interface AnalysisWorkbenchProps {
   activeTab: AnalysisTab;
   onChangeTab: (tab: AnalysisTab) => void;
@@ -48,19 +60,19 @@ interface AnalysisWorkbenchProps {
   busy: boolean;
   results: AnalysisResultsBundle;
   recomputeSignal?: number;
+  eisCircuitExpr?: string;
+  onChangeEisCircuitExpr?: (expr: string) => void;
+  eisRecommendation?: EisCircuitRecommendation | null;
+  eisInitialGuess?: EisInitialGuessResult | null;
   onCvAutoPeaks: () => void;
   onCvDunn: (gridPoints: number, smoothWindow: number) => void;
-  onCvKinetics: (params: {
-    n_electrons: number;
-    temperature_k: number;
-    electrode_area_cm2: number;
-    concentration_mol_cm3: number;
-    use_baseline_corrected: boolean;
-  }) => void;
+  onCvKinetics: (params: CvKineticsParamsInput) => void;
   onCvTrasattiEcsa: () => void;
   onGcdAnalyze: (cfg: GcdRunConfig) => void;
   onEisLinKk: () => void;
-  onEisFit: (circuit: string) => void;
+  onEisRecommend?: () => void;
+  onEisEstimateGuess?: (circuit: string) => void;
+  onEisFit: (circuit: string, initialGuess?: number[]) => void;
   onEisDrt: (lambda: number) => void;
   onLsvAnalyze: (eqPotential: number, irFrac: number, rsOhm: number) => void;
   onGittAnalyze: (molarVol: number, molarMass: number) => void;
@@ -74,12 +86,18 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
   busy,
   results,
   recomputeSignal = 0,
+  eisCircuitExpr,
+  onChangeEisCircuitExpr,
+  eisRecommendation = null,
+  eisInitialGuess = null,
   onCvAutoPeaks,
   onCvDunn,
   onCvKinetics,
   onCvTrasattiEcsa,
   onGcdAnalyze,
   onEisLinKk,
+  onEisRecommend,
+  onEisEstimateGuess,
   onEisFit,
   onEisDrt,
   onLsvAnalyze,
@@ -100,8 +118,13 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
   const [retentionBaseMode, setRetentionBaseMode] = useState<RetentionBaseMode>("max_first5");
   const [retentionCustomCycle, setRetentionCustomCycle] = useState<number>(1);
 
-  // EIS parameters
-  const [circuitExpr, setCircuitExpr] = useState("R0-p(Q1,R1-W1)");
+  // EIS parameters (supports controlled or uncontrolled circuitExpr)
+  const [localCircuitExpr, setLocalCircuitExpr] = useState("R0-p(Q1,R1-W1)");
+  const circuitExpr = eisCircuitExpr ?? localCircuitExpr;
+  const setCircuitExpr = (next: string) => {
+    setLocalCircuitExpr(next);
+    onChangeEisCircuitExpr?.(next);
+  };
   const [drtLambda, setDrtLambda] = useState(0.01);
 
   // LSV parameters — synchronized with activeDataset whenever file or Rs metadata changes
@@ -135,7 +158,7 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
     } else if (activeTab === "transient") {
       onGittAnalyze(molarVol, molarMass);
     } else if (activeTab === "eis") {
-      onEisFit(circuitExpr);
+      onEisFit(circuitExpr, eisInitialGuess?.values);
     } else if (activeTab === "cv") {
       if (results.peaks.length >= 2) {
         onCvKinetics({
@@ -181,9 +204,17 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
       {/* CV & Kinetics Controls */}
       {activeTab === "cv" && (
         <div className="space-y-2">
-          <div className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
-            {t("cv.selectedCurves")}: <strong>{selectedCvCount}</strong> · {t("cv.peaksFound")}:{" "}
-            <strong>{results.peaks.length}</strong>
+          <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
+            <span>
+              {t("cv.selectedCurves")}: <strong>{selectedCvCount}</strong> · {t("cv.peaksFound")}:{" "}
+              <strong>{results.peaks.length}</strong>
+            </span>
+            <HelpTooltip
+              title={t("help.cv.peaks.title")}
+              definition={t("help.cv.peaks.def")}
+              physics={t("help.cv.peaks.phys")}
+              interpret={t("help.cv.peaks.interp")}
+            />
           </div>
           <div className="grid grid-cols-1 gap-1.5">
             <button
@@ -195,32 +226,54 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
               <Play size={13} />
               {t("cv.autoPeaks")}
             </button>
-            <button
-              type="button"
-              disabled={busy || selectedCvCount < 2}
-              onClick={() => onCvDunn(dunnGrid, 11)}
-              className="ec-btn ec-btn-primary w-full justify-start"
-            >
-              <Play size={13} />
-              {t("cv.runDunn")}
-            </button>
-            <button
-              type="button"
-              disabled={busy || results.peaks.length < 2}
-              onClick={() =>
-                onCvKinetics({
-                  n_electrons: nElectrons,
-                  temperature_k: activeDataset?.metadata.temperature_k ?? 298.15,
-                  electrode_area_cm2: activeDataset?.metadata.electrode_area_cm2 ?? 1.0,
-                  concentration_mol_cm3: concMolCm3,
-                  use_baseline_corrected: useBaseline,
-                })
-              }
-              className="ec-btn w-full justify-start"
-            >
-              <Play size={13} />
-              {t("cv.runKinetics")}
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={busy || selectedCvCount < 2}
+                onClick={() => onCvDunn(dunnGrid, 11)}
+                className="ec-btn ec-btn-primary flex-1 justify-start"
+              >
+                <Play size={13} />
+                {t("cv.runDunn")}
+              </button>
+              <HelpTooltip
+                title={t("help.cv.dunn.title")}
+                definition={t("help.cv.dunn.def")}
+                physics={t("help.cv.dunn.phys")}
+                interpret={t("help.cv.dunn.interp")}
+              />
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={busy || results.peaks.length < 2}
+                onClick={() =>
+                  onCvKinetics({
+                    n_electrons: nElectrons,
+                    temperature_k: activeDataset?.metadata.temperature_k ?? 298.15,
+                    electrode_area_cm2: activeDataset?.metadata.electrode_area_cm2 ?? 1.0,
+                    concentration_mol_cm3: concMolCm3,
+                    use_baseline_corrected: useBaseline,
+                  })
+                }
+                className="ec-btn flex-1 justify-start"
+              >
+                <Play size={13} />
+                {t("cv.runKinetics")}
+              </button>
+              <HelpTooltip
+                title={t("help.cv.bValue.title")}
+                definition={t("help.cv.bValue.def")}
+                physics={t("help.cv.bValue.phys")}
+                interpret={t("help.cv.bValue.interp")}
+              />
+              <HelpTooltip
+                title={t("help.cv.randles.title")}
+                definition={t("help.cv.randles.def")}
+                physics={t("help.cv.randles.phys")}
+                interpret={t("help.cv.randles.interp")}
+              />
+            </div>
             <button
               type="button"
               disabled={busy || selectedCvCount < 2}
@@ -289,13 +342,21 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
         </div>
       )}
 
-      {/* GCD & Battery Controls (with Retention Reference Mode) */}
+      {/* GCD & Battery Controls (with Retention Reference Mode & Scientific HelpTooltips) */}
       {activeTab === "gcd" && (
         <div className="space-y-2">
-          <label className="block">
-            <span className="text-[11px] block mb-1" style={{ color: "var(--ec-text-muted)" }}>
-              {t("gcd.irMode")}
-            </span>
+          <div className="block">
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
+                {t("gcd.irMode")}
+              </span>
+              <HelpTooltip
+                title={t("help.gcd.irDrop.title")}
+                definition={t("help.gcd.irDrop.def")}
+                physics={t("help.gcd.irDrop.phys")}
+                interpret={t("help.gcd.irDrop.interp")}
+              />
+            </div>
             <select
               value={irMode}
               onChange={(e) =>
@@ -307,11 +368,19 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
               <option value="ForcedLinear">{t("gcd.irLinear")}</option>
               <option value="Traditional">{t("gcd.irTrad")}</option>
             </select>
-          </label>
-          <label className="block">
-            <span className="text-[11px] block mb-1" style={{ color: "var(--ec-text-muted)" }}>
-              {t("gcd.retentionBase")}
-            </span>
+          </div>
+          <div className="block">
+            <div className="flex items-center justify-between mb-1">
+              <span className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
+                {t("gcd.retentionBase")}
+              </span>
+              <HelpTooltip
+                title={t("help.gcd.retentionBase.title")}
+                definition={t("help.gcd.retentionBase.def")}
+                physics={t("help.gcd.retentionBase.phys")}
+                interpret={t("help.gcd.retentionBase.interp")}
+              />
+            </div>
             <select
               value={retentionBaseMode}
               onChange={(e) => setRetentionBaseMode(e.target.value as RetentionBaseMode)}
@@ -321,7 +390,7 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
               <option value="cycle1">{t("gcd.retCycle1")}</option>
               <option value="custom_cycle">{t("gcd.retCustom")}</option>
             </select>
-          </label>
+          </div>
           {retentionBaseMode === "custom_cycle" && (
             <label className="flex items-center justify-between gap-2">
               <span style={{ color: "var(--ec-text-muted)" }}>{t("gcd.retCustom")}</span>
@@ -346,72 +415,93 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
               className="ec-input w-20"
             />
           </label>
-          <button
-            type="button"
-            disabled={busy || !activeDataset}
-            onClick={() =>
-              onGcdAnalyze({
-                irMode,
-                smoothWin: dqdvSmooth,
-                retentionBaseMode,
-                retentionCustomCycle:
-                  retentionBaseMode === "custom_cycle" ? retentionCustomCycle : null,
-              })
-            }
-            className="ec-btn ec-btn-primary w-full"
-          >
-            <Play size={13} />
-            {t("gcd.run")}
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={busy || !activeDataset}
+              onClick={() =>
+                onGcdAnalyze({
+                  irMode,
+                  smoothWin: dqdvSmooth,
+                  retentionBaseMode,
+                  retentionCustomCycle:
+                    retentionBaseMode === "custom_cycle" ? retentionCustomCycle : null,
+                })
+              }
+              className="ec-btn ec-btn-primary flex-1"
+            >
+              <Play size={13} />
+              {t("gcd.run")}
+            </button>
+            <HelpTooltip
+              title={t("help.gcd.capacitance.title")}
+              definition={t("help.gcd.capacitance.def")}
+              physics={t("help.gcd.capacitance.phys")}
+              interpret={t("help.gcd.capacitance.interp")}
+            />
+            <HelpTooltip
+              title={t("help.gcd.ce.title")}
+              definition={t("help.gcd.ce.def")}
+              physics={t("help.gcd.ce.phys")}
+              interpret={t("help.gcd.ce.interp")}
+            />
+          </div>
         </div>
       )}
 
-      {/* EIS / DRT Controls */}
+      {/* EIS / Puzzle Equivalent Circuit Builder / DRT Controls */}
       {activeTab === "eis" && (
         <div className="space-y-2">
-          <label className="block">
-            <span className="text-[11px] block mb-1" style={{ color: "var(--ec-text-muted)" }}>
-              {t("eis.circuitExpr")}
-            </span>
-            <select
-              value={circuitExpr}
-              onChange={(e) => setCircuitExpr(e.target.value)}
-              className="ec-input w-full mb-1"
-            >
-              <option value="R0-p(C1,R1)">{t("eis.presetRandles")}</option>
-              <option value="R0-p(Q1,R1-W1)">{t("eis.presetRandlesWarburg")}</option>
-              <option value="R0-p(Q1,R1)-p(Q2,R2)">{t("eis.presetDual")}</option>
-            </select>
-            <input
-              type="text"
-              value={circuitExpr}
-              onChange={(e) => setCircuitExpr(e.target.value)}
-              className="ec-input w-full font-mono"
-              placeholder="R0-p(Q1,R1-W1)"
-            />
-          </label>
-          <div className="grid grid-cols-1 gap-1.5">
+          <div className="flex items-center gap-1">
             <button
               type="button"
               disabled={busy || !activeDataset}
               onClick={onEisLinKk}
-              className="ec-btn w-full"
+              className="ec-btn flex-1"
             >
               <Play size={13} />
               {t("eis.linKk")}
             </button>
-            <button
-              type="button"
-              disabled={busy || !activeDataset}
-              onClick={() => onEisFit(circuitExpr)}
-              className="ec-btn ec-btn-primary w-full"
-            >
-              <Play size={13} />
-              {t("eis.fitCircuit")}
-            </button>
+            <HelpTooltip
+              title={t("help.eis.linKk.title")}
+              definition={t("help.eis.linKk.def")}
+              physics={t("help.eis.linKk.phys")}
+              interpret={t("help.eis.linKk.interp")}
+            />
           </div>
+
+          <CircuitPuzzleBuilder
+            circuitExpr={circuitExpr}
+            onChangeCircuit={setCircuitExpr}
+            busy={busy}
+            hasDataset={Boolean(activeDataset)}
+            recommendation={eisRecommendation}
+            initialGuess={eisInitialGuess}
+            onAutoRecommend={onEisRecommend}
+            onAutoGuess={onEisEstimateGuess}
+            onFitWithGuess={(expr, vals) => onEisFit(expr, vals)}
+          />
+
+          <button
+            type="button"
+            disabled={busy || !activeDataset}
+            onClick={() => onEisFit(circuitExpr, eisInitialGuess?.values)}
+            className="ec-btn ec-btn-primary w-full"
+          >
+            <Play size={13} />
+            {t("eis.fitCircuit")}
+          </button>
+
           <label className="flex items-center justify-between gap-2 pt-1">
-            <span style={{ color: "var(--ec-text-muted)" }}>{t("eis.drtLambda")}</span>
+            <span className="inline-flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+              {t("eis.drtLambda")}
+              <HelpTooltip
+                title={t("help.eis.drt.title")}
+                definition={t("help.eis.drt.def")}
+                physics={t("help.eis.drt.phys")}
+                interpret={t("help.eis.drt.interp")}
+              />
+            </span>
             <input
               type="number"
               step="0.005"

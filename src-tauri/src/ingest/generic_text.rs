@@ -589,6 +589,7 @@ pub fn map_columns_into_dataset(
                 || hl.starts_with("time/")
                 || hl.starts_with("time(")
                 || hl.starts_with("time ")
+                || hl.starts_with("time[")
                 || hl == "time_s"
                 || hl == "t/s"
                 || hl.contains("test_time")
@@ -605,13 +606,18 @@ pub fn map_columns_into_dataset(
                 || hl == "z_re_ohm"
                 || hl == "z'"
                 || hl.starts_with("z'(")
+                || hl.starts_with("z' ")
+                || hl.starts_with("z'[")
                 || hl.contains("zreal")
                 || hl == "zre"
                 || hl == "z_re")
         {
             ds.z_re_ohm = Some(data.clone());
         } else if ds.z_im_ohm.is_none()
-            && (hl.contains("-im(z)") || hl == "neg_z_im_ohm" || hl.contains("-z''"))
+            && (hl.contains("-im(z)")
+                || hl == "neg_z_im_ohm"
+                || hl.contains("-z''")
+                || hl.contains("-z\""))
         {
             ds.z_im_ohm = Some(data.iter().map(|v| -*v).collect());
         } else if ds.z_im_ohm.is_none()
@@ -619,6 +625,8 @@ pub fn map_columns_into_dataset(
                 || hl == "z_im_ohm"
                 || hl == "z''"
                 || hl.starts_with("z''(")
+                || hl.starts_with("z'' ")
+                || hl.starts_with("z''[")
                 || hl.contains("zimag")
                 || hl == "zim"
                 || hl == "z_im")
@@ -639,6 +647,10 @@ pub fn map_columns_into_dataset(
                 || hl == "e_we_v"
                 || hl == "vf"
                 || hl == "e"
+                || hl.starts_with("e (")
+                || hl.starts_with("e(")
+                || hl.starts_with("e[")
+                || hl.starts_with("e [")
                 || hl == "v"
                 || hl.contains("voltage")
                 || hl.contains("potential"))
@@ -651,6 +663,10 @@ pub fn map_columns_into_dataset(
             && (hl.starts_with("i/")
                 || hl.starts_with("<i")
                 || hl == "i"
+                || hl.starts_with("i (")
+                || hl.starts_with("i(")
+                || hl.starts_with("i[")
+                || hl.starts_with("i [")
                 || hl == "im"
                 || hl == "current_a"
                 || hl.contains("current"))
@@ -675,6 +691,9 @@ pub fn map_columns_into_dataset(
                     .map(|v| if is_c { v + 273.15 } else { *v })
                     .collect(),
             );
+        } else if hl == "scan" || hl == "cycle" || hl == "scan number" || hl == "cycle_number" {
+            ds.extra_columns
+                .insert("cycle_number".to_string(), data.clone());
         } else {
             ds.extra_columns.insert(h.to_string(), data.clone());
         }

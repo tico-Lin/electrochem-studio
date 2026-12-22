@@ -203,7 +203,7 @@ pub fn analyze_gcd(dataset: &ElectrochemDataset, params: &GcdParams) -> Result<G
 
     if seg_method == "voltage_prominence_fallback" {
         diagnostics.push(Diagnostic::warn(
-            "GCD_VOLTAGE_FALLBACK",
+            "diag.GCD_VOLTAGE_FALLBACK",
             "Current step transitions were absent or weak; segmented cycles via voltage prominence fallback."
                 .to_string(),
         ));
@@ -294,13 +294,35 @@ pub fn analyze_gcd(dataset: &ElectrochemDataset, params: &GcdParams) -> Result<G
 
     // Physical validity diagnostic checks
     if let Some(bad_ce) = cycles.iter().find(|c| c.coulombic_efficiency_pct > 105.0) {
-        diagnostics.push(Diagnostic::warn(
-            "GCD_CE_OVER_105",
+        diagnostics.push(Diagnostic::warn_with(
+            "diag.GCD_CE_OVER_105",
             format!(
                 "Cycle {} Coulombic Efficiency = {:.1}% (>105%); check initial polarization or parasitic side reactions.",
                 bad_ce.cycle, bad_ce.coulombic_efficiency_pct
             ),
+            [
+                ("cycle", serde_json::json!(bad_ce.cycle)),
+                ("ce_pct", serde_json::json!(bad_ce.coulombic_efficiency_pct)),
+            ],
         ));
+    }
+    if cycles.len() >= 3 {
+        if let Some(last) = cycles.last() {
+            if last.retention_pct < 80.0 {
+                diagnostics.push(Diagnostic::warn_with(
+                    "diag.GCD_LOW_RETENTION",
+                    format!(
+                        "Cycle {} capacity retention dropped to {:.1}% relative to base cycle #{}.",
+                        last.cycle, last.retention_pct, retention_base_cycle
+                    ),
+                    [
+                        ("last_cycle", serde_json::json!(last.cycle)),
+                        ("retention_pct", serde_json::json!(last.retention_pct)),
+                        ("base_cycle", serde_json::json!(retention_base_cycle)),
+                    ],
+                ));
+            }
+        }
     }
 
     Ok(GcdAnalysisResult {

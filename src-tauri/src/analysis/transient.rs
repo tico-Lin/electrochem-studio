@@ -193,12 +193,18 @@ pub fn analyze_gitt(dataset: &ElectrochemDataset, params: &GittParams) -> Result
         .map(|p| p.d_chem_cm2_s)
         .fold(0.0f64, f64::max);
 
-    let diagnostics = vec![Diagnostic::info(
-        "GITT_SUMMARY",
+    let diagnostics = vec![Diagnostic::info_with(
+        "diag.GITT_SUMMARY",
         format!(
             "Segmented {} GITT pulse/relaxation cycles: mean D_chem = {mean_d:.3e} cm²/s (range {min_d:.2e}–{max_d:.2e} cm²/s).",
             pulses.len()
         ),
+        [
+            ("pulses", serde_json::json!(pulses.len())),
+            ("mean_d", serde_json::json!(mean_d)),
+            ("min_d", serde_json::json!(min_d)),
+            ("max_d", serde_json::json!(max_d)),
+        ],
     )];
 
     Ok(GittResult {
@@ -252,9 +258,13 @@ pub fn analyze_pitt(dataset: &ElectrochemDataset, diffusion_length_cm: f64) -> R
         slope_ln_i_vs_t: fit.slope,
         r_squared: fit.r_squared,
         total_charge_c,
-        diagnostics: vec![Diagnostic::info(
-            "PITT_DECAY",
+        diagnostics: vec![Diagnostic::info_with(
+            "diag.PITT_DECAY",
             format!("PITT long-time decay D_chem = {d_chem_cm2_s:.3e} cm²/s (R² = {:.4}).", fit.r_squared),
+            [
+                ("d_chem", serde_json::json!(d_chem_cm2_s)),
+                ("r2", serde_json::json!(fit.r_squared)),
+            ],
         )],
     })
 }
@@ -373,9 +383,10 @@ pub fn analyze_ca_cp_ocv(
     let ocv_is_stable = ocv_drift_mv_h.abs() < 60.0;
     let mut diagnostics = Vec::new();
     if !ocv_is_stable {
-        diagnostics.push(Diagnostic::warn(
-            "OCV_DRIFT_HIGH",
+        diagnostics.push(Diagnostic::warn_with(
+            "diag.OCV_DRIFT_HIGH",
             format!("OCV drift rate = {ocv_drift_mv_h:.2} mV/h exceeds ±60 mV/h stability criterion."),
+            [("drift_mv_h", serde_json::json!(ocv_drift_mv_h))],
         ));
     }
 

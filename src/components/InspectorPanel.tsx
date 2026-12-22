@@ -1,8 +1,15 @@
 import React from "react";
-import { AlertTriangle, CheckCircle2, Info, RefreshCw } from "lucide-react";
-import { useI18n } from "../i18n";
-import type { DatasetSummary, Diagnostic, PhysicalMetadata } from "../types/electrochem";
+import { AlertTriangle, CheckCircle2, Info, Lightbulb, RefreshCw } from "lucide-react";
+import { useI18n, type TranslationKey } from "../i18n";
+import { formatDiagnostic } from "../i18n/diagnostics";
+import type {
+  DatasetSummary,
+  Diagnostic,
+  ParamSource,
+  PhysicalMetadata,
+} from "../types/electrochem";
 import type { AnalysisResultsBundle } from "./AnalysisWorkbench";
+import { HelpTooltip } from "./HelpTooltip";
 
 interface InspectorPanelProps {
   dataset: DatasetSummary | null;
@@ -13,6 +20,13 @@ interface InspectorPanelProps {
   onJumpToGcdTable?: () => void;
 }
 
+const SOURCE_BADGE_STYLES: Record<ParamSource, { bg: string; fg: string }> = {
+  NativeHeader: { bg: "rgba(16, 185, 129, 0.14)", fg: "#10B981" },
+  CompanionMps: { bg: "rgba(59, 130, 246, 0.14)", fg: "#3B82F6" },
+  SignalInferred: { bg: "rgba(245, 158, 11, 0.16)", fg: "#F59E0B" },
+  UserOverride: { bg: "rgba(139, 92, 246, 0.16)", fg: "#8B5CF6" },
+};
+
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   dataset,
   results,
@@ -21,9 +35,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onRecompute,
   onJumpToGcdTable,
 }) => {
-  const { t } = useI18n();
+  const { t, dict } = useI18n();
 
   const allDiagnostics: Diagnostic[] = [
+    ...(dataset?.ingest_diagnostics ?? []),
     ...(results.dunn?.diagnostics ?? []),
     ...(results.kinetics?.flatMap((g) => [
       ...g.diagnostics,
@@ -39,9 +54,37 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     ...(results.gitt?.diagnostics ?? []),
   ];
 
-  const updateField = <K extends keyof PhysicalMetadata>(key: K, val: PhysicalMetadata[K]) => {
+  const updateField = <K extends keyof PhysicalMetadata>(
+    key: K,
+    val: PhysicalMetadata[K],
+    sourceKey?: string
+  ) => {
     if (!dataset) return;
-    onUpdateMetadata({ ...dataset.metadata, [key]: val });
+    const nextSources: Record<string, ParamSource> = {
+      ...(dataset.metadata.param_sources ?? {}),
+      [sourceKey ?? String(key)]: "UserOverride",
+    };
+    onUpdateMetadata({
+      ...dataset.metadata,
+      [key]: val,
+      param_sources: nextSources,
+    });
+  };
+
+  const renderSourceBadge = (fieldKey: string) => {
+    const src = dataset?.metadata.param_sources?.[fieldKey];
+    if (!src) return null;
+    const st = SOURCE_BADGE_STYLES[src];
+    const labelKey = `paramSource.${src}` as TranslationKey;
+    return (
+      <span
+        data-testid={`param-source-badge-${fieldKey}`}
+        className="inline-block px-1.5 py-0.2 rounded text-[9px] font-semibold leading-4 shrink-0"
+        style={{ backgroundColor: st.bg, color: st.fg }}
+      >
+        {t(labelKey)}
+      </span>
+    );
   };
 
   return (
@@ -82,8 +125,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         {/* Dunn's Summary */}
         {results.dunn && (
           <div className="ec-panel-elevated rounded-md border p-2 space-y-1">
-            <div className="font-semibold">
-              {t("deck.cv.dunn")} (R² = {results.dunn.mean_r2.toFixed(4)})
+            <div className="font-semibold flex items-center gap-1">
+              <span>
+                {t("deck.cv.dunn")} (R² = {results.dunn.mean_r2.toFixed(4)})
+              </span>
+              <HelpTooltip
+                title={t("help.cv.dunn.title")}
+                definition={t("help.cv.dunn.def")}
+                physics={t("help.cv.dunn.phys")}
+                interpret={t("help.cv.dunn.interp")}
+              />
             </div>
             <table className="w-full text-[11px] font-mono">
               <thead>
@@ -111,8 +162,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <div className="ec-panel-elevated rounded-md border p-2 space-y-1.5">
             {results.kinetics.map((g) => (
               <div key={g.group} className="space-y-0.5 font-mono text-[11px]">
-                <div className="font-sans font-semibold">
-                  {t("cv.peakGroup")} {g.group} · {g.recommended_model}
+                <div className="font-sans font-semibold flex items-center gap-1">
+                  <span>
+                    {t("cv.peakGroup")} {g.group} · {g.recommended_model}
+                  </span>
+                  <HelpTooltip
+                    title={t("help.cv.bValue.title")}
+                    definition={t("help.cv.bValue.def")}
+                    physics={t("help.cv.bValue.phys")}
+                    interpret={t("help.cv.bValue.interp")}
+                  />
                 </div>
                 {g.b_anodic && (
                   <div>
@@ -120,8 +179,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   </div>
                 )}
                 {g.randles_anodic && (
-                  <div>
-                    D(RS) = {g.randles_anodic.diffusion_coeff_cm2_s.toExponential(2)} cm²/s
+                  <div className="flex items-center gap-1">
+                    <span>
+                      D(RS) = {g.randles_anodic.diffusion_coeff_cm2_s.toExponential(2)} cm²/s
+                    </span>
+                    <HelpTooltip
+                      title={t("help.cv.randles.title")}
+                      definition={t("help.cv.randles.def")}
+                      physics={t("help.cv.randles.phys")}
+                      interpret={t("help.cv.randles.interp")}
+                      size={11}
+                    />
                   </div>
                 )}
                 {g.laviron && (
@@ -160,8 +228,17 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         {results.gcd && results.gcd.cycles.length > 0 && (
           <div className="ec-panel-elevated rounded-md border p-2 space-y-1.5">
             <div className="flex items-center justify-between gap-1">
-              <span className="font-semibold">
-                GCD ({results.gcd.cycles.length} {t("gcd.totalCycles")})
+              <span className="font-semibold flex items-center gap-1">
+                <span>
+                  GCD ({results.gcd.cycles.length} {t("gcd.totalCycles")})
+                </span>
+                <HelpTooltip
+                  title={t("help.gcd.capacitance.title")}
+                  definition={t("help.gcd.capacitance.def")}
+                  physics={t("help.gcd.capacitance.phys")}
+                  interpret={t("help.gcd.capacitance.interp")}
+                  size={12}
+                />
               </span>
               {onJumpToGcdTable && (
                 <button
@@ -198,22 +275,38 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </tbody>
               </table>
             </div>
-            <div className="text-[10px] font-mono" style={{ color: "var(--ec-text-muted)" }}>
-              {t("gcd.retBaseBadge")}: #{results.gcd.retention_base_cycle} · E=
-              {results.gcd.cycles[0].energy_wh_kg.toFixed(2)} Wh/kg · P=
-              {results.gcd.cycles[0].power_w_kg.toFixed(1)} W/kg
+            <div className="text-[10px] font-mono flex items-center gap-1 flex-wrap" style={{ color: "var(--ec-text-muted)" }}>
+              <span>
+                {t("gcd.retBaseBadge")}: #{results.gcd.retention_base_cycle} · E=
+                {results.gcd.cycles[0].energy_wh_kg.toFixed(2)} Wh/kg · P=
+                {results.gcd.cycles[0].power_w_kg.toFixed(1)} W/kg
+              </span>
+              <HelpTooltip
+                title={t("help.gcd.ce.title")}
+                definition={t("help.gcd.ce.def")}
+                physics={t("help.gcd.ce.phys")}
+                interpret={t("help.gcd.ce.interp")}
+                size={11}
+              />
             </div>
           </div>
         )}
 
         {/* EIS Lin-KK, Circuit Fit & DRT */}
         {results.linKk && (
-          <div className="ec-panel-elevated rounded-md border p-2 font-mono text-[11px]">
+          <div className="ec-panel-elevated rounded-md border p-2 font-mono text-[11px] flex items-center gap-1 flex-wrap">
             <span className="font-sans font-semibold">
               {results.linKk.is_valid ? t("eis.validKk") : t("eis.invalidKk")}
             </span>{" "}
             · RMS Re={results.linKk.rms_re_pct.toFixed(3)}%, Im=
             {results.linKk.rms_im_pct.toFixed(3)}%
+            <HelpTooltip
+              title={t("help.eis.linKk.title")}
+              definition={t("help.eis.linKk.def")}
+              physics={t("help.eis.linKk.phys")}
+              interpret={t("help.eis.linKk.interp")}
+              size={11}
+            />
           </div>
         )}
         {results.circuitFit && (
@@ -234,9 +327,18 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </div>
         )}
         {results.drt && (
-          <div className="ec-panel-elevated rounded-md border p-2 font-mono text-[11px]">
-            DRT: R_∞={results.drt.r_inf_ohm.toFixed(2)} Ω · {t("cv.peaksFound")}:{" "}
-            {results.drt.peaks.length}
+          <div className="ec-panel-elevated rounded-md border p-2 font-mono text-[11px] flex items-center gap-1">
+            <span>
+              DRT: R_∞={results.drt.r_inf_ohm.toFixed(2)} Ω · {t("cv.peaksFound")}:{" "}
+              {results.drt.peaks.length}
+            </span>
+            <HelpTooltip
+              title={t("help.eis.drt.title")}
+              definition={t("help.eis.drt.def")}
+              physics={t("help.eis.drt.phys")}
+              interpret={t("help.eis.drt.interp")}
+              size={11}
+            />
           </div>
         )}
 
@@ -277,8 +379,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
       </section>
 
-      {/* 2. Automated Physical Validity Diagnostics */}
-      <section className="space-y-1.5">
+      {/* 2. Structured 4-Language Automated Physical Validity Diagnostics */}
+      <section className="space-y-1.5" data-testid="diagnostics-section">
         <div
           className="text-[10px] font-semibold uppercase tracking-wider"
           style={{ color: "var(--ec-text-muted)" }}
@@ -294,36 +396,74 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             <span>{t("common.noDiagnostics")}</span>
           </div>
         ) : (
-          <div className="space-y-1">
-            {allDiagnostics.map((d, idx) => (
-              <div
-                key={`${d.code}-${idx}`}
-                className="ec-panel-elevated rounded border p-1.5 flex items-start gap-1.5 text-[11px]"
-              >
-                {d.severity === "Warning" || d.severity === "Error" ? (
-                  <AlertTriangle size={13} className="text-amber-500 shrink-0 mt-0.5" />
-                ) : (
-                  <Info size={13} style={{ color: "var(--ec-accent)" }} className="shrink-0 mt-0.5" />
-                )}
-                <span>{d.message}</span>
-              </div>
-            ))}
+          <div className="space-y-1.5">
+            {allDiagnostics.map((d, idx) => {
+              const formatted = formatDiagnostic(d, dict);
+              return (
+                <div
+                  key={`${d.code}-${idx}`}
+                  data-testid={`diagnostic-item-${d.code}`}
+                  className="ec-panel-elevated rounded border p-2 space-y-1 text-[11px]"
+                >
+                  <div className="flex items-start gap-1.5">
+                    {d.severity === "Warning" || d.severity === "Error" ? (
+                      <AlertTriangle size={13} className="text-amber-500 shrink-0 mt-0.5" />
+                    ) : (
+                      <Info
+                        size={13}
+                        style={{ color: "var(--ec-accent)" }}
+                        className="shrink-0 mt-0.5"
+                      />
+                    )}
+                    <span className="leading-snug">{formatted.message}</span>
+                  </div>
+                  {formatted.actionHint && (
+                    <div
+                      className="pl-5 text-[10px] leading-snug flex items-start gap-1"
+                      style={{ color: "var(--ec-text-muted)" }}
+                    >
+                      <Lightbulb size={11} className="shrink-0 mt-0.5" style={{ color: "var(--ec-accent)" }} />
+                      <span>
+                        <strong>{t("diag.actionHint")}: </strong>
+                        {formatted.actionHint}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
 
-      {/* 3. Editable Physical Metadata (including Applied Current in mA) & FAIR Provenance */}
+      {/* 3. Editable Physical Metadata with 3-Tier Provenance Badges & FAIR Provenance */}
       {dataset && (
         <section className="space-y-1.5 pt-1 border-t" style={{ borderColor: "var(--ec-border)" }}>
-          <div
-            className="text-[10px] font-semibold uppercase tracking-wider"
-            style={{ color: "var(--ec-text-muted)" }}
-          >
-            {t("inspector.metadata")}
+          <div className="flex items-center justify-between">
+            <div
+              className="text-[10px] font-semibold uppercase tracking-wider flex items-center gap-1"
+              style={{ color: "var(--ec-text-muted)" }}
+            >
+              <span>{t("inspector.metadata")}</span>
+              <HelpTooltip
+                title={t("help.meta.paramSource.title")}
+                definition={t("help.meta.paramSource.def")}
+                physics={t("help.meta.paramSource.phys")}
+                interpret={t("help.meta.paramSource.interp")}
+                size={12}
+              />
+            </div>
+            <span className="text-[10px] truncate max-w-[140px]" style={{ color: "var(--ec-text-muted)" }}>
+              {dataset.metadata.instrument}
+            </span>
           </div>
+
           <div className="space-y-1.5">
             <label className="flex items-center justify-between gap-2">
-              <span style={{ color: "var(--ec-text-muted)" }}>{t("meta.activeMass")}</span>
+              <span className="flex items-center gap-1 min-w-0" style={{ color: "var(--ec-text-muted)" }}>
+                <span className="truncate">{t("meta.activeMass")}</span>
+                {renderSourceBadge("active_mass_g")}
+              </span>
               <input
                 type="number"
                 step="0.1"
@@ -336,11 +476,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   const v = parseFloat(e.target.value);
                   updateField("active_mass_g", Number.isFinite(v) ? v * 1e-3 : null);
                 }}
-                className="ec-input w-24"
+                className="ec-input w-24 shrink-0"
               />
             </label>
+
             <label className="flex items-center justify-between gap-2">
-              <span style={{ color: "var(--ec-text-muted)" }}>{t("meta.area")}</span>
+              <span className="flex items-center gap-1 min-w-0" style={{ color: "var(--ec-text-muted)" }}>
+                <span className="truncate">{t("meta.area")}</span>
+                {renderSourceBadge("electrode_area_cm2")}
+              </span>
               <input
                 type="number"
                 step="0.1"
@@ -349,11 +493,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   const v = parseFloat(e.target.value);
                   updateField("electrode_area_cm2", Number.isFinite(v) ? v : null);
                 }}
-                className="ec-input w-24"
+                className="ec-input w-24 shrink-0"
               />
             </label>
+
             <label className="flex items-center justify-between gap-2">
-              <span style={{ color: "var(--ec-text-muted)" }}>{t("meta.appliedCurrent")}</span>
+              <span className="flex items-center gap-1 min-w-0" style={{ color: "var(--ec-text-muted)" }}>
+                <span className="truncate">{t("meta.appliedCurrent")}</span>
+                {renderSourceBadge("applied_current_a")}
+              </span>
               <input
                 type="number"
                 step="0.1"
@@ -366,11 +514,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   const v = parseFloat(e.target.value);
                   updateField("applied_current_a", Number.isFinite(v) ? v * 1e-3 : null);
                 }}
-                className="ec-input w-24"
+                className="ec-input w-24 shrink-0"
               />
             </label>
+
             <label className="flex items-center justify-between gap-2">
-              <span style={{ color: "var(--ec-text-muted)" }}>{t("meta.scanRate")}</span>
+              <span className="flex items-center gap-1 min-w-0" style={{ color: "var(--ec-text-muted)" }}>
+                <span className="truncate">{t("meta.scanRate")}</span>
+                <HelpTooltip
+                  title={t("help.cv.scanRate.title")}
+                  definition={t("help.cv.scanRate.def")}
+                  physics={t("help.cv.scanRate.phys")}
+                  interpret={t("help.cv.scanRate.interp")}
+                  size={11}
+                />
+                {renderSourceBadge("scan_rate_v_s")}
+              </span>
               <input
                 type="number"
                 step="1"
@@ -383,11 +542,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   const v = parseFloat(e.target.value);
                   updateField("scan_rate_v_s", Number.isFinite(v) ? v * 1e-3 : null);
                 }}
-                className="ec-input w-24"
+                className="ec-input w-24 shrink-0"
               />
             </label>
+
             <label className="flex items-center justify-between gap-2">
-              <span style={{ color: "var(--ec-text-muted)" }}>{t("meta.rs")}</span>
+              <span className="flex items-center gap-1 min-w-0" style={{ color: "var(--ec-text-muted)" }}>
+                <span className="truncate">{t("meta.rs")}</span>
+                {renderSourceBadge("uncompensated_r_ohm")}
+              </span>
               <input
                 type="number"
                 step="0.1"
@@ -396,9 +559,51 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   const v = parseFloat(e.target.value);
                   updateField("uncompensated_r_ohm", Number.isFinite(v) ? v : null);
                 }}
-                className="ec-input w-24"
+                className="ec-input w-24 shrink-0"
               />
             </label>
+
+            {/* Read-only / Provenance-tagged Potential Window & EIS Summary */}
+            {dataset.metadata.potential_min_v != null &&
+              dataset.metadata.potential_max_v != null && (
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                    <span>{t("meta.potentialWindow")}</span>
+                    {renderSourceBadge("potential_window")}
+                  </span>
+                  <span className="font-mono">
+                    [{dataset.metadata.potential_min_v.toFixed(2)},{" "}
+                    {dataset.metadata.potential_max_v.toFixed(2)}]
+                  </span>
+                </div>
+              )}
+
+            {dataset.metadata.eis_freq_min_hz != null &&
+              dataset.metadata.eis_freq_max_hz != null && (
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                    <span>{t("meta.eisFreqRange")}</span>
+                    {renderSourceBadge("eis_freq_range")}
+                  </span>
+                  <span className="font-mono">
+                    {dataset.metadata.eis_freq_min_hz.toPrecision(2)}–
+                    {dataset.metadata.eis_freq_max_hz.toPrecision(2)}
+                  </span>
+                </div>
+              )}
+
+            {dataset.metadata.eis_amplitude_v != null && (
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                  <span>{t("meta.eisAmplitude")}</span>
+                  {renderSourceBadge("eis_amplitude_v")}
+                </span>
+                <span className="font-mono">
+                  {(dataset.metadata.eis_amplitude_v * 1e3).toFixed(1)}
+                </span>
+              </div>
+            )}
+
             <div
               className="text-[10px] font-mono break-all pt-1"
               style={{ color: "var(--ec-text-muted)" }}

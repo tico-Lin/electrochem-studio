@@ -1,4 +1,7 @@
+import enUSJson from "./en-US.json";
+
 export const enUS = {
+  ...enUSJson,
   "app.title": "ElectroChem Studio",
   "app.subtitle": "Universal Computational Electrochemistry Workbench",
   "ribbon.import": "Import",

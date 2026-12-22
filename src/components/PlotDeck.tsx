@@ -7,6 +7,7 @@ import type {
   EisBodeSpectrum,
 } from "../types/electrochem";
 import type { AnalysisResultsBundle, AnalysisTab } from "./AnalysisWorkbench";
+import { HelpTooltip } from "./HelpTooltip";
 import { ScientificChart, type PeakGroupId, type PlotTrace } from "./ScientificChart";
 import {
   GcdCyclingView,
@@ -103,6 +104,9 @@ interface PlotDeckProps {
   activeSubTab: string;
   onChangeSubTab: (subTab: string) => void;
   activeDataset: DatasetSummary | null;
+  activeCycleValue?: number | "all";
+  onChangeActiveCycle?: (cyc: number | "all") => void;
+  datasetNamesById?: Record<string, string>;
   results: AnalysisResultsBundle;
   bodeSpectrum: EisBodeSpectrum | null;
   traces: PlotTrace[];
@@ -113,7 +117,10 @@ interface PlotDeckProps {
   onChangeDisplayUnits: (u: DisplayUnitPrefs) => void;
   renderMeta: { original: number; rendered: number; strategy: string };
   peakGroup: PeakGroupId;
+  availablePeakGroups?: string[];
   onChangePeakGroup: (g: PeakGroupId) => void;
+  onChangePeakRowGroup?: (idx: number, newGroup: string) => void;
+  onCreatePeakGroup?: (newGroup: string, assignToIdx?: number) => void;
   onClearPeaks: () => void;
   onDeletePeak: (idx: number) => void;
   onPickPoint: (xv: number, yv: number, g: PeakGroupId) => void;
@@ -127,6 +134,9 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
   activeSubTab,
   onChangeSubTab,
   activeDataset,
+  activeCycleValue = "all",
+  onChangeActiveCycle,
+  datasetNamesById = {},
   results,
   bodeSpectrum,
   traces,
@@ -137,7 +147,10 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
   onChangeDisplayUnits,
   renderMeta,
   peakGroup,
+  availablePeakGroups = ["A", "B", "C"],
   onChangePeakGroup,
+  onChangePeakRowGroup,
+  onCreatePeakGroup,
   onClearPeaks,
   onDeletePeak,
   onPickPoint,
@@ -166,9 +179,16 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
       metadata={activeDataset?.metadata ?? null}
       equalAspect={equalAspect}
       isCvMode={analysisTab === "cv"}
+      activeCycles={activeDataset?.cycles ?? []}
+      activeCycleValue={activeCycleValue}
+      onChangeActiveCycle={onChangeActiveCycle}
+      datasetNamesById={datasetNamesById}
       peaks={analysisTab === "cv" ? results.peaks : []}
       peakGroup={peakGroup}
+      availablePeakGroups={availablePeakGroups}
       onChangePeakGroup={onChangePeakGroup}
+      onChangePeakRowGroup={onChangePeakRowGroup}
+      onCreatePeakGroup={onCreatePeakGroup}
       onClearPeaks={onClearPeaks}
       onDeletePeak={onDeletePeak}
       originalCount={renderMeta.original}
@@ -294,6 +314,17 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
             </button>
           );
         })}
+
+        {analysisTab === "eis" && (
+          <div className="ml-auto shrink-0 flex items-center">
+            <HelpTooltip
+              title={t("help.eis.nyquistBode.title")}
+              definition={t("help.eis.nyquistBode.def")}
+              physics={t("help.eis.nyquistBode.phys")}
+              interpret={t("help.eis.nyquistBode.interp")}
+            />
+          </div>
+        )}
       </div>
 
       {/* Active Sub-Tab Viewport */}

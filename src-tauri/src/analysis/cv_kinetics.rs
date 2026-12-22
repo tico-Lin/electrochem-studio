@@ -568,11 +568,12 @@ pub fn run_dunns_method(
     let mean_r2 = (r2_a.iter().sum::<f64>() + r2_c.iter().sum::<f64>()) / (2.0 * n_grid as f64);
 
     if mean_r2 < 0.85 {
-        diagnostics.push(Diagnostic::warn(
-            "DUNN_LOW_R2_POLARIZATION",
+        diagnostics.push(Diagnostic::warn_with(
+            "diag.DUNN_LOW_R2_POLARIZATION",
             format!(
                 "Mean R² = {mean_r2:.3} (< 0.85): significant peak potential shift / polarization detected; Dunn's iso-potential separation may be biased."
             ),
+            [("mean_r2", serde_json::json!(mean_r2))],
         ));
     }
 
@@ -617,7 +618,7 @@ pub fn run_dunns_method(
 
     if over_100_detected {
         diagnostics.push(Diagnostic::warn(
-            "DUNN_OVER_100_PCT",
+            "diag.DUNN_OVER_100_PCT",
             "Raw capacitive integral exceeded 100% of total CV area at one or more scan rates (typical of ohmic/peak-shift polarization); values clamped to [0, 100]%."
                 .to_string(),
         ));
@@ -830,13 +831,44 @@ pub fn run_kinetics_analysis(
             None
         };
 
-        diagnostics.push(Diagnostic::info(
-            "KINETIC_MODEL_RECOMMENDATION",
-            format!(
-                "Group {grp}: average b = {avg_b:.3} -> {:?} model recommended.",
-                recommended_model
-            ),
+        let model_str = match recommended_model {
+            RecommendedKineticModel::Laviron => "Laviron",
+            RecommendedKineticModel::Nicholson => "Nicholson",
+        };
+        diagnostics.push(Diagnostic::info_with(
+            "diag.KINETIC_MODEL_RECOMMENDATION",
+            format!("Group {grp}: average b = {avg_b:.3} -> {model_str} model recommended."),
+            [
+                ("group", serde_json::json!(grp)),
+                ("avg_b", serde_json::json!(avg_b)),
+                ("model", serde_json::json!(model_str)),
+            ],
         ));
+        if !(0.35..=1.15).contains(&avg_b) {
+            diagnostics.push(Diagnostic::warn_with(
+                "diag.CV_B_VALUE_OUT_OF_RANGE",
+                format!("Group {grp}: fitted b = {avg_b:.3} lies outside physical [0.35, 1.15] bounds."),
+                [
+                    ("group", serde_json::json!(grp)),
+                    ("b", serde_json::json!(avg_b)),
+                ],
+            ));
+        }
+        if let Some(rs) = randles_anodic.as_ref().or(randles_cathodic.as_ref()) {
+            if rs.r_squared < 0.95 {
+                diagnostics.push(Diagnostic::warn_with(
+                    "diag.CV_RANDLES_LOW_R2",
+                    format!(
+                        "Group {grp}: Randles-Sevcik R² = {:.4} (< 0.95); verify diffusion control or ohmic drop.",
+                        rs.r_squared
+                    ),
+                    [
+                        ("group", serde_json::json!(grp)),
+                        ("r2", serde_json::json!(rs.r_squared)),
+                    ],
+                ));
+            }
+        }
 
         results.push(GroupKineticsResult {
             group: grp,
@@ -994,17 +1026,25 @@ pub fn run_laviron(
 
     let mut diagnostics = Vec::new();
     if !delta_ep_valid {
-        diagnostics.push(Diagnostic::warn(
-            "LAVIRON_DELTA_EP_BELOW_200MV",
+        diagnostics.push(Diagnostic::warn_with(
+            "diag.LAVIRON_DELTA_EP_BELOW_200MV",
             format!(
                 "Minimum ΔEp = {min_delta_ep_mv:.1} mV ≤ 200/n ({required_delta_ep_mv:.1} mV); Laviron high-overpotential approximation may lose accuracy."
             ),
+            [
+                ("min_delta_ep_mv", serde_json::json!(min_delta_ep_mv)),
+                ("required_delta_ep_mv", serde_json::json!(required_delta_ep_mv)),
+            ],
         ));
     }
     if !(0.05..=0.95).contains(&alpha_a) || !(0.05..=0.95).contains(&alpha_c) {
-        diagnostics.push(Diagnostic::warn(
-            "LAVIRON_ALPHA_OUT_OF_RANGE",
+        diagnostics.push(Diagnostic::warn_with(
+            "diag.LAVIRON_ALPHA_OUT_OF_RANGE",
             format!("Fitted transfer coefficients α_a={alpha_a:.3}, α_c={alpha_c:.3} lie outside typical (0.05, 0.95) bounds."),
+            [
+                ("alpha_a", serde_json::json!(alpha_a)),
+                ("alpha_c", serde_json::json!(alpha_c)),
+            ],
         ));
     }
 
@@ -1093,9 +1133,13 @@ pub fn run_nicholson(
             psi_values.push(psi);
             delta_ep_mv.push(dep_mv);
         } else {
-            diagnostics.push(Diagnostic::warn(
-                "NICHOLSON_REVERSIBLE_LIMIT",
+            diagnostics.push(Diagnostic::warn_with(
+                "diag.NICHOLSON_REVERSIBLE_LIMIT",
                 format!("Scan rate {v:.4} V/s has n·ΔEp={scaled:.1} mV ≤ 59.2 mV (reversible limit); omitted from ψ fit."),
+                [
+                    ("scan_rate_v_s", serde_json::json!(v)),
+                    ("scaled_delta_ep_mv", serde_json::json!(scaled)),
+                ],
             ));
         }
     }
@@ -1202,7 +1246,7 @@ pub fn run_trasatti(curves: &[CvCurveInput]) -> Result<TrasattiResult> {
         1.0 / fit_total.intercept
     } else {
         diagnostics.push(Diagnostic::warn(
-            "TRASATTI_NONPOSITIVE_INTERCEPT",
+            "diag.TRASATTI_NONPOSITIVE_INTERCEPT",
             "Non-positive q^-1 intercept; q_total clamped to max measured charge.".to_string(),
         ));
         charges.iter().copied().fold(0.0, f64::max)

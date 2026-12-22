@@ -188,7 +188,10 @@ pub fn current_scale_to_amps(header: &str) -> f64 {
         || h.contains("/μa")
         || h.contains("(ua)")
         || h.contains("(µa)")
+        || h.contains("(μa)")
         || h.contains("[ua]")
+        || h.contains("[µa]")
+        || h.contains("[μa]")
     {
         1e-6
     } else if h.contains("/ma") || h.contains("(ma)") || h.contains("[ma]") || h.ends_with("ma") {

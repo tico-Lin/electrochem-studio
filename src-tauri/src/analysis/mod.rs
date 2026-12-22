@@ -6,6 +6,7 @@ pub mod transient;
 
 use nalgebra::{DMatrix, DVector};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const FARADAY_C_MOL: f64 = 96_485.332_12;
 pub const GAS_CONST_J_MOL_K: f64 = 8.314_462_618;
@@ -20,11 +21,14 @@ pub enum DiagnosticSeverity {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub code: String,
     pub severity: DiagnosticSeverity,
+    /// English fallback message; UI renders localized templates from `code` + `params`.
     pub message: String,
+    #[serde(default)]
+    pub params: BTreeMap<String, serde_json::Value>,
 }
 
 impl Diagnostic {
@@ -33,20 +37,73 @@ impl Diagnostic {
             code: code.into(),
             severity: DiagnosticSeverity::Info,
             message: message.into(),
+            params: BTreeMap::new(),
         }
     }
+
     pub fn warn(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             severity: DiagnosticSeverity::Warning,
             message: message.into(),
+            params: BTreeMap::new(),
         }
     }
+
     pub fn error(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             severity: DiagnosticSeverity::Error,
             message: message.into(),
+            params: BTreeMap::new(),
+        }
+    }
+
+    pub fn info_with(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        params: impl IntoIterator<Item = (&'static str, serde_json::Value)>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            severity: DiagnosticSeverity::Info,
+            message: message.into(),
+            params: params
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        }
+    }
+
+    pub fn warn_with(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        params: impl IntoIterator<Item = (&'static str, serde_json::Value)>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            severity: DiagnosticSeverity::Warning,
+            message: message.into(),
+            params: params
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        }
+    }
+
+    pub fn error_with(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        params: impl IntoIterator<Item = (&'static str, serde_json::Value)>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            severity: DiagnosticSeverity::Error,
+            message: message.into(),
+            params: params
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
         }
     }
 }

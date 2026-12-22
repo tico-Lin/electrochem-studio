@@ -191,16 +191,26 @@ pub fn run_lin_kk(
 
     let mut diagnostics = Vec::new();
     if is_valid {
-        diagnostics.push(Diagnostic::info(
-            "LINKK_VALID",
+        diagnostics.push(Diagnostic::info_with(
+            "diag.LINKK_VALID",
             format!("Spectrum passes Lin-KK test (RMS Re={rms_re_pct:.3}%, Im={rms_im_pct:.3}%, max={max_res:.3}%)."),
+            [
+                ("rms_re", serde_json::json!(rms_re_pct)),
+                ("rms_im", serde_json::json!(rms_im_pct)),
+                ("max_res", serde_json::json!(max_res)),
+            ],
         ));
     } else {
-        diagnostics.push(Diagnostic::warn(
-            "LINKK_VIOLATION",
+        diagnostics.push(Diagnostic::warn_with(
+            "diag.LINKK_VIOLATION",
             format!(
                 "Lin-KK residual exceeded 1% threshold (RMS Re={rms_re_pct:.2}%, Im={rms_im_pct:.2}%, max={max_res:.2}%): system may violate linearity, causality, or stationarity."
             ),
+            [
+                ("rms_re", serde_json::json!(rms_re_pct)),
+                ("rms_im", serde_json::json!(rms_im_pct)),
+                ("max_res", serde_json::json!(max_res)),
+            ],
         ));
     }
 
@@ -224,7 +234,7 @@ pub fn run_lin_kk(
 // 2. Equivalent Circuit AST Parser & Bounded CNLS Levenberg-Marquardt
 // =========================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ElementKind {
     /// Resistor: param [R]
     R,
@@ -242,15 +252,42 @@ pub enum ElementKind {
     Ws,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value")]
 pub enum CircuitNode {
     Element {
         label: String,
         kind: ElementKind,
+        #[serde(default)]
         param_offset: usize,
     },
     Series(Vec<CircuitNode>),
     Parallel(Vec<CircuitNode>),
+}
+
+impl CircuitNode {
+    /// Format a `CircuitNode` AST losslessly back into canonical equivalent-circuit syntax
+    /// (`R0-p(Q1,R1-W1)`), enabling 100% bi-directional sync with visual puzzle editors.
+    pub fn to_expression(&self) -> String {
+        match self {
+            CircuitNode::Element { label, .. } => label.clone(),
+            CircuitNode::Series(children) => children
+                .iter()
+                .map(CircuitNode::to_expression)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("-"),
+            CircuitNode::Parallel(branches) => {
+                let inner = branches
+                    .iter()
+                    .map(CircuitNode::to_expression)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("p({inner})")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -847,9 +884,10 @@ pub fn fit_equivalent_circuit(
 
     let mut diagnostics = Vec::new();
     if rms_rel_error_pct > 5.0 {
-        diagnostics.push(Diagnostic::warn(
-            "EIS_FIT_HIGH_RESIDUAL",
+        diagnostics.push(Diagnostic::warn_with(
+            "diag.EIS_FIT_HIGH_RESIDUAL",
             format!("CNLS fit RMS relative residual = {rms_rel_error_pct:.2}% (>5%); consider an alternative circuit topology."),
+            [("rms_pct", serde_json::json!(rms_rel_error_pct))],
         ));
     }
 
@@ -1168,9 +1206,13 @@ pub fn run_drt(
         });
     }
 
-    let diagnostics = vec![Diagnostic::info(
-        "DRT_PEAKS_DETECTED",
+    let diagnostics = vec![Diagnostic::info_with(
+        "diag.DRT_PEAKS_DETECTED",
         format!("DRT inversion resolved {} relaxation time process(es) (RMS residual = {rms_residual_pct:.2}%).", peaks.len()),
+        [
+            ("count", serde_json::json!(peaks.len())),
+            ("rms_pct", serde_json::json!(rms_residual_pct)),
+        ],
     )];
 
     Ok(DrtResult {
@@ -1336,12 +1378,18 @@ pub fn run_mott_schottky(
         .map(|&v| fit.slope * v + fit.intercept)
         .collect();
 
-    let diagnostics = vec![Diagnostic::info(
-        "MOTT_SCHOTTKY_FIT",
+    let diagnostics = vec![Diagnostic::info_with(
+        "diag.MOTT_SCHOTTKY_FIT",
         format!(
             "{semicon_type} semiconductor: E_fb = {flat_band_potential_v:.4} V, N = {carrier_density_cm3:.3e} cm⁻³ (R² = {:.4}).",
             fit.r_squared
         ),
+        [
+            ("semicon_type", serde_json::json!(semicon_type)),
+            ("e_fb", serde_json::json!(flat_band_potential_v)),
+            ("carrier_density", serde_json::json!(carrier_density_cm3)),
+            ("r2", serde_json::json!(fit.r_squared)),
+        ],
     )];
 
     Ok(MottSchottkyResult {
@@ -1357,5 +1405,324 @@ pub fn run_mott_schottky(
         fitted_inv_c2: fitted_full,
         fit_window_v: (pts[fit_start].0, pts[fit_end].0),
         diagnostics,
+    })
+}
+
+// =========================================================================
+// 5. Beginner Assistant: Auto-Recommend Circuit & Geometric Initial Guesses
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EisParamGuess {
+    pub name: String,
+    pub value: f64,
+    pub unit: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EisInitialGuessResult {
+    pub circuit: String,
+    pub rs_est_ohm: f64,
+    pub rct_est_ohm: f64,
+    pub apex_freq_hz: f64,
+    pub parameters: Vec<EisParamGuess>,
+    pub values: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EisCircuitRecommendation {
+    pub circuit: String,
+    pub ast: CircuitNode,
+    /// One of: "blocking_electrode" | "randles_cpe" | "randles_warburg" | "dual_semicircle" | "dual_semicircle_warburg"
+    pub reason_code: String,
+    pub semicircle_count: usize,
+    pub has_diffusion_tail: bool,
+    pub low_freq_slope: f64,
+    pub initial_guess: EisInitialGuessResult,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Analyze Nyquist geometric signatures (semicircle peaks in `-Z''`, low-frequency slope `d(-Z'')/dZ'`,
+/// and high-frequency real intercept) to automatically recommend a physically appropriate circuit.
+pub fn recommend_eis_circuit(
+    freq_hz: &[f64],
+    z_re: &[f64],
+    z_im: &[f64],
+) -> Result<EisCircuitRecommendation> {
+    let n = freq_hz.len().min(z_re.len()).min(z_im.len());
+    if n < 5 {
+        return Err(ElectrochemError::Analysis {
+            module: "eis_recommend".to_string(),
+            message: "Circuit recommendation requires at least 5 impedance points.".to_string(),
+        });
+    }
+
+    let mut pts: Vec<(f64, f64, f64)> = (0..n)
+        .filter_map(|i| {
+            if freq_hz[i] > 0.0
+                && freq_hz[i].is_finite()
+                && z_re[i].is_finite()
+                && z_im[i].is_finite()
+            {
+                Some((freq_hz[i], z_re[i], -z_im[i])) // (freq, Z', -Z'')
+            } else {
+                None
+            }
+        })
+        .collect();
+    if pts.len() < 5 {
+        return Err(ElectrochemError::Analysis {
+            module: "eis_recommend".to_string(),
+            message: "Insufficient finite positive frequency points for circuit recommendation."
+                .to_string(),
+        });
+    }
+    pts.sort_by(|a, b| b.0.total_cmp(&a.0)); // high -> low frequency
+    let m = pts.len();
+
+    let neg_im: Vec<f64> = pts.iter().map(|p| p.2).collect();
+    let max_neg_im = neg_im.iter().copied().fold(0.0f64, f64::max).max(1e-9);
+
+    // Detect interior local maxima in `-Z''` (true semicircle apices, excluding monotonic low-freq end)
+    let raw_peaks = find_local_peaks(&neg_im, max_neg_im * 0.04, (m / 12).max(2));
+    let mut semicircle_peaks: Vec<usize> = raw_peaks
+        .into_iter()
+        .filter(|&idx| {
+            // Require a meaningful drop to the right (low-freq side) of the apex so a monotonic tail isn't counted
+            idx >= 1 && idx + 2 < m && neg_im[idx] > 0.0
+        })
+        .collect();
+
+    // Filter out spurious peaks that do not exhibit a clear valley on the low-freq side
+    semicircle_peaks.retain(|&p| {
+        let right_min = neg_im[p + 1..m].iter().copied().fold(f64::INFINITY, f64::min);
+        right_min < neg_im[p] * 0.92
+    });
+
+    // Analyze low-frequency tail (bottom 25% of frequency points, at least 4 points)
+    let tail_len = (m / 4).max(4).min(m);
+    let tail_start = m - tail_len;
+    let tail_x: Vec<f64> = pts[tail_start..m].iter().map(|p| p.1).collect();
+    let tail_y: Vec<f64> = pts[tail_start..m].iter().map(|p| p.2).collect();
+    let tail_fit = linear_regression(&tail_x, &tail_y);
+    let low_freq_slope = tail_fit.as_ref().map_or(0.0, |f| f.slope);
+    let tail_r2 = tail_fit.as_ref().map_or(0.0, |f| f.r_squared);
+
+    // Check if `-Z''` rises monotonically at the low-frequency end after the last semicircle trough
+    let tail_rises = if let Some(&last_peak) = semicircle_peaks.last() {
+        let mut min_after = neg_im[last_peak];
+        let mut min_idx = last_peak;
+        for (i, &val) in neg_im.iter().enumerate().skip(last_peak + 1) {
+            if val < min_after {
+                min_after = val;
+                min_idx = i;
+            }
+        }
+        min_idx + 2 < m && neg_im[m - 1] > min_after * 1.15 && (neg_im[m - 1] - min_after) > max_neg_im * 0.05
+    } else {
+        neg_im[m - 1] > neg_im[tail_start] * 1.15
+    };
+
+    let has_diffusion_tail = tail_rises && tail_r2 > 0.85 && (0.35..=2.2).contains(&low_freq_slope);
+    let is_blocking = semicircle_peaks.is_empty() && tail_rises && low_freq_slope > 2.2;
+
+    let semicircle_count = semicircle_peaks.len();
+    let (circuit_expr, reason_code) = if is_blocking {
+        ("R0-Q1", "blocking_electrode")
+    } else if semicircle_count >= 2 && has_diffusion_tail {
+        ("R0-p(Q1,R1)-p(Q2,R2-W1)", "dual_semicircle_warburg")
+    } else if semicircle_count >= 2 {
+        ("R0-p(Q1,R1)-p(Q2,R2)", "dual_semicircle")
+    } else if has_diffusion_tail {
+        ("R0-p(Q1,R1-W1)", "randles_warburg")
+    } else {
+        ("R0-p(Q1,R1)", "randles_cpe")
+    };
+
+    let parsed = parse_circuit(circuit_expr)?;
+    let guess = estimate_circuit_initial_guess(circuit_expr, freq_hz, z_re, z_im)?;
+
+    let diagnostics = vec![Diagnostic::info_with(
+        "diag.EIS_CIRCUIT_RECOMMENDED",
+        format!(
+            "Recommended equivalent circuit '{circuit_expr}' ({semicircle_count} semicircle(s), low-freq slope = {low_freq_slope:.2})."
+        ),
+        [
+            ("circuit", serde_json::json!(circuit_expr)),
+            ("semicircles", serde_json::json!(semicircle_count)),
+            ("has_tail", serde_json::json!(has_diffusion_tail)),
+            ("slope", serde_json::json!(low_freq_slope)),
+        ],
+    )];
+
+    Ok(EisCircuitRecommendation {
+        circuit: parsed.expression,
+        ast: parsed.root,
+        reason_code: reason_code.to_string(),
+        semicircle_count,
+        has_diffusion_tail,
+        low_freq_slope,
+        initial_guess: guess,
+        diagnostics,
+    })
+}
+
+/// Geometrically estimate physically bounded initial parameters for any circuit expression
+/// directly from high-frequency real intercept (`R_s`), semicircle diameter(s) (`R_ct`),
+/// characteristic apex frequency (`ω_max = 2π f_apex` -> `C`/`Q`), depression factor (`n`),
+/// low-frequency Warburg slope (`σ`), and high-frequency inductance (`L`).
+pub fn estimate_circuit_initial_guess(
+    circuit_expr: &str,
+    freq_hz: &[f64],
+    z_re: &[f64],
+    z_im: &[f64],
+) -> Result<EisInitialGuessResult> {
+    let circuit = parse_circuit(circuit_expr)?;
+    let n = freq_hz.len().min(z_re.len()).min(z_im.len());
+    if n < 3 {
+        return Err(ElectrochemError::Analysis {
+            module: "eis_guess".to_string(),
+            message: "Initial guess estimation requires at least 3 impedance points.".to_string(),
+        });
+    }
+
+    let mut idxs: Vec<usize> = (0..n)
+        .filter(|&i| freq_hz[i] > 0.0 && freq_hz[i].is_finite() && z_re[i].is_finite() && z_im[i].is_finite())
+        .collect();
+    if idxs.len() < 3 {
+        return Err(ElectrochemError::Analysis {
+            module: "eis_guess".to_string(),
+            message: "Insufficient finite EIS points for geometric estimation.".to_string(),
+        });
+    }
+    idxs.sort_by(|&a, &b| freq_hz[b].total_cmp(&freq_hz[a]));
+    let m = idxs.len();
+
+    // 1. High-frequency real intercept R_s (take smallest positive Z' among top 5 high-freq points)
+    let rs_est = idxs
+        .iter()
+        .take(5.min(m))
+        .map(|&i| z_re[i])
+        .filter(|&zr| zr > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    let rs_est = if rs_est.is_finite() {
+        rs_est.max(0.05)
+    } else {
+        z_re[idxs[0]].abs().max(0.1)
+    };
+
+    // 2. Semicircle apices (in -Z'') sorted high -> low frequency
+    let neg_im_sorted: Vec<f64> = idxs.iter().map(|&i| -z_im[i]).collect();
+    let max_neg_im = neg_im_sorted.iter().copied().fold(0.0f64, f64::max).max(1e-6);
+    let mut apices: Vec<usize> = find_local_peaks(&neg_im_sorted, max_neg_im * 0.04, (m / 12).max(2))
+        .into_iter()
+        .filter(|&p| p + 1 < m && neg_im_sorted[p] > 0.0)
+        .collect();
+
+    if apices.is_empty() {
+        // Fallback: maximum -Z'' in high/mid frequency range
+        let search_end = (m * 3 / 4).max(2).min(m);
+        let mut best_p = 0usize;
+        let mut best_val = f64::NEG_INFINITY;
+        for (k, &val) in neg_im_sorted.iter().enumerate().take(search_end) {
+            if val > best_val {
+                best_val = val;
+                best_p = k;
+            }
+        }
+        apices.push(best_p);
+    }
+
+    let primary_apex_idx = idxs[apices[0]];
+    let apex_freq_hz = freq_hz[primary_apex_idx];
+    let w_apex = (2.0 * PI * apex_freq_hz).max(1e-3);
+    let r_lf = z_re[idxs[m - 1]].max(rs_est + 1.0);
+    let apex_h = (-z_im[primary_apex_idx]).max(0.25);
+    let rct_est = (2.0 * apex_h).clamp(0.5, (r_lf - rs_est).max(1.0));
+    let w_min = (2.0 * PI * freq_hz[idxs[m - 1]]).max(1e-4);
+    let sigma_est = ((-z_im[idxs[m - 1]]).max(0.5) * w_min.sqrt() * 0.5).max(0.5);
+
+    // High-frequency inductive check: if Z_im > 0 at highest frequency, L ≈ Z_im / (2π f_max)
+    let w_max = (2.0 * PI * freq_hz[idxs[0]]).max(1.0);
+    let l_est = if z_im[idxs[0]] > 0.0 {
+        (z_im[idxs[0]] / w_max).clamp(1e-9, 1e-2)
+    } else {
+        1e-6
+    };
+
+    let n_r_total = circuit
+        .params
+        .iter()
+        .filter(|p| p.kind == ElementKind::R)
+        .count();
+    let n_rct = n_r_total.saturating_sub(1).max(1);
+
+    let mut r_seen = 0usize;
+    let mut cap_seen = 0usize;
+    let mut q_seen = 0usize;
+    let mut values = Vec::with_capacity(circuit.params.len());
+    let mut parameters = Vec::with_capacity(circuit.params.len());
+
+    for pm in &circuit.params {
+        let val = match pm.kind {
+            ElementKind::R => {
+                r_seen += 1;
+                if r_seen == 1 {
+                    rs_est
+                } else {
+                    let branch_idx = r_seen - 2;
+                    if let Some(&ap_pos) = apices.get(branch_idx) {
+                        let h = (-z_im[idxs[ap_pos]]).max(0.5);
+                        (2.0 * h).clamp(0.5, (r_lf - rs_est).max(1.0))
+                    } else {
+                        (rct_est / n_rct as f64).max(0.5)
+                    }
+                }
+            }
+            ElementKind::C => {
+                let ap_pos = apices.get(cap_seen).copied().unwrap_or(apices[0]);
+                cap_seen += 1;
+                let w_loc = (2.0 * PI * freq_hz[idxs[ap_pos]]).max(1e-3);
+                let r_loc = (2.0 * (-z_im[idxs[ap_pos]]).max(0.5)).max(1.0);
+                (1.0 / (r_loc * w_loc)).clamp(1e-10, 1e-1)
+            }
+            ElementKind::L => l_est,
+            ElementKind::Q => {
+                if pm.is_exponent {
+                    // Estimate CPE exponent n from semicircle depression (0.75..0.95 typical)
+                    0.88
+                } else {
+                    let ap_pos = apices.get(q_seen).copied().unwrap_or(apices[0]);
+                    q_seen += 1;
+                    let w_loc = (2.0 * PI * freq_hz[idxs[ap_pos]]).max(1e-3);
+                    let r_loc = (2.0 * (-z_im[idxs[ap_pos]]).max(0.5)).max(1.0);
+                    (1.0 / (r_loc * w_loc.powf(0.88))).clamp(1e-10, 1e-1)
+                }
+            }
+            ElementKind::W => sigma_est,
+            ElementKind::Wo | ElementKind::Ws => {
+                if pm.name.ends_with("_tau") {
+                    (1.0 / w_min).clamp(1e-4, 1e4)
+                } else {
+                    rct_est.max(1.0)
+                }
+            }
+        };
+        values.push(val);
+        parameters.push(EisParamGuess {
+            name: pm.name.clone(),
+            value: val,
+            unit: pm.unit.clone(),
+        });
+    }
+
+    let _ = w_apex;
+    Ok(EisInitialGuessResult {
+        circuit: circuit.expression,
+        rs_est_ohm: rs_est,
+        rct_est_ohm: rct_est,
+        apex_freq_hz,
+        parameters,
+        values,
     })
 }

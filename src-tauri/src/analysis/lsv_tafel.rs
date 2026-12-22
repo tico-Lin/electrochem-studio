@@ -189,20 +189,28 @@ pub fn analyze_lsv_tafel(
 
     let mut diagnostics = Vec::new();
     if r_comp > 0.0 {
-        diagnostics.push(Diagnostic::info(
-            "LSV_IR_COMPENSATED",
+        let comp_pct = (params.ir_compensation_fraction * 100.0 * 10.0).round() / 10.0;
+        diagnostics.push(Diagnostic::info_with(
+            "diag.LSV_IR_COMPENSATED",
             format!(
                 "Applied {:.0}% iR compensation using Rs = {:.3} Ω (effective {:.3} Ω).",
-                params.ir_compensation_fraction * 100.0,
-                params.uncompensated_r_ohm,
-                r_comp
+                comp_pct, params.uncompensated_r_ohm, r_comp
             ),
+            [
+                ("comp_pct", serde_json::json!(comp_pct)),
+                ("rs_ohm", serde_json::json!(params.uncompensated_r_ohm)),
+                ("effective_ohm", serde_json::json!(r_comp)),
+            ],
         ));
     }
     if fit.r_squared < 0.98 {
-        diagnostics.push(Diagnostic::warn(
-            "TAFEL_LOW_R2",
-            format!("Tafel fit R² = {:.4} (< 0.98); adjust Tafel current-density window to avoid mass-transport limitation.", fit.r_squared),
+        diagnostics.push(Diagnostic::warn_with(
+            "diag.TAFEL_LOW_R2",
+            format!(
+                "Tafel fit R² = {:.4} (< 0.98); adjust Tafel current-density window to avoid mass-transport limitation.",
+                fit.r_squared
+            ),
+            [("r2", serde_json::json!(fit.r_squared))],
         ));
     }
 

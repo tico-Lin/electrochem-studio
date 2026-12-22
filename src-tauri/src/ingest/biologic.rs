@@ -8,10 +8,12 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::analysis::Diagnostic;
 use crate::error::{ElectrochemError, Result};
 use crate::ir::downsample::DownsampledSeries;
 use crate::ir::{
-    sha256_file, ElectrochemDataset, PhysicalMetadata, SegmentIndex, SegmentPhase, Technique,
+    sha256_file, ElectrochemDataset, ParamSource, PhysicalMetadata, SegmentIndex, SegmentPhase,
+    Technique,
 };
 
 pub const MPR_MAGIC_PREFIX: &[u8] = b"BIO-LOGIC MODULAR FILE";
@@ -535,7 +537,8 @@ fn parse_vmp_set(mod_bytes: &[u8], date_str: &str, meta: &mut PhysicalMetadata) 
     if mod_bytes.len() < 8 {
         return;
     }
-    if let Some((tech, full_name)) = lookup_technique(mod_bytes[0]) {
+    let tech_id = mod_bytes[0];
+    if let Some((tech, full_name)) = lookup_technique(tech_id) {
         meta.technique = tech;
         meta.extra.insert("technique_full".to_string(), full_name.to_string());
     }
@@ -563,14 +566,158 @@ fn parse_vmp_set(mod_bytes: &[u8], date_str: &str, meta: &mut PhysicalMetadata) 
         let area_cm2 = f32::from_le_bytes(mod_bytes[529..533].try_into().unwrap()) as f64;
         if (1e-6..=1e5).contains(&area_cm2) {
             meta.electrode_area_cm2 = Some(area_cm2);
+            meta.param_sources
+                .insert("electrode_area_cm2".to_string(), ParamSource::NativeHeader);
         }
         let char_mass_g = f32::from_le_bytes(mod_bytes[588..592].try_into().unwrap()) as f64;
         let active_mass_mg = f32::from_le_bytes(mod_bytes[263..267].try_into().unwrap()) as f64;
         if (1e-4..=1e7).contains(&active_mass_mg) {
             meta.active_mass_g = Some(active_mass_mg * 1e-3);
+            meta.param_sources
+                .insert("active_mass_g".to_string(), ParamSource::NativeHeader);
         } else if (1e-6..=1e5).contains(&char_mass_g) {
             meta.active_mass_g = Some(char_mass_g);
+            meta.param_sources
+                .insert("active_mass_g".to_string(), ParamSource::NativeHeader);
         }
+
+        // Tier 1: Parse VMP Set technique-specific parameter section (offset >= 620)
+        parse_vmp_set_technique_params(tech_id, &mod_bytes[620..], meta);
+    }
+}
+
+fn read_le_f32(buf: &[u8], off: usize) -> Option<f64> {
+    if off + 4 > buf.len() {
+        return None;
+    }
+    let v = f32::from_le_bytes(buf[off..off + 4].try_into().ok()?) as f64;
+    if v.is_finite() { Some(v) } else { None }
+}
+
+/// Tier 1 VMP Set technique parameter parser:
+/// Extracts CV/LSV `dE/dt` + `[E_min, E_max]`, GCD/CP `I_s` + `[E_min, E_max]`,
+/// and PEIS/GEIS `[f_min, f_max]` + AC amplitude `V_a` with strict unit-code & physical validation.
+fn parse_vmp_set_technique_params(tech_id: u8, payload: &[u8], meta: &mut PhysicalMetadata) {
+    if payload.len() < 20 {
+        return;
+    }
+    // Check optional self-describing technique parameter magic `VTP1` (offset 0..4)
+    let (body, tagged) = if payload.starts_with(b"VTP1") && payload.len() >= 24 {
+        (&payload[4..], true)
+    } else {
+        (payload, false)
+    };
+
+    match tech_id {
+        // CV (0x06) & LSV (0x6C): [Ei:f32, dE_dt:f32, unit_code:u8, E1:f32, E2:f32]
+        0x06 | 0x6C => {
+            if body.len() >= 17 {
+                let de_dt = read_le_f32(body, 4);
+                let unit_code = body[8];
+                let e1 = read_le_f32(body, 9);
+                let e2 = read_le_f32(body, 13);
+                let scale = match unit_code {
+                    0 => Some(1.0),    // V/s
+                    1 => Some(1e-3),   // mV/s
+                    2 => Some(1e-6),   // uV/s
+                    _ => None,
+                };
+                if let (Some(raw_sr), Some(sc)) = (de_dt, scale) {
+                    let sr_si = raw_sr.abs() * sc;
+                    if (tagged || (raw_sr > 0.0 && unit_code <= 2))
+                        && (1e-6..=1e3).contains(&sr_si)
+                    {
+                        meta.scan_rate_v_s = Some(sr_si);
+                        meta.param_sources
+                            .insert("scan_rate_v_s".to_string(), ParamSource::NativeHeader);
+                    }
+                }
+                if let (Some(v1), Some(v2)) = (e1, e2) {
+                    let lo = v1.min(v2);
+                    let hi = v1.max(v2);
+                    if lo.abs() <= 20.0 && hi.abs() <= 20.0 && (hi - lo) >= 0.01 {
+                        meta.potential_min_v = Some(lo);
+                        meta.potential_max_v = Some(hi);
+                        meta.param_sources
+                            .insert("potential_window".to_string(), ParamSource::NativeHeader);
+                    }
+                }
+            }
+        }
+        // GCPL (0x04), CP (0x19), GITT (0x24), Modulo Bat (0x7F):
+        // [Is:f32, unit_code:u8, E_min:f32, E_max:f32]
+        0x04 | 0x19 | 0x24 | 0x7F => {
+            if body.len() >= 13 {
+                let raw_i = read_le_f32(body, 0);
+                let unit_code = body[4];
+                let e_min = read_le_f32(body, 5);
+                let e_max = read_le_f32(body, 9);
+                let scale = match unit_code {
+                    0 => Some(1.0),    // A
+                    1 => Some(1e-3),   // mA
+                    2 => Some(1e-6),   // uA
+                    3 => Some(1e-9),   // nA
+                    4 => Some(1e-12),  // pA
+                    _ => None,
+                };
+                if let (Some(iv), Some(sc)) = (raw_i, scale) {
+                    let i_si = iv.abs() * sc;
+                    if (tagged || iv.abs() > 0.0) && (1e-12..=1e3).contains(&i_si) {
+                        meta.applied_current_a = Some(i_si);
+                        meta.param_sources
+                            .insert("applied_current_a".to_string(), ParamSource::NativeHeader);
+                    }
+                }
+                if let (Some(v1), Some(v2)) = (e_min, e_max) {
+                    let lo = v1.min(v2);
+                    let hi = v1.max(v2);
+                    if lo.abs() <= 20.0 && hi.abs() <= 20.0 && (hi - lo) >= 0.01 {
+                        meta.potential_min_v = Some(lo);
+                        meta.potential_max_v = Some(hi);
+                        meta.param_sources
+                            .insert("potential_window".to_string(), ParamSource::NativeHeader);
+                    }
+                }
+            }
+        }
+        // PEIS (0x1D, 0x1F, 0x32) & GEIS (0x1E, 0x33):
+        // [fi:f32, unit_fi:u8, ff:f32, unit_ff:u8, Va_mv:f32]
+        0x1D | 0x1E | 0x1F | 0x32 | 0x33 if body.len() >= 14 => {
+            let fi = read_le_f32(body, 0);
+            let u_fi = body[4];
+            let ff = read_le_f32(body, 5);
+            let u_ff = body[9];
+            let va_mv = read_le_f32(body, 10);
+            let f_scale = |u: u8| match u {
+                0 => Some(1.0),   // Hz
+                1 => Some(1e3),   // kHz
+                2 => Some(1e6),   // MHz
+                3 => Some(1e-3),  // mHz
+                _ => None,
+            };
+            if let (Some(r_fi), Some(s_fi), Some(r_ff), Some(s_ff)) =
+                (fi, f_scale(u_fi), ff, f_scale(u_ff))
+            {
+                let f1 = r_fi * s_fi;
+                let f2 = r_ff * s_ff;
+                let f_lo = f1.min(f2);
+                let f_hi = f1.max(f2);
+                if f_lo >= 1e-5 && f_hi <= 1e8 && f_hi > f_lo {
+                    meta.eis_freq_min_hz = Some(f_lo);
+                    meta.eis_freq_max_hz = Some(f_hi);
+                    meta.param_sources
+                        .insert("eis_freq_range".to_string(), ParamSource::NativeHeader);
+                }
+            }
+            if let Some(va) = va_mv {
+                if (0.01..=2000.0).contains(&va) {
+                    meta.eis_amplitude_v = Some(va * 1e-3);
+                    meta.param_sources
+                        .insert("eis_amplitude_v".to_string(), ParamSource::NativeHeader);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -696,7 +843,92 @@ pub fn auto_pair_mps_for_mpr(mpr_path: &Path) -> (Option<PathBuf>, Vec<PathBuf>,
     (None, Vec::new(), tech_idx)
 }
 
-/// Parse metadata from `.mps` text content and merge into `PhysicalMetadata`.
+fn scan_rate_unit_scale(unit: &str) -> Option<f64> {
+    let u = unit.trim().to_lowercase().replace(['µ', 'μ'], "u");
+    match u.as_str() {
+        "v/s" => Some(1.0),
+        "mv/s" => Some(1e-3),
+        "uv/s" => Some(1e-6),
+        "v/min" => Some(1.0 / 60.0),
+        "mv/min" => Some(1e-3 / 60.0),
+        "mv/h" => Some(1e-3 / 3600.0),
+        _ => None,
+    }
+}
+
+fn current_unit_scale(unit: &str) -> Option<f64> {
+    let u = unit.trim().to_lowercase().replace(['µ', 'μ'], "u");
+    match u.as_str() {
+        "a" => Some(1.0),
+        "ma" => Some(1e-3),
+        "ua" => Some(1e-6),
+        "na" => Some(1e-9),
+        "pa" => Some(1e-12),
+        _ => None,
+    }
+}
+
+/// Case-sensitive frequency unit conversion (`MHz` = 1e6 vs `mHz` = 1e-3!).
+fn freq_unit_scale(unit: &str) -> Option<f64> {
+    let u = unit.trim().replace(['µ', 'μ'], "u");
+    match u.as_str() {
+        "MHz" => Some(1e6),
+        "kHz" | "KHz" | "khz" => Some(1e3),
+        "Hz" | "hz" => Some(1.0),
+        "mHz" => Some(1e-3),
+        "uHz" => Some(1e-6),
+        _ => None,
+    }
+}
+
+fn voltage_unit_scale(unit: &str) -> Option<f64> {
+    let u = unit.trim().to_lowercase().replace(['µ', 'μ'], "u");
+    match u.as_str() {
+        "v" => Some(1.0),
+        "mv" => Some(1e-3),
+        "uv" => Some(1e-6),
+        _ => None,
+    }
+}
+
+/// Split an EC-Lab `.mps` parameter line into `(key_label, value_tokens)`.
+/// Handles both tab-separated and fixed-width multi-space formatted EC-Lab `.mps` tables.
+fn split_mps_row(line: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('\t') {
+        let mut parts = trimmed.split('\t').map(str::trim).filter(|s| !s.is_empty());
+        let key = parts.next()?.to_string();
+        let vals: Vec<String> = parts.map(String::from).collect();
+        if vals.is_empty() {
+            return None;
+        }
+        return Some((key, vals));
+    }
+    if let Some((k, rest)) = trimmed.split_once(':') {
+        let vals: Vec<String> = rest.split_whitespace().map(String::from).collect();
+        if !k.trim().is_empty() && !vals.is_empty() {
+            return Some((k.trim().to_string(), vals));
+        }
+    }
+    // EC-Lab often pads key column with >= 2 spaces before value column(s)
+    let re_col = Regex::new(r"\s{2,}").unwrap();
+    let parts: Vec<&str> = re_col.split(trimmed).filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 {
+        return Some((
+            parts[0].trim().to_string(),
+            parts[1..].iter().map(|s| s.trim().to_string()).collect(),
+        ));
+    }
+    None
+}
+
+/// Tier 2: Unit-aware `.mps` companion metadata parser.
+/// Synchronously parses parameter values and their corresponding explicit unit rows
+/// (`dE/dt` + `dE/dt unit`, `Is` / `ctrl1_val` + `unit Is` / `ctrl1_val_unit`, `E1`/`E2`/`EM`/`EL`,
+/// `fi`/`ff` + `unit fi`/`unit ff`, `Va`), NEVER blind-guessing units from numeric magnitude.
 pub fn parse_mps_metadata(mps_path: &Path, target_tech_index: Option<usize>, meta: &mut PhysicalMetadata) {
     let Ok(bytes) = std::fs::read(mps_path) else {
         return;
@@ -707,23 +939,33 @@ pub fn parse_mps_metadata(mps_path: &Path, target_tech_index: Option<usize>, met
 
     let re_mass = Regex::new(r"(?i)(?:characteristic\s+mass|mass\s+of\s+active\s+material)\s*:\s*([\d.]+)\s*(m?g)").unwrap();
     let re_area = Regex::new(r"(?i)electrode\s+surface\s+area\s*:\s*([\d.]+)\s*cm").unwrap();
-    let re_sr = Regex::new(r"(?i)(?:dE/dt|scan\s*rate)\s*[:\t ]+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)").unwrap();
     let re_tech = Regex::new(r"^\s*Technique\s*:\s*(\d+)\s*$").unwrap();
+    let re_inline_unit = Regex::new(r"^(.*?)\s*\(([^)]+)\)\s*$").unwrap();
 
     if let Some(cap) = re_mass.captures(&text) {
         if let Ok(v) = cap[1].parse::<f64>() {
             let unit = cap[2].to_lowercase();
             meta.active_mass_g = Some(if unit == "mg" { v * 1e-3 } else { v });
+            meta.param_sources
+                .insert("active_mass_g".to_string(), ParamSource::CompanionMps);
         }
     }
     if let Some(cap) = re_area.captures(&text) {
         if let Ok(v) = cap[1].parse::<f64>() {
             meta.electrode_area_cm2 = Some(v);
+            meta.param_sources
+                .insert("electrode_area_cm2".to_string(), ParamSource::CompanionMps);
         }
     }
 
     let lines: Vec<&str> = text.lines().collect();
     let mut active_block = target_tech_index.is_none();
+
+    // Collect numeric parameter values and paired unit rows inside the active technique block
+    let mut param_vals: HashMap<String, (f64, Option<String>)> = HashMap::new();
+    let mut param_units: HashMap<String, String> = HashMap::new();
+    let mut potential_limits_v: Vec<f64> = Vec::new();
+
     for (idx, line) in lines.iter().enumerate() {
         if let Some(cap) = re_tech.captures(line) {
             let t_num = cap[1].parse::<usize>().ok();
@@ -736,14 +978,320 @@ pub fn parse_mps_metadata(mps_path: &Path, target_tech_index: Option<usize>, met
             }
             continue;
         }
-        if active_block && meta.scan_rate_v_s.is_none() && !line.to_lowercase().contains("unit") {
-            if let Some(cap) = re_sr.captures(line) {
-                if let Ok(v) = cap[1].parse::<f64>() {
-                    if v > 0.0 {
-                        // EC-Lab dE/dt is typically in mV/s unless specified as V/s
-                        meta.scan_rate_v_s = Some(if v > 1.0 { v * 1e-3 } else { v });
+        if !active_block {
+            continue;
+        }
+
+        let Some((raw_key, vals)) = split_mps_row(line) else {
+            continue;
+        };
+        let (base_key_raw, inline_unit) = if let Some(cap) = re_inline_unit.captures(&raw_key) {
+            (cap[1].trim().to_string(), Some(cap[2].trim().to_string()))
+        } else {
+            (raw_key.trim().to_string(), None)
+        };
+        let key_l = base_key_raw.to_lowercase();
+
+        // Check if this row is an explicit unit row (`dE/dt unit`, `unit Is`, `ctrl1_val_unit`, `unit fi`, ...)
+        if key_l.contains("unit") {
+            let cleaned = key_l
+                .replace("_unit", "")
+                .replace("unit_", "")
+                .replace("unit", "")
+                .trim()
+                .to_string();
+            if let Some(u_tok) = vals.iter().find(|t| !t.eq_ignore_ascii_case("none")) {
+                param_units.insert(cleaned, u_tok.clone());
+            }
+            continue;
+        }
+
+        // Parse first valid finite float (and optional trailing inline unit token like `20.0 mV/s`)
+        let num = vals
+            .iter()
+            .find_map(|tok| tok.replace(',', ".").parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        let trailing_unit = vals
+            .get(1)
+            .filter(|tok| tok.replace(',', ".").parse::<f64>().is_err())
+            .cloned();
+        let combined_unit = inline_unit.or(trailing_unit);
+
+        if let Some(v) = num {
+            // Potential window bounds (Ei, E1, E2, Ef, EM, EL, Emin, Emax, E range min/max)
+            let is_potential_key = matches!(
+                key_l.as_str(),
+                "ei" | "e1" | "e2" | "ef" | "em" | "el" | "emin" | "emax" | "e range min" | "e range max"
+            );
+            if is_potential_key {
+                let scale = combined_unit
+                    .as_deref()
+                    .and_then(voltage_unit_scale)
+                    .unwrap_or(1.0);
+                let v_si = v * scale;
+                if v_si.abs() <= 20.0 {
+                    potential_limits_v.push(v_si);
+                }
+            }
+            param_vals.entry(key_l).or_insert((v, combined_unit));
+        }
+    }
+
+    // 1. Scan rate (`dE/dt` or `scan rate`) using explicit unit row or inline unit
+    if meta.scan_rate_v_s.is_none() {
+        for key in ["de/dt", "scan rate", "scan_rate"] {
+            if let Some((v, inline_u)) = param_vals.get(key) {
+                if *v > 0.0 {
+                    let explicit_u = param_units.get(key).or(inline_u.as_ref());
+                    if let Some(u_str) = explicit_u {
+                        if let Some(scale) = scan_rate_unit_scale(u_str) {
+                            meta.scan_rate_v_s = Some(*v * scale);
+                            meta.param_sources
+                                .insert("scan_rate_v_s".to_string(), ParamSource::CompanionMps);
+                            break;
+                        }
+                    } else {
+                        // EC-Lab standard `.mps` default when unit row is omitted is mV/s
+                        meta.scan_rate_v_s = Some(*v * 1e-3);
+                        meta.param_sources
+                            .insert("scan_rate_v_s".to_string(), ParamSource::CompanionMps);
+                        break;
                     }
                 }
+            }
+        }
+    }
+
+    // 2. Applied constant current (`Is`, `I_s`, `ctrl1_val`, `I`) using explicit unit row
+    if meta.applied_current_a.is_none() {
+        for key in ["is", "i_s", "ctrl1_val", "applied current", "i"] {
+            if let Some((v, inline_u)) = param_vals.get(key) {
+                if v.abs() > 0.0 {
+                    let explicit_u = param_units.get(key).or(inline_u.as_ref());
+                    if let Some(u_str) = explicit_u {
+                        if let Some(scale) = current_unit_scale(u_str) {
+                            meta.applied_current_a = Some(v.abs() * scale);
+                            meta.param_sources
+                                .insert("applied_current_a".to_string(), ParamSource::CompanionMps);
+                            break;
+                        }
+                    } else if key != "i" {
+                        meta.applied_current_a = Some(v.abs() * 1e-3);
+                        meta.param_sources
+                            .insert("applied_current_a".to_string(), ParamSource::CompanionMps);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Potential window `[min, max]`
+    if (meta.potential_min_v.is_none() || meta.potential_max_v.is_none())
+        && potential_limits_v.len() >= 2
+    {
+        let lo = potential_limits_v.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = potential_limits_v
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        if hi > lo {
+            meta.potential_min_v = Some(lo);
+            meta.potential_max_v = Some(hi);
+            meta.param_sources
+                .insert("potential_window".to_string(), ParamSource::CompanionMps);
+        }
+    }
+
+    // 4. EIS frequency range (`fi`, `ff`) & AC amplitude (`Va`)
+    if meta.eis_freq_min_hz.is_none() || meta.eis_freq_max_hz.is_none() {
+        if let (Some((fi, fi_iu)), Some((ff, ff_iu))) = (param_vals.get("fi"), param_vals.get("ff"))
+        {
+            let s_fi = param_units
+                .get("fi")
+                .or(fi_iu.as_ref())
+                .and_then(|u| freq_unit_scale(u))
+                .unwrap_or(1.0);
+            let s_ff = param_units
+                .get("ff")
+                .or(ff_iu.as_ref())
+                .and_then(|u| freq_unit_scale(u))
+                .unwrap_or(1.0);
+            let f1 = fi * s_fi;
+            let f2 = ff * s_ff;
+            if f1 > 0.0 && f2 > 0.0 && (f1 - f2).abs() > 0.0 {
+                meta.eis_freq_min_hz = Some(f1.min(f2));
+                meta.eis_freq_max_hz = Some(f1.max(f2));
+                meta.param_sources
+                    .insert("eis_freq_range".to_string(), ParamSource::CompanionMps);
+            }
+        }
+    }
+    if meta.eis_amplitude_v.is_none() {
+        if let Some((va, va_iu)) = param_vals.get("va") {
+            let scale = param_units
+                .get("va")
+                .or(va_iu.as_ref())
+                .and_then(|u| voltage_unit_scale(u))
+                .unwrap_or(1e-3); // EC-Lab Va default is mV
+            let va_v = va.abs() * scale;
+            if (1e-5..=5.0).contains(&va_v) {
+                meta.eis_amplitude_v = Some(va_v);
+                meta.param_sources
+                    .insert("eis_amplitude_v".to_string(), ParamSource::CompanionMps);
+            }
+        }
+    }
+}
+
+fn median_f64(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let m = vals.len();
+    if m % 2 == 1 {
+        Some(vals[m / 2])
+    } else {
+        Some(0.5 * (vals[m / 2 - 1] + vals[m / 2]))
+    }
+}
+
+/// Tier 3: First-principles physical parameter inference directly from canonical SI measurement arrays
+/// whenever both `NativeHeader` (Tier 1) and `CompanionMps` (Tier 2) are missing a parameter:
+/// - CV / LSV scan rate = `median(|ΔE / Δt|)` over active sweep segments
+/// - GCD / CP / GITT constant current = `median(|I|)` over non-rest galvanostatic segments
+/// - Potential window = `[min(E), max(E)]`
+/// - EIS frequency range = `[min(f), max(f)]`
+pub fn infer_missing_params_from_signals(ds: &mut ElectrochemDataset) {
+    // 1. Potential window [min(E), max(E)]
+    if (ds.metadata.potential_min_v.is_none() || ds.metadata.potential_max_v.is_none())
+        && !ds.e_we_v.is_empty()
+    {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for &v in &ds.e_we_v {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if lo.is_finite() && hi.is_finite() && hi >= lo {
+            ds.metadata.potential_min_v = Some(lo);
+            ds.metadata.potential_max_v = Some(hi);
+            ds.metadata
+                .param_sources
+                .insert("potential_window".to_string(), ParamSource::SignalInferred);
+        }
+    }
+
+    // 2. CV / LSV scan rate = median(|ΔE / Δt|) across valid linear ramp steps
+    if ds.metadata.scan_rate_v_s.is_none()
+        && matches!(ds.metadata.technique, Technique::CV | Technique::LSV)
+        && ds.time_s.len() >= 3
+        && ds.e_we_v.len() >= 3
+    {
+        let n = ds.time_s.len().min(ds.e_we_v.len());
+        let mut rates = Vec::with_capacity(n);
+        for i in 1..n {
+            let dt = ds.time_s[i] - ds.time_s[i - 1];
+            let de = (ds.e_we_v[i] - ds.e_we_v[i - 1]).abs();
+            if dt.is_finite() && de.is_finite() && dt > 1e-9 && de > 1e-7 {
+                let r = de / dt;
+                if r.is_finite() && (1e-6..=1e4).contains(&r) {
+                    rates.push(r);
+                }
+            }
+        }
+        if !rates.is_empty() {
+            rates.sort_by(|a, b| a.total_cmp(b));
+            let p75 = rates[(rates.len() * 3) / 4];
+            let mut active: Vec<f64> = rates
+                .into_iter()
+                .filter(|&r| r >= p75 * 0.1)
+                .collect();
+            if let Some(med_v_s) = median_f64(&mut active) {
+                ds.metadata.scan_rate_v_s = Some(med_v_s);
+                ds.metadata
+                    .param_sources
+                    .insert("scan_rate_v_s".to_string(), ParamSource::SignalInferred);
+                ds.ingest_diagnostics.push(Diagnostic::info_with(
+                    "diag.PARAM_INFERRED_FROM_SIGNAL",
+                    format!(
+                        "Scan rate inferred from measured dE/dt signal: {:.2} mV/s.",
+                        med_v_s * 1e3
+                    ),
+                    [
+                        ("param", serde_json::json!("scan_rate")),
+                        ("value", serde_json::json!(med_v_s * 1e3)),
+                        ("unit", serde_json::json!("mV/s")),
+                    ],
+                ));
+            }
+        }
+    }
+
+    // 3. GCD / CP / GITT applied constant current = median(|I|) across galvanostatic steps
+    if ds.metadata.applied_current_a.is_none()
+        && matches!(
+            ds.metadata.technique,
+            Technique::GCD | Technique::CP | Technique::GITT
+        )
+        && !ds.current_a.is_empty()
+    {
+        let max_abs = ds
+            .current_a
+            .iter()
+            .filter(|v| v.is_finite())
+            .fold(0.0f64, |acc, &v| acc.max(v.abs()));
+        if max_abs > 1e-12 {
+            let thresh = max_abs * 0.05;
+            let mut active_i: Vec<f64> = ds
+                .current_a
+                .iter()
+                .filter(|v| v.is_finite() && v.abs() > thresh)
+                .map(|v| v.abs())
+                .collect();
+            if let Some(med_a) = median_f64(&mut active_i) {
+                ds.metadata.applied_current_a = Some(med_a);
+                ds.metadata
+                    .param_sources
+                    .insert("applied_current_a".to_string(), ParamSource::SignalInferred);
+                ds.ingest_diagnostics.push(Diagnostic::info_with(
+                    "diag.PARAM_INFERRED_FROM_SIGNAL",
+                    format!(
+                        "Applied current inferred from galvanostatic signal: {:.3} mA.",
+                        med_a * 1e3
+                    ),
+                    [
+                        ("param", serde_json::json!("applied_current")),
+                        ("value", serde_json::json!(med_a * 1e3)),
+                        ("unit", serde_json::json!("mA")),
+                    ],
+                ));
+            }
+        }
+    }
+
+    // 4. EIS frequency range [min(f), max(f)]
+    if (ds.metadata.eis_freq_min_hz.is_none() || ds.metadata.eis_freq_max_hz.is_none())
+        && ds.freq_hz.as_ref().is_some_and(|v| !v.is_empty())
+    {
+        if let Some(ref f_arr) = ds.freq_hz {
+            let mut f_lo = f64::INFINITY;
+            let mut f_hi = 0.0f64;
+            for &f in f_arr {
+                if f.is_finite() && f > 0.0 {
+                    f_lo = f_lo.min(f);
+                    f_hi = f_hi.max(f);
+                }
+            }
+            if f_lo.is_finite() && f_hi > 0.0 {
+                ds.metadata.eis_freq_min_hz = Some(f_lo);
+                ds.metadata.eis_freq_max_hz = Some(f_hi);
+                ds.metadata
+                    .param_sources
+                    .insert("eis_freq_range".to_string(), ParamSource::SignalInferred);
             }
         }
     }
@@ -1073,6 +1621,8 @@ impl MprMmapHandle {
             ds.metadata.technique = Technique::PEIS;
         }
         ds.ensure_segments();
+        // Tier 3: First-principles physical fallback for any missing parameters
+        infer_missing_params_from_signals(&mut ds);
         Ok(ds)
     }
 }
@@ -1159,7 +1709,18 @@ pub fn read_biologic_file(path: &Path) -> Result<ElectrochemDataset> {
     let mut ds = super::generic_text::read_delimited_text(path, None)?;
     ds.metadata.instrument = "BioLogic EC-Lab".to_string();
     ds.metadata.source_format = "biologic_mpt".to_string();
+    infer_missing_params_from_signals(&mut ds);
     Ok(ds)
+}
+
+/// Optional VMP Set technique-specific binary parameters for synthetic `.mpr` fixtures.
+#[derive(Debug, Clone, Default)]
+pub struct MprTechParams {
+    pub scan_rate_val: Option<(f32, u8)>, // (value, unit_code: 0=V/s, 1=mV/s, 2=uV/s)
+    pub applied_current_val: Option<(f32, u8)>, // (value, unit_code: 0=A, 1=mA, 2=uA, 3=nA, 4=pA)
+    pub potential_bounds_v: Option<(f32, f32)>,
+    pub eis_freq_range: Option<(f32, u8, f32, u8)>, // (fi, u_fi, ff, u_ff: 0=Hz, 1=kHz, 2=MHz, 3=mHz)
+    pub eis_amplitude_mv: Option<f32>,
 }
 
 /// Helper to build a valid synthetic `.mpr` binary file (32-bit or 64-bit MODULE header)
@@ -1172,6 +1733,26 @@ pub fn write_synthetic_mpr(
     rows: &[(u8, Vec<f64>)],
     extra_cols_unknown: &[(u16, BioDtype)],
 ) -> Result<()> {
+    write_synthetic_mpr_with_params(
+        path,
+        use_64bit_header,
+        tech_code,
+        col_ids,
+        rows,
+        extra_cols_unknown,
+        None,
+    )
+}
+
+pub fn write_synthetic_mpr_with_params(
+    path: &Path,
+    use_64bit_header: bool,
+    tech_code: u8,
+    col_ids: &[u16],
+    rows: &[(u8, Vec<f64>)],
+    extra_cols_unknown: &[(u16, BioDtype)],
+    tech_params: Option<&MprTechParams>,
+) -> Result<()> {
     use std::io::Write;
     let mut out = std::io::BufWriter::with_capacity(256 * 1024, File::create(path)?);
 
@@ -1180,8 +1761,9 @@ pub fn write_synthetic_mpr(
     file_hdr[..MPR_MAGIC_PREFIX.len()].copy_from_slice(MPR_MAGIC_PREFIX);
     out.write_all(&file_hdr)?;
 
-    // Module 1: VMP Set (620 bytes)
-    let mut set_payload = vec![0u8; 620];
+    // Module 1: VMP Set (620 bytes common + optional 24-byte VTP1 technique block)
+    let set_len = if tech_params.is_some() { 648 } else { 620 };
+    let mut set_payload = vec![0u8; set_len];
     set_payload[0] = tech_code;
     let comment = b"ElectroChem Studio Fixture";
     set_payload[7] = comment.len() as u8;
@@ -1195,6 +1777,44 @@ pub fn write_synthetic_mpr(
     set_payload[533] = ref_e.len() as u8;
     set_payload[534..534 + ref_e.len()].copy_from_slice(ref_e);
     set_payload[584..588].copy_from_slice(&0.197f32.to_le_bytes());
+    if let Some(tp) = tech_params {
+        set_payload[620..624].copy_from_slice(b"VTP1");
+        let b = &mut set_payload[624..];
+        match tech_code {
+            0x06 | 0x6C => {
+                if let Some((sr, u)) = tp.scan_rate_val {
+                    b[4..8].copy_from_slice(&sr.to_le_bytes());
+                    b[8] = u;
+                }
+                if let Some((e1, e2)) = tp.potential_bounds_v {
+                    b[9..13].copy_from_slice(&e1.to_le_bytes());
+                    b[13..17].copy_from_slice(&e2.to_le_bytes());
+                }
+            }
+            0x04 | 0x19 | 0x24 | 0x7F => {
+                if let Some((iv, u)) = tp.applied_current_val {
+                    b[0..4].copy_from_slice(&iv.to_le_bytes());
+                    b[4] = u;
+                }
+                if let Some((e1, e2)) = tp.potential_bounds_v {
+                    b[5..9].copy_from_slice(&e1.to_le_bytes());
+                    b[9..13].copy_from_slice(&e2.to_le_bytes());
+                }
+            }
+            0x1D | 0x1E | 0x1F | 0x32 | 0x33 => {
+                if let Some((fi, u_fi, ff, u_ff)) = tp.eis_freq_range {
+                    b[0..4].copy_from_slice(&fi.to_le_bytes());
+                    b[4] = u_fi;
+                    b[5..9].copy_from_slice(&ff.to_le_bytes());
+                    b[9] = u_ff;
+                }
+                if let Some(va) = tp.eis_amplitude_mv {
+                    b[10..14].copy_from_slice(&va.to_le_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
     write_module_header(&mut out, "VMP Set", "VMP settings", set_payload.len(), 0, "12/20/26", use_64bit_header)?;
     out.write_all(&set_payload)?;
 

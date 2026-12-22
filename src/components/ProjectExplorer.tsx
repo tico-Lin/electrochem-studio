@@ -7,12 +7,12 @@ interface ProjectExplorerProps {
   datasets: DatasetSummary[];
   activeId: string | null;
   selectedIds: string[];
-  selectedCycle: number | null;
+  activeCycleByDataset: Record<string, number | "all">;
   isDragging?: boolean;
   onSelectActive: (id: string) => void;
   onToggleMultiSelect: (id: string) => void;
   onRemoveDataset: (id: string) => void;
-  onSelectCycle: (cycle: number | null) => void;
+  onSelectDatasetCycle: (datasetId: string, cycle: number | "all") => void;
   onLoadLinkedFile: (path: string) => void;
   onImportClick: () => void;
 }
@@ -21,12 +21,12 @@ export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
   datasets,
   activeId,
   selectedIds,
-  selectedCycle,
+  activeCycleByDataset,
   isDragging = false,
   onSelectActive,
   onToggleMultiSelect,
   onRemoveDataset,
-  onSelectCycle,
+  onSelectDatasetCycle,
   onLoadLinkedFile,
   onImportClick,
 }) => {
@@ -65,7 +65,7 @@ export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
         </span>
       </button>
 
-      {/* Dataset tree */}
+      {/* Dataset tree with independent per-dataset cycle selectors */}
       <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-1">
         {datasets.length === 0 ? (
           <div className="text-xs text-center py-8" style={{ color: "var(--ec-text-muted)" }}>
@@ -75,6 +75,8 @@ export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
           datasets.map((ds) => {
             const isActive = ds.id === activeId;
             const isChecked = selectedIds.includes(ds.id);
+            const dsCycle = activeCycleByDataset[ds.id] ?? "all";
+            const lastCycle = ds.cycles.length > 0 ? ds.cycles[ds.cycles.length - 1] : null;
             return (
               <div
                 key={ds.id}
@@ -115,83 +117,86 @@ export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
                   </button>
                 </div>
                 <div
-                  className="mt-1 flex items-center justify-between text-[10px] pl-5"
+                  className="mt-1 flex items-center justify-between text-[10px] pl-5 gap-1"
                   style={{ color: "var(--ec-text-muted)" }}
                 >
                   <span
-                    className="px-1.5 py-0.5 rounded font-mono font-semibold"
+                    className="px-1.5 py-0.5 rounded font-mono font-semibold shrink-0"
                     style={{ backgroundColor: "var(--ec-bg)", color: "var(--ec-accent)" }}
                   >
                     {ds.metadata.technique}
                   </span>
-                  <span>
+                  <span className="truncate">
                     {ds.row_count.toLocaleString()} {t("explorer.rows")}
                   </span>
                 </div>
+
+                {/* Per-dataset independent cycle picker (defaults to last/stable cycle for CV!) */}
+                {ds.cycles.length > 1 && (
+                  <div
+                    className="mt-1.5 pl-5 flex items-center justify-between gap-1.5"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <span className="text-[10px]" style={{ color: "var(--ec-text-muted)" }}>
+                      {t("axis.cycle")}:
+                    </span>
+                    <select
+                      aria-label={`${ds.name} ${t("explorer.cycleSelector")}`}
+                      data-testid={`dataset-cycle-select-${ds.id}`}
+                      value={dsCycle === "all" ? "all" : String(dsCycle)}
+                      onChange={(e) =>
+                        onSelectDatasetCycle(
+                          ds.id,
+                          e.target.value === "all" ? "all" : Number(e.target.value)
+                        )
+                      }
+                      className="ec-input !py-0.5 !px-1.5 !text-[10px] max-w-[130px]"
+                    >
+                      <option value="all">{t("explorer.allCycles")}</option>
+                      {ds.cycles.map((c) => (
+                        <option key={c} value={String(c)}>
+                          #{c}
+                          {c === lastCycle ? ` (${t("cv.cycleAutoStable")})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
             );
           })
         )}
       </div>
 
-      {/* Cycle Selector & Linked .mps Files */}
-      {activeDs && (
+      {/* Linked .mps Files for Active Dataset */}
+      {activeDs && activeDs.linked_files.length > 0 && (
         <div
-          className="border-t p-2.5 space-y-2.5 shrink-0"
+          className="border-t p-2.5 space-y-1.5 shrink-0"
           style={{ borderColor: "var(--ec-border)", backgroundColor: "var(--ec-surface-elevated)" }}
         >
-          {activeDs.cycles.length > 1 && (
-            <div>
-              <label
-                className="block text-[10px] font-semibold uppercase mb-1"
-                style={{ color: "var(--ec-text-muted)" }}
-              >
-                {t("explorer.cycleSelector")}
-              </label>
-              <select
-                className="ec-input w-full"
-                value={selectedCycle ?? ""}
-                onChange={(e) =>
-                  onSelectCycle(e.target.value === "" ? null : Number(e.target.value))
-                }
-              >
-                <option value="">{t("explorer.allCycles")}</option>
-                {activeDs.cycles.map((c) => (
-                  <option key={c} value={c}>
-                    {t("axis.cycle")} #{c}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {activeDs.linked_files.length > 0 && (
-            <div>
-              <div
-                className="flex items-center gap-1 text-[10px] font-semibold uppercase mb-1"
-                style={{ color: "var(--ec-text-muted)" }}
-              >
-                <Link2 size={11} />
-                {t("explorer.linkedFiles")}
-              </div>
-              <div className="max-h-24 overflow-y-auto space-y-1">
-                {activeDs.linked_files.map((fp) => {
-                  const base = fp.split(/[\\/]/).pop() ?? fp;
-                  return (
-                    <button
-                      key={fp}
-                      type="button"
-                      onClick={() => onLoadLinkedFile(fp)}
-                      className="block w-full text-left text-[11px] truncate px-1.5 py-0.5 rounded hover:underline cursor-pointer"
-                      style={{ color: "var(--ec-accent)" }}
-                    >
-                      {base}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          <div
+            className="flex items-center gap-1 text-[10px] font-semibold uppercase"
+            style={{ color: "var(--ec-text-muted)" }}
+          >
+            <Link2 size={11} />
+            {t("explorer.linkedFiles")}
+          </div>
+          <div className="max-h-24 overflow-y-auto space-y-1">
+            {activeDs.linked_files.map((fp) => {
+              const base = fp.split(/[\\/]/).pop() ?? fp;
+              return (
+                <button
+                  key={fp}
+                  type="button"
+                  onClick={() => onLoadLinkedFile(fp)}
+                  className="block w-full text-left text-[11px] truncate px-1.5 py-0.5 rounded hover:underline cursor-pointer"
+                  style={{ color: "var(--ec-accent)" }}
+                >
+                  {base}
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
     </aside>

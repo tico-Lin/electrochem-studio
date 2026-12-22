@@ -1,6 +1,8 @@
 import type { TranslationDict } from "./en-US";
+import zhCNJson from "./zh-CN.json";
 
 export const zhCN: TranslationDict = {
+  ...zhCNJson,
   "app.title": "ElectroChem Studio",
   "app.subtitle": "通用高速计算电化学分析工作站",
   "ribbon.import": "导入文件",

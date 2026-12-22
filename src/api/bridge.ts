@@ -1,7 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import type { CircuitNode } from "../utils/circuitAst";
 import type {
+  CircuitAstPayload,
   CircuitFitResult,
+  ConnectionMode,
   CustomImportProfile,
   CvPeak,
   DatasetSummary,
@@ -10,19 +13,25 @@ import type {
   DunnResult,
   EcsaResult,
   EisBodeSpectrum,
+  EisCircuitRecommendation,
+  EisInitialGuessResult,
   ExportFormat,
   GcdAnalysisResult,
   GcdCycleIrProfile,
   GcdCycleMetrics,
   GittResult,
   GroupKineticsResult,
+  InstrumentBridgeStatus,
+  InstrumentSessionStatus,
   LinKkResult,
+  LiveMeasurementConfig,
   LsvTafelResult,
   PhysicalMetadata,
   PublicationPreset,
   RetentionBaseMode,
   TextPreview,
   TrasattiResult,
+  WatchFolderStatus,
 } from "../types/electrochem";
 
 export function isTauriRuntime(): boolean {
@@ -46,6 +55,26 @@ export async function pickFilesNative(): Promise<string[]> {
   });
   if (!selected) return [];
   return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function pickFolderNative(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    directory: true,
+    multiple: false,
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected[0] ?? null : selected;
+}
+
+export async function pickNoxFileNative(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "Metrohm NOVA Procedure", extensions: ["nox"] }],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected[0] ?? null : selected;
 }
 
 export async function pickSavePathNative(defaultName: string, ext: string): Promise<string | null> {
@@ -94,17 +123,30 @@ export const backend = {
   cvAutoPeaks: (
     datasetIds: string[],
     cycleId: number | null,
-    prominenceFrac = 0.08
+    prominenceFrac = 0.08,
+    cycleByDataset?: Record<string, number>
   ): Promise<CvPeak[]> =>
-    invoke("cv_auto_peaks_cmd", { datasetIds, cycleId, prominenceFrac }),
+    invoke("cv_auto_peaks_cmd", {
+      datasetIds,
+      cycleId,
+      cycleByDataset: cycleByDataset ?? null,
+      prominenceFrac,
+    }),
 
   cvPickPoint: (
     datasetId: string,
     targetV: number,
     targetI: number,
-    group: string
+    group: string,
+    cycleId?: number | null
   ): Promise<CvPeak | null> =>
-    invoke("cv_pick_point_cmd", { datasetId, targetV, targetI, group }),
+    invoke("cv_pick_point_cmd", {
+      datasetId,
+      targetV,
+      targetI,
+      group,
+      cycleId: cycleId ?? null,
+    }),
 
   cvPickLine: (
     datasetIds: string[],
@@ -112,9 +154,18 @@ export const backend = {
     y1: number,
     x2: number,
     y2: number,
-    group: string
+    group: string,
+    cycleByDataset?: Record<string, number>
   ): Promise<CvPeak[]> =>
-    invoke("cv_pick_line_cmd", { datasetIds, x1, y1, x2, y2, group }),
+    invoke("cv_pick_line_cmd", {
+      datasetIds,
+      x1,
+      y1,
+      x2,
+      y2,
+      group,
+      cycleByDataset: cycleByDataset ?? null,
+    }),
 
   cvPickBox: (
     datasetIds: string[],
@@ -122,16 +173,31 @@ export const backend = {
     xmax: number,
     ymin: number,
     ymax: number,
-    group: string
+    group: string,
+    cycleByDataset?: Record<string, number>
   ): Promise<CvPeak[]> =>
-    invoke("cv_pick_box_cmd", { datasetIds, xmin, xmax, ymin, ymax, group }),
+    invoke("cv_pick_box_cmd", {
+      datasetIds,
+      xmin,
+      xmax,
+      ymin,
+      ymax,
+      group,
+      cycleByDataset: cycleByDataset ?? null,
+    }),
 
   cvRunDunn: (
     datasetIds: string[],
     gridPoints = 200,
-    smoothWindow = 11
+    smoothWindow = 11,
+    cycleByDataset?: Record<string, number>
   ): Promise<DunnResult> =>
-    invoke("cv_run_dunn_cmd", { datasetIds, gridPoints, smoothWindow }),
+    invoke("cv_run_dunn_cmd", {
+      datasetIds,
+      gridPoints,
+      smoothWindow,
+      cycleByDataset: cycleByDataset ?? null,
+    }),
 
   cvRunKinetics: (
     peaks: CvPeak[],
@@ -146,20 +212,28 @@ export const backend = {
   ): Promise<GroupKineticsResult[]> =>
     invoke("cv_run_kinetics_cmd", { peaks, params }),
 
-  cvRunTrasatti: (datasetIds: string[]): Promise<TrasattiResult> =>
-    invoke("cv_run_trasatti_cmd", { datasetIds }),
+  cvRunTrasatti: (
+    datasetIds: string[],
+    cycleByDataset?: Record<string, number>
+  ): Promise<TrasattiResult> =>
+    invoke("cv_run_trasatti_cmd", {
+      datasetIds,
+      cycleByDataset: cycleByDataset ?? null,
+    }),
 
   cvRunEcsa: (
     datasetIds: string[],
     evalPotentialV: number | null,
     geometricAreaCm2: number,
-    specificCapacitanceFCm2: number
+    specificCapacitanceFCm2: number,
+    cycleByDataset?: Record<string, number>
   ): Promise<EcsaResult> =>
     invoke("cv_run_ecsa_cmd", {
       datasetIds,
       evalPotentialV,
       geometricAreaCm2,
       specificCapacitanceFCm2,
+      cycleByDataset: cycleByDataset ?? null,
     }),
 
   gcdAnalyze: (
@@ -199,6 +273,21 @@ export const backend = {
       circuitExpr,
       initialGuess: initialGuess ?? null,
     }),
+
+  eisParseCircuit: (circuitExpr: string): Promise<CircuitAstPayload> =>
+    invoke("eis_parse_circuit_cmd", { circuitExpr }),
+
+  eisFormatCircuit: (ast: CircuitNode): Promise<string> =>
+    invoke("eis_format_circuit_cmd", { ast }),
+
+  eisRecommendCircuit: (datasetId: string): Promise<EisCircuitRecommendation> =>
+    invoke("eis_recommend_circuit_cmd", { datasetId }),
+
+  eisEstimateGuess: (
+    datasetId: string,
+    circuitExpr: string
+  ): Promise<EisInitialGuessResult> =>
+    invoke("eis_estimate_guess_cmd", { datasetId, circuitExpr }),
 
   eisDrt: (datasetId: string, nTau = 60, lambda = 1e-2): Promise<DrtResult> =>
     invoke("eis_drt_cmd", { datasetId, nTau, lambda }),
@@ -268,4 +357,38 @@ export const backend = {
     }
   ): Promise<string> =>
     invoke("export_dataset_cmd", { datasetId, targetPath, options }),
+
+  // --- Watch Folder & Metrohm Autolab SDK / Mock Simulator ---
+
+  watchFolderStatus: (): Promise<WatchFolderStatus> =>
+    invoke("watch_folder_status_cmd"),
+
+  watchFolderStart: (folderPath: string): Promise<WatchFolderStatus> =>
+    invoke("watch_folder_start_cmd", { folderPath }),
+
+  watchFolderStop: (): Promise<WatchFolderStatus> =>
+    invoke("watch_folder_stop_cmd"),
+
+  instrumentProbeSdk: (customPath?: string | null): Promise<InstrumentBridgeStatus> =>
+    invoke("instrument_probe_sdk_cmd", { customPath: customPath ?? null }),
+
+  instrumentStatus: (): Promise<InstrumentSessionStatus> =>
+    invoke("instrument_status_cmd"),
+
+  instrumentConnect: (
+    mode: ConnectionMode,
+    customSdkPath?: string | null
+  ): Promise<InstrumentSessionStatus> =>
+    invoke("instrument_connect_cmd", { mode, customSdkPath: customSdkPath ?? null }),
+
+  instrumentDisconnect: (): Promise<InstrumentSessionStatus> =>
+    invoke("instrument_disconnect_cmd"),
+
+  instrumentStartMeasurement: (
+    config: LiveMeasurementConfig
+  ): Promise<InstrumentSessionStatus> =>
+    invoke("instrument_start_measurement_cmd", { config }),
+
+  instrumentStopMeasurement: (): Promise<InstrumentSessionStatus> =>
+    invoke("instrument_stop_measurement_cmd"),
 };

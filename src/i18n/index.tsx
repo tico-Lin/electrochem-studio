@@ -35,16 +35,22 @@ interface I18nContextValue {
   locale: LocaleId;
   setLocale: (loc: LocaleId) => void;
   t: (key: TranslationKey) => string;
+  dict: TranslationDict;
 }
 
 const I18nContext = createContext<I18nContextValue>({
   locale: "en-US",
   setLocale: () => {},
   t: (k) => enUS[k],
+  dict: enUS,
 });
 
-export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+export const I18nProvider: React.FC<{
+  children: React.ReactNode;
+  initialLocale?: LocaleId;
+}> = ({ children, initialLocale }) => {
   const [locale, setLocaleState] = useState<LocaleId>(() => {
+    if (initialLocale && initialLocale in LOCALES) return initialLocale;
     try {
       const saved = localStorage.getItem("electrochem.locale") as LocaleId | null;
       if (saved && saved in LOCALES) return saved;
@@ -70,10 +76,11 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [locale]);
 
-  const t = (key: TranslationKey): string => LOCALES[locale].dict[key];
+  const dict = LOCALES[locale].dict;
+  const t = (key: TranslationKey): string => dict[key];
 
   return (
-    <I18nContext.Provider value={{ locale, setLocale, t }}>
+    <I18nContext.Provider value={{ locale, setLocale, t, dict }}>
       {children}
     </I18nContext.Provider>
   );

@@ -1,6 +1,8 @@
 import type { TranslationDict } from "./en-US";
+import jaJPJson from "./ja-JP.json";
 
 export const jaJP: TranslationDict = {
+  ...jaJPJson,
   "app.title": "ElectroChem Studio",
   "app.subtitle": "汎用高速計算電気化学ワークベンチ",
   "ribbon.import": "インポート",

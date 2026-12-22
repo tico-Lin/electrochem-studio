@@ -424,33 +424,49 @@ fn decode_utf16_or_utf8(raw: &[u8]) -> String {
     }
 }
 
-/// 5. Autolab / Metrohm NOVA `.nox` (ZIP/XML or tabular XML container)
+/// 5. Autolab / Metrohm NOVA `.nox` (ZIP container with XML/CSV/TXT payloads or uncompressed XML)
 pub fn read_autolab_nox(path: &Path) -> Result<ElectrochemDataset> {
     let file = File::open(path)?;
-    let mut ds = init_dataset(path, "Metrohm Autolab", "autolab_nox")?;
+    let mut ds = init_dataset(path, "Metrohm Autolab (NOVA)", "autolab_nox")?;
 
     if let Ok(mut archive) = ZipArchive::new(file) {
         let mut headers = Vec::new();
         let mut cols: Vec<Vec<f64>> = Vec::new();
+        let mut tech_hint = String::new();
 
         for i in 0..archive.len() {
             let Ok(mut entry) = archive.by_index(i) else {
                 continue;
             };
             let ename = entry.name().to_lowercase();
-            if ename.ends_with(".xml") || ename.ends_with(".txt") || ename.ends_with(".csv") {
-                let mut buf = String::new();
-                if entry.read_to_string(&mut buf).is_ok() {
+            if ename.ends_with(".xml") || ename.ends_with(".nox") || ename.ends_with(".txt") || ename.ends_with(".csv") {
+                let mut raw_buf = Vec::new();
+                if entry.read_to_end(&mut raw_buf).is_ok() {
+                    let (buf, _) = decode_text_auto(&raw_buf, None);
+                    if tech_hint.is_empty() && buf.len() > 20 {
+                        tech_hint = buf[..buf.len().min(2048)].to_string();
+                    }
                     if let Some((h, c)) = parse_nox_xml_signals(&buf) {
                         headers.extend(h);
                         cols.extend(c);
+                    } else if (ename.ends_with(".csv") || ename.ends_with(".txt")) && headers.is_empty() {
+                        if let Some((h, c)) = parse_delimited_table_str(&buf) {
+                            headers.extend(h);
+                            cols.extend(c);
+                        }
                     }
                 }
             }
         }
         if !headers.is_empty() {
+            if !tech_hint.is_empty() {
+                let detected = Technique::detect_from_text(&tech_hint);
+                if detected != Technique::Generic {
+                    ds.metadata.technique = detected;
+                }
+            }
             map_columns_into_dataset(&headers, cols, None, &mut ds);
-            ds.ensure_segments();
+            finalize_metrohm_dataset(&mut ds);
             return Ok(ds);
         }
     }
@@ -458,9 +474,13 @@ pub fn read_autolab_nox(path: &Path) -> Result<ElectrochemDataset> {
     // Fallback: XML directly on disk (uncompressed .nox XML)
     let raw = fs::read(path)?;
     let (text, _) = decode_text_auto(&raw, None);
+    let detected = Technique::detect_from_text(&text[..text.len().min(2048)]);
+    if detected != Technique::Generic {
+        ds.metadata.technique = detected;
+    }
     if let Some((headers, cols)) = parse_nox_xml_signals(&text) {
         map_columns_into_dataset(&headers, cols, None, &mut ds);
-        ds.ensure_segments();
+        finalize_metrohm_dataset(&mut ds);
         return Ok(ds);
     }
 
@@ -468,6 +488,109 @@ pub fn read_autolab_nox(path: &Path) -> Result<ElectrochemDataset> {
         format: "autolab_nox".to_string(),
         message: "Could not locate NOVA signal arrays inside .nox container".to_string(),
     })
+}
+
+fn finalize_metrohm_dataset(ds: &mut ElectrochemDataset) {
+    if ds.z_re_ohm.is_some() && ds.z_im_ohm.is_some() {
+        ds.metadata.technique = Technique::PEIS;
+    } else if ds.metadata.technique == Technique::Generic {
+        if ds.extra_columns.contains_key("cycle_number")
+            || (ds.e_we_v.len() >= 20 && has_potential_reversal(&ds.e_we_v))
+        {
+            ds.metadata.technique = Technique::CV;
+        } else if !ds.e_we_v.is_empty() && !ds.current_a.is_empty() {
+            ds.metadata.technique = Technique::LSV;
+        }
+    }
+    ds.ensure_segments();
+    super::biologic::infer_missing_params_from_signals(ds);
+}
+
+fn has_potential_reversal(v: &[f64]) -> bool {
+    if v.len() < 10 {
+        return false;
+    }
+    let min_v = v.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_v = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = max_v - min_v;
+    if span <= 1e-6 {
+        return false;
+    }
+    let mut saw_up = false;
+    let mut saw_down = false;
+    let mut prev = v[0];
+    for &x in v.iter().skip(1) {
+        let d = x - prev;
+        if d > span * 0.15 {
+            saw_up = true;
+            prev = x;
+        } else if d < -span * 0.15 {
+            saw_down = true;
+            prev = x;
+        }
+    }
+    saw_up && saw_down
+}
+
+fn parse_delimited_table_str(text: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let sep = if lines[0].contains(';') {
+        ';'
+    } else if lines[0].contains('\t') {
+        '\t'
+    } else {
+        ','
+    };
+    let headers: Vec<String> = lines[0]
+        .split(sep)
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if headers.len() < 2 {
+        return None;
+    }
+    let mut cols = vec![Vec::new(); headers.len()];
+    for line in lines.iter().skip(1) {
+        let toks: Vec<&str> = line.split(sep).map(|s| s.trim().trim_matches('"')).collect();
+        if toks.len() < headers.len().min(2) {
+            continue;
+        }
+        let mut parsed = Vec::with_capacity(headers.len());
+        let mut valid = 0usize;
+        for c in 0..headers.len() {
+            let v = toks
+                .get(c)
+                .and_then(|t| {
+                    if sep != ',' {
+                        t.replace(',', ".").parse::<f64>().ok()
+                    } else {
+                        t.parse::<f64>().ok()
+                    }
+                })
+                .unwrap_or(f64::NAN);
+            if v.is_finite() {
+                valid += 1;
+            }
+            parsed.push(v);
+        }
+        if valid >= 2 {
+            for (c, v) in parsed.into_iter().enumerate() {
+                cols[c].push(v);
+            }
+        }
+    }
+    if cols.first().is_none_or(Vec::is_empty) {
+        None
+    } else {
+        Some((headers, cols))
+    }
 }
 
 fn parse_nox_xml_signals(xml: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
@@ -478,44 +601,68 @@ fn parse_nox_xml_signals(xml: &str) -> Option<(Vec<String>, Vec<Vec<f64>>)> {
     let mut headers = Vec::new();
     let mut cols = Vec::new();
     let mut current_name: Option<String> = None;
+    let mut current_unit: Option<String> = None;
     let mut in_values = false;
+    let mut in_item_value = false;
+    let mut current_vec: Vec<f64> = Vec::new();
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_lowercase();
-                if tag == "signal" || tag == "column" || tag == "dataarray" {
+                if tag == "signal" || tag == "column" || tag == "dataarray" || tag == "plotdata" {
+                    current_unit = None;
                     for attr in e.attributes().flatten() {
                         let k = String::from_utf8_lossy(attr.key.as_ref()).to_lowercase();
-                        if k == "name" || k == "caption" || k == "id" {
-                            current_name = Some(String::from_utf8_lossy(&attr.value).to_string());
+                        let v = String::from_utf8_lossy(&attr.value).to_string();
+                        if k == "name" || k == "caption" || k == "id" || k == "displayname" {
+                            current_name = Some(v);
+                        } else if k == "unit" || k == "units" {
+                            current_unit = Some(v);
                         }
                     }
                 } else if tag == "values" || tag == "data" {
                     in_values = true;
+                    current_vec.clear();
+                } else if in_values && (tag == "value" || tag == "v" || tag == "double") {
+                    in_item_value = true;
                 }
             }
             Ok(Event::Text(e)) if in_values => {
                 if let Ok(txt) = e.unescape() {
-                    let nums: Vec<f64> = txt
-                        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
-                        .filter_map(|t| t.trim().parse::<f64>().ok())
-                        .collect();
-                    if !nums.is_empty() {
-                        headers.push(
-                            current_name
-                                .take()
-                                .unwrap_or_else(|| format!("signal_{}", headers.len())),
-                        );
-                        cols.push(nums);
+                    if in_item_value {
+                        if let Ok(num) = txt.trim().replace(',', ".").parse::<f64>() {
+                            current_vec.push(num);
+                        }
+                    } else {
+                        let nums: Vec<f64> = txt
+                            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+                            .filter_map(|t| t.trim().parse::<f64>().ok())
+                            .collect();
+                        current_vec.extend(nums);
                     }
                 }
             }
             Ok(Event::End(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_lowercase();
-                if tag == "values" || tag == "data" {
+                if tag == "value" || tag == "v" || tag == "double" {
+                    in_item_value = false;
+                } else if tag == "values" || tag == "data" {
                     in_values = false;
+                    if !current_vec.is_empty() {
+                        let base_name = current_name
+                            .take()
+                            .unwrap_or_else(|| format!("signal_{}", headers.len()));
+                        let full_name = match current_unit.take() {
+                            Some(u) if !u.is_empty() && !base_name.contains(&u) => {
+                                format!("{base_name} ({u})")
+                            }
+                            _ => base_name,
+                        };
+                        headers.push(full_name);
+                        cols.push(std::mem::take(&mut current_vec));
+                    }
                 }
             }
             Ok(Event::Eof) => break,
@@ -846,9 +993,21 @@ pub fn read_arbin_xlsx(path: &Path) -> Result<ElectrochemDataset> {
         message: e.to_string(),
     })?;
     let sheet_names = wb.sheet_names().to_vec();
+
+    // Detect Metrohm VIONIC / INTELLO `.xlsx` exports automatically before falling back to Arbin
+    let mut is_intello = sheet_names.iter().any(|s| {
+        let sl = s.to_lowercase();
+        sl.contains("intello") || sl.contains("vionic") || sl.contains("metrohm")
+    });
     let target_sheet = sheet_names
         .iter()
         .find(|s| s.to_lowercase().starts_with("channel"))
+        .or_else(|| {
+            sheet_names.iter().find(|s| {
+                let sl = s.to_lowercase();
+                sl.contains("data") || sl.contains("measurement") || sl.contains("scan")
+            })
+        })
         .or_else(|| sheet_names.iter().find(|s| !s.to_lowercase().contains("info")))
         .or_else(|| sheet_names.first())
         .cloned()
@@ -862,15 +1021,50 @@ pub fn read_arbin_xlsx(path: &Path) -> Result<ElectrochemDataset> {
         message: e.to_string(),
     })?;
 
-    let mut rows_iter = range.rows();
-    let header_row = rows_iter.next().ok_or_else(|| ElectrochemError::Parse {
-        format: "arbin_xlsx".to_string(),
-        message: "Empty worksheet".to_string(),
-    })?;
-    let headers: Vec<String> = header_row.iter().map(cell_to_string).collect();
+    let all_rows: Vec<Vec<String>> = range
+        .rows()
+        .map(|r| r.iter().map(cell_to_string).collect())
+        .collect();
+    if all_rows.is_empty() {
+        return Err(ElectrochemError::Parse {
+            format: "arbin_xlsx".to_string(),
+            message: "Empty worksheet".to_string(),
+        });
+    }
+
+    // Scan first 15 rows for INTELLO/VIONIC metadata and the true table header row
+    let mut header_row_idx = 0usize;
+    let mut preamble_lines = Vec::new();
+    for (r_idx, row) in all_rows.iter().take(15).enumerate() {
+        let joined = row.join(" ");
+        let jl = joined.to_lowercase();
+        if jl.contains("intello")
+            || jl.contains("vionic")
+            || jl.contains("metrohm")
+            || jl.contains("we(1).current")
+            || jl.contains("we(1).potential")
+        {
+            is_intello = true;
+        }
+        let non_empty: Vec<&String> = row.iter().filter(|s| !s.is_empty()).collect();
+        let has_col_kw = non_empty.len() >= 2
+            && (jl.contains("potential")
+                || jl.contains("voltage")
+                || jl.contains("current")
+                || jl.contains("time")
+                || jl.contains("frequency")
+                || jl.contains("z'"));
+        if has_col_kw && non_empty.iter().all(|s| s.parse::<f64>().is_err()) {
+            header_row_idx = r_idx;
+            break;
+        }
+        preamble_lines.push(joined);
+    }
+
+    let headers: Vec<String> = all_rows[header_row_idx].clone();
     let mut cols = vec![Vec::new(); headers.len()];
 
-    for row in rows_iter {
+    for row in range.rows().skip(header_row_idx + 1) {
         if row.is_empty() {
             continue;
         }
@@ -890,10 +1084,23 @@ pub fn read_arbin_xlsx(path: &Path) -> Result<ElectrochemDataset> {
         }
     }
 
+    if is_intello {
+        let mut ds = init_dataset(path, "Metrohm VIONIC (INTELLO)", "metrohm_intello_xlsx")?;
+        let preamble = preamble_lines.join("\n");
+        if !preamble.is_empty() {
+            super::generic_text::extract_header_metadata(&preamble, &mut ds);
+            ds.metadata.raw_header = Some(preamble);
+        }
+        map_columns_into_dataset(&headers, cols, None, &mut ds);
+        finalize_metrohm_dataset(&mut ds);
+        return Ok(ds);
+    }
+
     let mut ds = init_dataset(path, "Arbin Instruments", "arbin_xlsx")?;
     ds.metadata.technique = Technique::GCD;
     map_columns_into_dataset(&headers, cols, None, &mut ds);
     ds.ensure_segments();
+    super::biologic::infer_missing_params_from_signals(&mut ds);
     Ok(ds)
 }
 
@@ -911,7 +1118,7 @@ fn cell_to_f64(c: &Data) -> Option<f64> {
     match c {
         Data::Float(f) => Some(*f),
         Data::Int(i) => Some(*i as f64),
-        Data::String(s) => s.trim().parse::<f64>().ok(),
+        Data::String(s) => s.trim().replace(',', ".").parse::<f64>().ok(),
         _ => None,
     }
 }
@@ -924,5 +1131,90 @@ pub fn read_landt_file(path: &Path) -> Result<ElectrochemDataset> {
     if ds.metadata.technique == Technique::Generic {
         ds.metadata.technique = Technique::GCD;
     }
+    super::biologic::infer_missing_params_from_signals(&mut ds);
+    Ok(ds)
+}
+
+/// 11. Metrohm Autolab NOVA exported `.txt` / `.csv`.
+///
+/// Maps `Potential applied (V)`, `WE(1).Current (A)`, `Time (s)`, `Scan`, `Frequency (Hz)`, `Z' (Ω)`, `-Z'' (Ω)`.
+pub fn read_metrohm_nova_text(path: &Path) -> Result<ElectrochemDataset> {
+    let mut ds = super::generic_text::read_delimited_text(path, None)?;
+    ds.metadata.instrument = "Metrohm Autolab (NOVA)".to_string();
+    ds.metadata.source_format = "metrohm_nova_text".to_string();
+    finalize_metrohm_dataset(&mut ds);
+    Ok(ds)
+}
+
+/// 12. Metrohm VIONIC / INTELLO exported `.csv` / `.txt` / `.xlsx`
+pub fn read_metrohm_intello_file(path: &Path) -> Result<ElectrochemDataset> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if ext == "xlsx" {
+        return read_arbin_xlsx(path);
+    }
+    let mut ds = super::generic_text::read_delimited_text(path, None)?;
+    ds.metadata.instrument = "Metrohm VIONIC (INTELLO)".to_string();
+    ds.metadata.source_format = "metrohm_intello_csv".to_string();
+    finalize_metrohm_dataset(&mut ds);
+    Ok(ds)
+}
+
+/// 13. Metrohm DropSens (DropView 8400M) exported `.txt` / `.csv`
+pub fn read_metrohm_dropsens(path: &Path) -> Result<ElectrochemDataset> {
+    let raw = fs::read(path)?;
+    let (text, _) = decode_text_auto(&raw, None);
+    let mut ds = super::generic_text::read_delimited_text(path, None)?;
+    ds.metadata.instrument = "Metrohm DropSens (DropView 8400M)".to_string();
+    ds.metadata.source_format = "metrohm_dropsens".to_string();
+
+    // Parse DropView 8400M metadata preamble (Scan rate, E begin, E end, Technique)
+    let re_sr = Regex::new(r"(?i)Scan\s*rate\s*[:=]\s*([-+]?\d+(?:[.,]\d+)?)\s*(m?V/s)").unwrap();
+    if let Some(cap) = re_sr.captures(&text) {
+        if let Ok(v) = cap[1].replace(',', ".").parse::<f64>() {
+            let is_mv = cap[2].to_lowercase().starts_with("mv");
+            ds.metadata.scan_rate_v_s = Some(if is_mv { v * 1e-3 } else { v });
+            ds.metadata
+                .param_sources
+                .insert("scan_rate_v_s".to_string(), crate::ir::ParamSource::NativeHeader);
+        }
+    }
+    let re_eb = Regex::new(r"(?i)E\s*(?:begin|start|min)\s*[:=]\s*([-+]?\d+(?:[.,]\d+)?)\s*(m?V)?").unwrap();
+    let re_ee = Regex::new(r"(?i)E\s*(?:end|vertex|max)\s*[:=]\s*([-+]?\d+(?:[.,]\d+)?)\s*(m?V)?").unwrap();
+    if let (Some(c1), Some(c2)) = (re_eb.captures(&text), re_ee.captures(&text)) {
+        if let (Ok(v1), Ok(v2)) = (
+            c1[1].replace(',', ".").parse::<f64>(),
+            c2[1].replace(',', ".").parse::<f64>(),
+        ) {
+            let s1 = if c1
+                .get(2)
+                .is_some_and(|m| m.as_str().to_lowercase() == "mv")
+            {
+                1e-3
+            } else {
+                1.0
+            };
+            let s2 = if c2
+                .get(2)
+                .is_some_and(|m| m.as_str().to_lowercase() == "mv")
+            {
+                1e-3
+            } else {
+                1.0
+            };
+            let a = v1 * s1;
+            let b = v2 * s2;
+            ds.metadata.potential_min_v = Some(a.min(b));
+            ds.metadata.potential_max_v = Some(a.max(b));
+            ds.metadata.param_sources.insert(
+                "potential_window".to_string(),
+                crate::ir::ParamSource::NativeHeader,
+            );
+        }
+    }
+    finalize_metrohm_dataset(&mut ds);
     Ok(ds)
 }

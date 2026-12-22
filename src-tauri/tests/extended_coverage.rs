@@ -62,9 +62,9 @@ fn cv_interactive_pickers_and_validity_guards() {
     // Dunn's method polarization guard triggers warning when peaks shift strongly
     let dunn = run_dunns_method(&curves, 100, 5).unwrap();
     assert!(
-        dunn.diagnostics
-            .iter()
-            .any(|d| d.code == "DUNN_LOW_R2_POLARIZATION" || d.code == "DUNN_OVER_100_PCT"),
+        dunn.diagnostics.iter().any(|d| {
+            d.code == "diag.DUNN_LOW_R2_POLARIZATION" || d.code == "diag.DUNN_OVER_100_PCT"
+        }),
         "Expected Dunn polarization/over-100% guard diagnostic, got {:?}",
         dunn.diagnostics
     );
@@ -76,7 +76,7 @@ fn cv_interactive_pickers_and_validity_guards() {
     assert!(lav
         .diagnostics
         .iter()
-        .any(|d| d.code == "LAVIRON_DELTA_EP_BELOW_200MV"));
+        .any(|d| d.code == "diag.LAVIRON_DELTA_EP_BELOW_200MV"));
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn remaining_vendors_and_multitechnique_mps_pairing() {
     )
     .unwrap();
     let ds_nox = load_dataset(&nox, None).unwrap();
-    assert_eq!(ds_nox.metadata.instrument, "Metrohm Autolab");
+    assert_eq!(ds_nox.metadata.instrument, "Metrohm Autolab (NOVA)");
     assert_eq!(ds_nox.row_count(), 2);
 
     // Landt .txt

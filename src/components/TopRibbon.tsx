@@ -1,6 +1,7 @@
 import React from "react";
 import {
   Contrast,
+  Cpu,
   Download,
   FileUp,
   FlaskConical,
@@ -20,6 +21,8 @@ interface TopRibbonProps {
   onLoadDemo: () => void;
   onOpenExport: () => void;
   onOpenThemeStudio: () => void;
+  onOpenInstrument?: () => void;
+  liveInstrumentActive?: boolean;
   leftOpen: boolean;
   rightOpen: boolean;
   onToggleLeft: () => void;
@@ -33,6 +36,8 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
   onLoadDemo,
   onOpenExport,
   onOpenThemeStudio,
+  onOpenInstrument,
+  liveInstrumentActive = false,
   leftOpen,
   rightOpen,
   onToggleLeft,
@@ -97,6 +102,20 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
           <Sparkles size={14} />
           <span className="hidden lg:inline">{t("ribbon.demo")}</span>
         </button>
+        {onOpenInstrument && (
+          <button
+            type="button"
+            onClick={onOpenInstrument}
+            className="ec-btn relative"
+            title={t("inst.modalTitle")}
+          >
+            <Cpu size={14} />
+            <span className="hidden lg:inline">{t("ribbon.instrument")}</span>
+            {liveInstrumentActive && (
+              <span className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            )}
+          </button>
+        )}
         <button
           type="button"
           onClick={onOpenExport}

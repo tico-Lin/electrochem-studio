@@ -9,9 +9,19 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
+use crate::analysis::Diagnostic;
 use crate::error::Result;
 pub use downsample::{downsample_lttb_minmax, downsample_minmax_envelope_parallel, DownsampledSeries};
 pub use units::DisplayUnitPrefs;
+
+/// Provenance source for each physical experimental parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParamSource {
+    NativeHeader,
+    CompanionMps,
+    SignalInferred,
+    UserOverride,
+}
 
 /// Canonical electrochemistry technique identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -151,6 +161,18 @@ pub struct PhysicalMetadata {
     pub applied_current_a: Option<f64>,
     pub uncompensated_r_ohm: Option<f64>,
     pub temperature_k: Option<f64>,
+    #[serde(default)]
+    pub potential_min_v: Option<f64>,
+    #[serde(default)]
+    pub potential_max_v: Option<f64>,
+    #[serde(default)]
+    pub eis_freq_min_hz: Option<f64>,
+    #[serde(default)]
+    pub eis_freq_max_hz: Option<f64>,
+    #[serde(default)]
+    pub eis_amplitude_v: Option<f64>,
+    #[serde(default)]
+    pub param_sources: BTreeMap<String, ParamSource>,
     pub technique: Technique,
     pub instrument: String,
     pub source_format: String,
@@ -173,6 +195,12 @@ impl Default for PhysicalMetadata {
             applied_current_a: None,
             uncompensated_r_ohm: None,
             temperature_k: Some(298.15),
+            potential_min_v: None,
+            potential_max_v: None,
+            eis_freq_min_hz: None,
+            eis_freq_max_hz: None,
+            eis_amplitude_v: None,
+            param_sources: BTreeMap::new(),
             technique: Technique::Generic,
             instrument: "Unknown".to_string(),
             source_format: "unknown".to_string(),
@@ -223,6 +251,10 @@ pub struct ElectrochemDataset {
 
     /// Diagnostic warnings collected during ingest
     pub warnings: Vec<String>,
+
+    /// Structured multilingual diagnostics emitted during ingest / parameter inference
+    #[serde(default)]
+    pub ingest_diagnostics: Vec<Diagnostic>,
 }
 
 /// Compact summary returned to the UI so multi-million-row arrays never flood IPC JSON.
@@ -242,6 +274,8 @@ pub struct DatasetSummary {
     pub metadata: PhysicalMetadata,
     pub display_units: DisplayUnitPrefs,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub ingest_diagnostics: Vec<Diagnostic>,
 }
 
 impl ElectrochemDataset {
@@ -267,6 +301,7 @@ impl ElectrochemDataset {
             metadata: PhysicalMetadata::default(),
             display_units: DisplayUnitPrefs::default(),
             warnings: Vec::new(),
+            ingest_diagnostics: Vec::new(),
         }
     }
 
@@ -544,6 +579,7 @@ impl ElectrochemDataset {
             metadata: self.metadata.clone(),
             display_units: self.display_units.clone(),
             warnings: self.warnings.clone(),
+            ingest_diagnostics: self.ingest_diagnostics.clone(),
         }
     }
 

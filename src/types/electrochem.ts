@@ -31,6 +31,12 @@ export interface SegmentIndex {
   step_id: number;
 }
 
+export type ParamSource =
+  | "NativeHeader"
+  | "CompanionMps"
+  | "SignalInferred"
+  | "UserOverride";
+
 export interface PhysicalMetadata {
   active_mass_g: number | null;
   electrode_area_cm2: number | null;
@@ -41,6 +47,12 @@ export interface PhysicalMetadata {
   applied_current_a: number | null;
   uncompensated_r_ohm: number | null;
   temperature_k: number | null;
+  potential_min_v?: number | null;
+  potential_max_v?: number | null;
+  eis_freq_min_hz?: number | null;
+  eis_freq_max_hz?: number | null;
+  eis_amplitude_v?: number | null;
+  param_sources?: Record<string, ParamSource>;
   technique: Technique;
   instrument: string;
   source_format: string;
@@ -75,6 +87,7 @@ export interface DatasetSummary {
   metadata: PhysicalMetadata;
   display_units: DisplayUnitPrefs;
   warnings: string[];
+  ingest_diagnostics?: Diagnostic[];
 }
 
 export interface DownsampledSeries {
@@ -89,6 +102,7 @@ export interface Diagnostic {
   code: string;
   severity: "Info" | "Warning" | "Error";
   message: string;
+  params?: Record<string, unknown>;
 }
 
 export interface CvPeak {
@@ -466,3 +480,92 @@ export type ExportFormat =
   | "FairYaml";
 
 export type PublicationPreset = "OriginClassic" | "NatureScience" | "Acs";
+
+export interface EisParamGuess {
+  name: string;
+  value: number;
+  unit: string;
+}
+
+export interface EisInitialGuessResult {
+  circuit: string;
+  rs_est_ohm: number;
+  rct_est_ohm: number;
+  apex_freq_hz: number;
+  parameters: EisParamGuess[];
+  values: number[];
+}
+
+export interface EisCircuitRecommendation {
+  circuit: string;
+  ast: import("../utils/circuitAst").CircuitNode;
+  reason_code: string;
+  semicircle_count: number;
+  has_diffusion_tail: boolean;
+  low_freq_slope: number;
+  initial_guess: EisInitialGuessResult;
+  diagnostics: Diagnostic[];
+}
+
+export interface CircuitAstPayload {
+  circuit: string;
+  ast: import("../utils/circuitAst").CircuitNode;
+  param_names: string[];
+  param_units: string[];
+}
+
+export interface WatchEvent {
+  path: string;
+  dataset_id: string;
+  dataset_name: string;
+  action: "created" | "updated" | "error";
+  error: string | null;
+  timestamp_iso8601: string;
+}
+
+export interface WatchFolderStatus {
+  supported: boolean;
+  active: boolean;
+  folder_path: string | null;
+  watched_files_count: number;
+  recent_events: WatchEvent[];
+}
+
+export type ConnectionMode = "AutolabSdk" | "MockSimulator";
+
+export interface InstrumentBridgeStatus {
+  platform: string;
+  sdk_supported_platform: boolean;
+  sdk_available: boolean;
+  detected_sdk_path: string | null;
+  usb_release_notice_required: boolean;
+  fallback_mode: string;
+}
+
+export interface LiveMeasurementConfig {
+  technique: "CV" | "EIS";
+  nox_procedure_path: string | null;
+  e_min_v: number;
+  e_max_v: number;
+  scan_rate_v_s: number;
+  cycles: number;
+  f_start_hz: number;
+  f_end_hz: number;
+  amplitude_mv: number;
+}
+
+export interface InstrumentSessionStatus {
+  connected: boolean;
+  running: boolean;
+  mode: ConnectionMode | null;
+  sdk_path: string | null;
+  active_dataset_id: string | null;
+  points_streamed: number;
+  progress_pct: number;
+  last_error: string | null;
+}
+
+export interface LiveStreamUpdate {
+  status: InstrumentSessionStatus;
+  dataset: DatasetSummary | null;
+}

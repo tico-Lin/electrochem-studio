@@ -1,6 +1,8 @@
 import type { TranslationDict } from "./en-US";
+import zhTWJson from "./zh-TW.json";
 
 export const zhTW: TranslationDict = {
+  ...zhTWJson,
   "app.title": "ElectroChem Studio",
   "app.subtitle": "通用高速計算電化學分析工作站",
   "ribbon.import": "匯入檔案",

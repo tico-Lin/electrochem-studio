@@ -204,6 +204,60 @@ impl DataReader for ChiReader {
     }
 }
 
+struct MetrohmIntelloReader;
+impl DataReader for MetrohmIntelloReader {
+    fn name(&self) -> &'static str {
+        "metrohm_intello"
+    }
+    fn can_read(&self, path: &Path, magic: &[u8]) -> bool {
+        let ext = ext_lower(path);
+        let head = String::from_utf8_lossy(magic).to_lowercase();
+        matches!(ext.as_str(), "csv" | "txt" | "tsv")
+            && (head.contains("intello")
+                || head.contains("vionic")
+                || (head.contains("metrohm") && (head.contains("we(1).") || head.contains("[v]"))))
+    }
+    fn read(&self, path: &Path) -> Result<ElectrochemDataset> {
+        vendors::read_metrohm_intello_file(path)
+    }
+}
+
+struct MetrohmDropSensReader;
+impl DataReader for MetrohmDropSensReader {
+    fn name(&self) -> &'static str {
+        "metrohm_dropsens"
+    }
+    fn can_read(&self, path: &Path, magic: &[u8]) -> bool {
+        let ext = ext_lower(path);
+        let head = String::from_utf8_lossy(magic).to_lowercase();
+        matches!(ext.as_str(), "txt" | "csv" | "tsv")
+            && (head.contains("dropview") || head.contains("dropsens") || head.contains("8400m"))
+    }
+    fn read(&self, path: &Path) -> Result<ElectrochemDataset> {
+        vendors::read_metrohm_dropsens(path)
+    }
+}
+
+struct MetrohmNovaTextReader;
+impl DataReader for MetrohmNovaTextReader {
+    fn name(&self) -> &'static str {
+        "metrohm_nova_text"
+    }
+    fn can_read(&self, path: &Path, magic: &[u8]) -> bool {
+        let ext = ext_lower(path);
+        let head = String::from_utf8_lossy(magic).to_lowercase();
+        matches!(ext.as_str(), "txt" | "csv" | "tsv")
+            && (head.contains("potential applied (v)")
+                || head.contains("we(1).current (a)")
+                || head.contains("we(1).potential (v)")
+                || (head.contains("frequency (hz)")
+                    && (head.contains("z' (") || head.contains("-z'' ("))))
+    }
+    fn read(&self, path: &Path) -> Result<ElectrochemDataset> {
+        vendors::read_metrohm_nova_text(path)
+    }
+}
+
 struct LandtReader;
 impl DataReader for LandtReader {
     fn name(&self) -> &'static str {
@@ -229,7 +283,9 @@ impl DataReader for GenericTextReader {
         matches!(ext_lower(path).as_str(), "txt" | "csv" | "tsv" | "dat" | "asc")
     }
     fn read(&self, path: &Path) -> Result<ElectrochemDataset> {
-        generic_text::read_delimited_text(path, None)
+        let mut ds = generic_text::read_delimited_text(path, None)?;
+        biologic::infer_missing_params_from_signals(&mut ds);
+        Ok(ds)
     }
 }
 
@@ -255,6 +311,9 @@ pub fn default_readers() -> Vec<Box<dyn DataReader>> {
         Box::new(NewareReader),
         Box::new(ArbinReader),
         Box::new(ChiReader),
+        Box::new(MetrohmIntelloReader),
+        Box::new(MetrohmDropSensReader),
+        Box::new(MetrohmNovaTextReader),
         Box::new(LandtReader),
         Box::new(GenericTextReader),
     ]
@@ -274,7 +333,7 @@ pub fn load_dataset(
     }
 
     let mut file = File::open(path)?;
-    let mut magic = [0u8; 512];
+    let mut magic = [0u8; 2048];
     let n = file.read(&mut magic)?;
     let head = &magic[..n];
 
@@ -284,7 +343,9 @@ pub fn load_dataset(
         {
             return scientific::read_hdf5_file(path, Some(profile));
         }
-        return generic_text::read_delimited_text(path, Some(profile));
+        let mut ds = generic_text::read_delimited_text(path, Some(profile))?;
+        biologic::infer_missing_params_from_signals(&mut ds);
+        return Ok(ds);
     }
 
     for reader in default_readers() {
@@ -295,5 +356,9 @@ pub fn load_dataset(
 
     // Final fallback: attempt generic text parsing
     generic_text::read_delimited_text(path, None)
+        .map(|mut ds| {
+            biologic::infer_missing_params_from_signals(&mut ds);
+            ds
+        })
         .map_err(|_| ElectrochemError::UnsupportedFormat(path.display().to_string()))
 }
