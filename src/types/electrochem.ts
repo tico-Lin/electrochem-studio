@@ -314,12 +314,28 @@ export interface GcdCycleIrProfile {
   voltage_v: number[];
 }
 
+export interface RateCapabilityStep {
+  step_index: number;
+  start_cycle: number;
+  end_cycle: number;
+  cycle_count: number;
+  mean_current_a: number;
+  rate_a_g: number;
+  rate_ma_cm2: number;
+  mean_c_linear_f_g: number;
+  mean_c_iec_f_g: number;
+  mean_q_discharge_mah_g: number;
+  mean_ce_pct: number;
+  recovery_pct: number | null;
+}
+
 export interface GcdAnalysisResult {
   segmentation_method: string;
   retention_base_mode: RetentionBaseMode;
   retention_base_cycle: number;
   retention_base_q_mah_g: number;
   cycles: GcdCycleMetrics[];
+  rate_steps?: RateCapabilityStep[];
   dqdv_curves: DqDvCurve[];
   plateau_curves: GcdPlateauCurve[];
   diagnostics: Diagnostic[];
@@ -582,4 +598,65 @@ export interface InstrumentSessionStatus {
 export interface LiveStreamUpdate {
   status: InstrumentSessionStatus;
   dataset: DatasetSummary | null;
+}
+
+export type WysiwygFormat = "svg" | "png600" | "pdf";
+
+export interface BatchExportFailure {
+  dataset_id: string;
+  dataset_name: string;
+  target_path: string;
+  error: string;
+}
+
+export interface BatchExportReport {
+  output_dir: string;
+  total: number;
+  succeeded: number;
+  failed: number;
+  exported_paths: string[];
+  failures: BatchExportFailure[];
+}
+
+export interface ProjectDatasetEntry {
+  dataset_id: string;
+  name: string;
+  source_path: string | null;
+  source_sha256: string | null;
+  metadata: PhysicalMetadata;
+  active_cycle?: number | "all" | null;
+  selected: boolean;
+}
+
+export interface ProjectFile {
+  schema_version: string;
+  saved_at_iso8601: string;
+  active_dataset_id: string | null;
+  active_module: string | null;
+  active_sub_tab: string | null;
+  datasets: ProjectDatasetEntry[];
+  active_cycle_by_dataset: Record<string, number | "all">;
+  cv_peaks: CvPeak[];
+  cv_custom_groups: string[];
+  eis_circuit_expr: string | null;
+  eis_initial_guess: number[] | null;
+  display_units: DisplayUnitPrefs | null;
+}
+
+export interface MissingProjectFile {
+  dataset_id: string;
+  name: string;
+  original_path: string;
+  source_sha256: string | null;
+  metadata: PhysicalMetadata;
+  active_cycle?: number | "all" | null;
+  selected: boolean;
+  reason: string;
+}
+
+export interface ProjectLoadResult {
+  project: ProjectFile;
+  loaded_datasets: DatasetSummary[];
+  missing_files: MissingProjectFile[];
+  hash_mismatches: string[];
 }

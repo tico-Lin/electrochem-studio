@@ -5,10 +5,12 @@ import {
   Download,
   FileUp,
   FlaskConical,
+  FolderOpen,
   Globe,
   Palette,
   PanelLeft,
   PanelRight,
+  Save,
   Sliders,
   Sparkles,
 } from "lucide-react";
@@ -17,6 +19,8 @@ import { useTheme, type ThemeMode } from "../theme";
 
 interface TopRibbonProps {
   onImport: () => void;
+  onOpenProject?: () => void;
+  onSaveProject?: () => void;
   onOpenWizard: () => void;
   onLoadDemo: () => void;
   onOpenExport: () => void;
@@ -32,6 +36,8 @@ interface TopRibbonProps {
 
 export const TopRibbon: React.FC<TopRibbonProps> = ({
   onImport,
+  onOpenProject,
+  onSaveProject,
   onOpenWizard,
   onLoadDemo,
   onOpenExport,
@@ -90,10 +96,40 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
 
       {/* Center: Primary Actions */}
       <div className="flex items-center gap-1.5 overflow-x-auto">
-        <button type="button" onClick={onImport} className="ec-btn ec-btn-primary">
+        <button
+          type="button"
+          onClick={onImport}
+          className="ec-btn ec-btn-primary"
+          title={`${t("ribbon.import")} (Ctrl/Cmd+O)`}
+        >
           <FileUp size={14} />
           <span className="hidden sm:inline">{t("ribbon.import")}</span>
         </button>
+        {onOpenProject && (
+          <button
+            type="button"
+            data-testid="ribbon-open-project-btn"
+            onClick={onOpenProject}
+            className="ec-btn"
+            title={t("ribbon.openProject")}
+          >
+            <FolderOpen size={14} />
+            <span className="hidden xl:inline">{t("ribbon.openProject")}</span>
+          </button>
+        )}
+        {onSaveProject && (
+          <button
+            type="button"
+            data-testid="ribbon-save-project-btn"
+            onClick={onSaveProject}
+            disabled={!hasActiveDataset}
+            className="ec-btn disabled:opacity-40"
+            title={`${t("ribbon.saveProject")} (Ctrl/Cmd+S)`}
+          >
+            <Save size={14} />
+            <span className="hidden xl:inline">{t("ribbon.saveProject")}</span>
+          </button>
+        )}
         <button type="button" onClick={onOpenWizard} className="ec-btn">
           <Sliders size={14} />
           <span className="hidden xl:inline">{t("ribbon.wizard")}</span>
@@ -121,6 +157,7 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
           onClick={onOpenExport}
           disabled={!hasActiveDataset}
           className="ec-btn disabled:opacity-40"
+          title={`${t("ribbon.export")} (Ctrl/Cmd+E)`}
         >
           <Download size={14} />
           <span className="hidden sm:inline">{t("ribbon.export")}</span>

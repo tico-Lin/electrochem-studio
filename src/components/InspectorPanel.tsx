@@ -289,6 +289,45 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 size={11}
               />
             </div>
+
+            {results.gcd.rate_steps && results.gcd.rate_steps.length >= 2 && (
+              <div
+                data-testid="inspector-rate-capability-table"
+                className="pt-1.5 mt-1.5 border-t space-y-1"
+                style={{ borderColor: "var(--ec-border)" }}
+              >
+                <div className="text-[10px] font-semibold">{t("gcd.rateSummaryTitle")}</div>
+                <table className="w-full text-[10px] font-mono">
+                  <thead>
+                    <tr style={{ color: "var(--ec-text-muted)" }}>
+                      <th className="text-left">A/g</th>
+                      <th className="text-left">#</th>
+                      <th className="text-right">Q</th>
+                      <th className="text-right">CE%</th>
+                      <th className="text-right">Rec%</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {results.gcd.rate_steps.map((s) => (
+                      <tr key={s.step_index}>
+                        <td>{s.rate_a_g.toFixed(2)}</td>
+                        <td>
+                          {s.start_cycle}-{s.end_cycle}
+                        </td>
+                        <td className="text-right">{s.mean_q_discharge_mah_g.toFixed(1)}</td>
+                        <td className="text-right">{s.mean_ce_pct.toFixed(1)}</td>
+                        <td
+                          className="text-right font-semibold"
+                          style={{ color: s.recovery_pct !== null ? "var(--ec-accent)" : undefined }}
+                        >
+                          {s.recovery_pct !== null ? `${s.recovery_pct.toFixed(1)}%` : "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
 

@@ -137,6 +137,25 @@ pub struct GcdCycleIrProfile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RateCapabilityStep {
+    /// 1-based sequential rate stage index
+    pub step_index: usize,
+    pub start_cycle: u32,
+    pub end_cycle: u32,
+    pub cycle_count: usize,
+    pub mean_current_a: f64,
+    pub rate_a_g: f64,
+    pub rate_ma_cm2: f64,
+    pub mean_c_linear_f_g: f64,
+    pub mean_c_iec_f_g: f64,
+    pub mean_q_discharge_mah_g: f64,
+    pub mean_ce_pct: f64,
+    /// When a later stage returns within ±10% of step 1's current density,
+    /// recovery % = (mean_q_discharge / step1.mean_q_discharge) * 100.
+    pub recovery_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GcdAnalysisResult {
     pub segmentation_method: String,
     pub retention_base_mode: RetentionBaseMode,
@@ -145,6 +164,9 @@ pub struct GcdAnalysisResult {
     pub cycles: Vec<GcdCycleMetrics>,
     pub dqdv_curves: Vec<DqDvCurve>,
     pub plateau_curves: Vec<GcdPlateauCurve>,
+    /// Populated ONLY when >= 2 distinct current-density levels (>10% apart) are detected.
+    #[serde(default)]
+    pub rate_steps: Vec<RateCapabilityStep>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -325,16 +347,154 @@ pub fn analyze_gcd(dataset: &ElectrochemDataset, params: &GcdParams) -> Result<G
         }
     }
 
+    let rate_steps = compute_rate_capability_steps(&cycles, mass_g, area_cm2);
+
     Ok(GcdAnalysisResult {
         segmentation_method: seg_method.to_string(),
         retention_base_mode: params.retention_base_mode,
         retention_base_cycle,
         retention_base_q_mah_g,
         cycles,
+        rate_steps,
         dqdv_curves,
         plateau_curves,
         diagnostics,
     })
+}
+
+/// Automatically cluster consecutive GCD cycles by applied current density (±10% tolerance)
+/// whenever a file contains at least 2 distinct rate stages (e.g., 1 -> 2 -> 5 -> 10 -> 1 A/g).
+/// Returns an empty vector for single-rate cycling so the UI stays clutter-free.
+fn compute_rate_capability_steps(
+    cycles: &[GcdCycleMetrics],
+    mass_g: f64,
+    area_cm2: f64,
+) -> Vec<RateCapabilityStep> {
+    if cycles.len() < 2 {
+        return Vec::new();
+    }
+    let valid_rates: Vec<f64> = cycles
+        .iter()
+        .map(|c| c.applied_current_a.abs())
+        .filter(|&i| i.is_finite() && i > 0.0)
+        .collect();
+    if valid_rates.len() < 2 {
+        return Vec::new();
+    }
+
+    // Group consecutive cycles whose |I| stays within ±10% of the current group's anchor.
+    struct RawGroup<'a> {
+        anchor_i: f64,
+        members: Vec<&'a GcdCycleMetrics>,
+    }
+    let mut groups: Vec<RawGroup<'_>> = Vec::new();
+    for c in cycles {
+        let i_abs = c.applied_current_a.abs();
+        if !i_abs.is_finite() || i_abs <= 0.0 {
+            continue;
+        }
+        let fits_last = groups.last().is_some_and(|g| {
+            let denom = g.anchor_i.max(i_abs).max(1e-18);
+            (i_abs - g.anchor_i).abs() / denom <= 0.10
+        });
+        if fits_last {
+            if let Some(last) = groups.last_mut() {
+                last.members.push(c);
+            }
+        } else {
+            groups.push(RawGroup {
+                anchor_i: i_abs,
+                members: vec![c],
+            });
+        }
+    }
+
+    // Check if there are at least 2 genuinely distinct current levels across all groups (>10% apart).
+    let mut distinct_levels: Vec<f64> = Vec::new();
+    for g in &groups {
+        let mean_i = g.members.iter().map(|c| c.applied_current_a.abs()).sum::<f64>()
+            / g.members.len().max(1) as f64;
+        let already = distinct_levels.iter().any(|&lvl| {
+            let denom = lvl.max(mean_i).max(1e-18);
+            (mean_i - lvl).abs() / denom <= 0.10
+        });
+        if !already {
+            distinct_levels.push(mean_i);
+        }
+    }
+    if distinct_levels.len() < 2 {
+        return Vec::new();
+    }
+
+    let first_group = &groups[0];
+    let first_mean_i = first_group
+        .members
+        .iter()
+        .map(|c| c.applied_current_a.abs())
+        .sum::<f64>()
+        / first_group.members.len().max(1) as f64;
+    let first_mean_q = first_group
+        .members
+        .iter()
+        .map(|c| c.q_discharge_mah_g)
+        .sum::<f64>()
+        / first_group.members.len().max(1) as f64;
+    let first_mean_c = first_group
+        .members
+        .iter()
+        .map(|c| c.c_mass_iec_f_g)
+        .sum::<f64>()
+        / first_group.members.len().max(1) as f64;
+
+    groups
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, g)| {
+            let first_c = g.members.first()?;
+            let last_c = g.members.last()?;
+            let count = g.members.len();
+            let mean_i =
+                g.members.iter().map(|c| c.applied_current_a.abs()).sum::<f64>() / count as f64;
+            let mean_c_iec =
+                g.members.iter().map(|c| c.c_mass_iec_f_g).sum::<f64>() / count as f64;
+            let mean_c_lin =
+                g.members.iter().map(|c| c.c_mass_linear_f_g).sum::<f64>() / count as f64;
+            let mean_q =
+                g.members.iter().map(|c| c.q_discharge_mah_g).sum::<f64>() / count as f64;
+            let mean_ce =
+                g.members.iter().map(|c| c.coulombic_efficiency_pct).sum::<f64>() / count as f64;
+
+            // Compute recovery % when a later stage returns to the initial current density (±10%).
+            let denom = first_mean_i.max(mean_i).max(1e-18);
+            let is_return_to_initial = idx > 0 && (mean_i - first_mean_i).abs() / denom <= 0.10;
+            let recovery_pct = if is_return_to_initial {
+                if first_mean_q > 1e-12 {
+                    Some((mean_q / first_mean_q) * 100.0)
+                } else if first_mean_c > 1e-12 {
+                    Some((mean_c_iec / first_mean_c) * 100.0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            Some(RateCapabilityStep {
+                step_index: idx + 1,
+                start_cycle: first_c.cycle,
+                end_cycle: last_c.cycle,
+                cycle_count: count,
+                mean_current_a: mean_i,
+                rate_a_g: mean_i / mass_g.max(1e-12),
+                rate_ma_cm2: (mean_i * 1000.0) / area_cm2.max(1e-12),
+                mean_c_linear_f_g: mean_c_lin,
+                mean_c_iec_f_g: mean_c_iec,
+                mean_q_discharge_mah_g: mean_q,
+                mean_ce_pct: mean_ce,
+                recovery_pct,
+            })
+        })
+        .collect()
 }
 
 fn segment_gcd_cycles(
@@ -345,34 +505,45 @@ fn segment_gcd_cycles(
     dv_total: f64,
 ) -> (Vec<(usize, usize, usize)>, &'static str) {
     let n = t.len().min(v.len());
+    if n < 3 {
+        return (Vec::new(), "insufficient_points");
+    }
     let mut peaks = Vec::new();
     let mut valleys = Vec::new();
 
-    let current_valid = i_slice.is_some_and(|arr| {
-        let imax = arr.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let imin = arr.iter().copied().fold(f64::INFINITY, f64::min);
+    if let Some(i_arr) = i_slice.filter(|arr| {
+        let len = arr.len().min(n);
+        if len < 3 {
+            return false;
+        }
+        let imax = arr[..len].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let imin = arr[..len].iter().copied().fold(f64::INFINITY, f64::min);
         (imax - imin) > sys_i_a.abs() * 0.1 && imax > 0.0 && imin < 0.0
-    });
-
-    if current_valid {
-        let i_arr = i_slice.unwrap();
-        let max_abs_i = i_arr.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
-        let step_thresh = max_abs_i * 0.5;
-        let mut last_sign = i_arr[0].signum();
+    }) {
+        let len = n.min(i_arr.len());
+        let max_abs_i = i_arr[..len].iter().fold(0.0f64, |a, &x| a.max(x.abs()));
+        // Allow multi-rate tests spanning up to ~100x dynamic range (e.g., 0.1 A/g -> 10 A/g)
+        let noise_floor = max_abs_i * 0.005;
+        let mut last_sign = if i_arr[0].abs() > noise_floor {
+            i_arr[0].signum()
+        } else {
+            0.0
+        };
         let mut last_nonzero_idx = 0usize;
 
-        for k in 1..n {
-            let cur_sign = if i_arr[k].abs() > max_abs_i * 0.05 {
+        for k in 1..len {
+            let cur_sign = if i_arr[k].abs() > noise_floor {
                 i_arr[k].signum()
             } else {
                 0.0
             };
             if cur_sign != 0.0 && last_sign != 0.0 && cur_sign != last_sign {
                 let jump = (i_arr[k] - i_arr[last_nonzero_idx]).abs();
-                if jump > step_thresh {
+                let local_thresh = i_arr[k].abs().min(i_arr[last_nonzero_idx].abs()) * 1.2;
+                if jump > local_thresh.max(noise_floor * 2.0) {
                     // Transition from positive (charge) -> negative (discharge) occurs at peak_idx = k - 1
                     let win_s = last_nonzero_idx.saturating_sub(3);
-                    let win_e = (k + 3).min(n);
+                    let win_e = (k + 3).min(len);
                     if last_sign > 0.0 && cur_sign < 0.0 {
                         // Peak is the last point of charge before current reverses
                         let mut p = last_nonzero_idx;
@@ -404,7 +575,7 @@ fn segment_gcd_cycles(
             }
         }
 
-        if !peaks.is_empty() {
+        if let Some(&last_p) = peaks.last() {
             if valleys.is_empty() || peaks[0] < valleys[0] {
                 let first_v = (0..peaks[0])
                     .min_by(|&a, &b| v[a].total_cmp(&v[b]))
@@ -412,10 +583,9 @@ fn segment_gcd_cycles(
                 valleys.insert(0, first_v);
             }
             if valleys.len() <= peaks.len() {
-                let last_p = *peaks.last().unwrap();
-                let last_v = (last_p..n)
+                let last_v = (last_p..len)
                     .min_by(|&a, &b| v[a].total_cmp(&v[b]))
-                    .unwrap_or(n - 1);
+                    .unwrap_or(len - 1);
                 valleys.push(last_v);
             }
             let triples = build_valid_triples(t, v, i_slice, &peaks, &valleys, dv_total);
@@ -438,6 +608,9 @@ fn segment_gcd_cycles(
             fb_peaks.push(idx);
         }
     }
+    let Some(&last_fb_peak) = fb_peaks.last() else {
+        return (Vec::new(), "voltage_prominence_fallback");
+    };
     let mut fb_valleys = Vec::with_capacity(fb_peaks.len() + 1);
     let v0 = (0..fb_peaks[0].max(1))
         .min_by(|&a, &b| v[a].total_cmp(&v[b]))
@@ -449,7 +622,7 @@ fn segment_gcd_cycles(
             .unwrap_or(w[0]);
         fb_valleys.push(vm);
     }
-    let vlast = (*fb_peaks.last().unwrap()..n)
+    let vlast = (last_fb_peak..n)
         .min_by(|&a, &b| v[a].total_cmp(&v[b]))
         .unwrap_or(n - 1);
     fb_valleys.push(vlast);

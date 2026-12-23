@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type { CircuitNode } from "../utils/circuitAst";
 import type {
+  BatchExportReport,
   CircuitAstPayload,
   CircuitFitResult,
   ConnectionMode,
@@ -26,12 +27,16 @@ import type {
   LinKkResult,
   LiveMeasurementConfig,
   LsvTafelResult,
+  MissingProjectFile,
   PhysicalMetadata,
+  ProjectFile,
+  ProjectLoadResult,
   PublicationPreset,
   RetentionBaseMode,
   TextPreview,
   TrasattiResult,
   WatchFolderStatus,
+  WysiwygFormat,
 } from "../types/electrochem";
 
 export function isTauriRuntime(): boolean {
@@ -48,13 +53,51 @@ export async function pickFilesNative(): Promise<string[]> {
         extensions: [
           "mpr", "mps", "mpt", "mpl", "dta", "txt", "bin", "nox", "pssession",
           "idf", "ism", "z", "z60", "nda", "ndax", "res", "xlsx", "csv", "tsv",
-          "h5", "hdf5", "parquet", "nc",
+          "h5", "hdf5", "parquet", "nc", "ecproj",
         ],
       },
     ],
   });
   if (!selected) return [];
   return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function pickSingleDataFileNative(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    filters: [
+      {
+        name: "Electrochemistry Files",
+        extensions: [
+          "mpr", "mps", "mpt", "mpl", "dta", "txt", "bin", "nox", "pssession",
+          "idf", "ism", "z", "z60", "nda", "ndax", "res", "xlsx", "csv", "tsv",
+          "h5", "hdf5", "parquet", "nc",
+        ],
+      },
+    ],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected[0] ?? null : selected;
+}
+
+export async function pickProjectOpenNative(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "ElectroChem Studio Project", extensions: ["ecproj"] }],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected[0] ?? null : selected;
+}
+
+export async function pickProjectSaveNative(defaultName = "workspace.ecproj"): Promise<string | null> {
+  if (!isTauriRuntime()) return defaultName;
+  const chosen = await save({
+    defaultPath: defaultName,
+    filters: [{ name: "ElectroChem Studio Project", extensions: ["ecproj"] }],
+  });
+  return chosen ?? null;
 }
 
 export async function pickFolderNative(): Promise<string | null> {
@@ -367,6 +410,50 @@ export const backend = {
     }
   ): Promise<string> =>
     invoke("export_dataset_cmd", { datasetId, targetPath, options }),
+
+  exportBatch: (
+    datasetIds: string[],
+    outputDir: string,
+    options: {
+      format: ExportFormat;
+      delimiter: string | null;
+      precision: number;
+      x_col: string | null;
+      y_col: string | null;
+      title: string | null;
+      publication_preset: PublicationPreset;
+      analysis_module: string | null;
+      analysis_json: unknown | null;
+    }
+  ): Promise<BatchExportReport> =>
+    invoke("export_batch_cmd", { datasetIds, outputDir, options }),
+
+  saveWysiwygExport: (
+    targetPath: string,
+    format: WysiwygFormat,
+    svgMarkup: string | null,
+    pngBase64: string | null,
+    title: string | null
+  ): Promise<string> =>
+    invoke("save_wysiwyg_export_cmd", {
+      targetPath,
+      format,
+      svgMarkup,
+      pngBase64,
+      title,
+    }),
+
+  saveProject: (targetPath: string, project: ProjectFile): Promise<string> =>
+    invoke("save_project_cmd", { targetPath, project }),
+
+  loadProject: (path: string): Promise<ProjectLoadResult> =>
+    invoke("load_project_cmd", { path }),
+
+  relocateProjectFile: (
+    missing: MissingProjectFile,
+    newPath: string
+  ): Promise<DatasetSummary> =>
+    invoke("relocate_project_file_cmd", { missing, newPath }),
 
   // --- Watch Folder & Metrohm Autolab SDK / Mock Simulator ---
 

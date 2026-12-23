@@ -4,9 +4,12 @@ use serde_json::Value;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 use zip::ZipArchive;
 
-use crate::error::{ElectrochemError, Result};
+use crate::error::{
+    read_f32_le, read_f64_be, read_i32_le, read_i64_le, read_u32_le, ElectrochemError, Result,
+};
 use crate::ingest::generic_text::{decode_text_auto, map_columns_into_dataset};
 use crate::ir::{sha256_file, ElectrochemDataset, SegmentIndex, SegmentPhase, Technique};
 
@@ -164,7 +167,11 @@ pub fn read_chi_file(path: &Path) -> Result<ElectrochemDataset> {
     let mut ds = init_dataset(path, "CH Instruments", "chi_txt")?;
     ds.metadata.technique = Technique::detect_from_text(&text[..text.len().min(1024)]);
 
-    let re_sr = Regex::new(r"(?i)Scan\s*Rate\s*\(V/s\)\s*=\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)").unwrap();
+    static RE_CHI_SR: OnceLock<Regex> = OnceLock::new();
+    let re_sr = RE_CHI_SR.get_or_init(|| {
+        Regex::new(r"(?i)Scan\s*Rate\s*\(V/s\)\s*=\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)")
+            .expect("static regex: RE_CHI_SR")
+    });
     if let Some(cap) = re_sr.captures(&text) {
         if let Ok(sr) = cap[1].parse::<f64>() {
             ds.metadata.scan_rate_v_s = Some(sr);
@@ -245,8 +252,14 @@ fn read_chi_bin(path: &Path, raw: &[u8]) -> Result<ElectrochemDataset> {
     ds.e_we_v.reserve(n_pairs);
     ds.current_a.reserve(n_pairs);
     for i in 0..n_pairs {
-        let v = f32::from_le_bytes(rem[i * 8..i * 8 + 4].try_into().unwrap()) as f64;
-        let curr = f32::from_le_bytes(rem[i * 8 + 4..i * 8 + 8].try_into().unwrap()) as f64;
+        let Some(v32) = read_f32_le(rem, i * 8) else {
+            break;
+        };
+        let Some(c32) = read_f32_le(rem, i * 8 + 4) else {
+            break;
+        };
+        let v = v32 as f64;
+        let curr = c32 as f64;
         if v.is_finite() && curr.is_finite() {
             ds.e_we_v.push(v);
             ds.current_a.push(curr);
@@ -789,17 +802,13 @@ pub fn read_zahner_ism(path: &Path) -> Result<ElectrochemDataset> {
                 let mut z_re = Vec::with_capacity(n_pts);
                 let mut z_im = Vec::with_capacity(n_pts);
                 for k in 0..n_pts {
-                    let f = f64::from_be_bytes(raw[6 + k * 8..14 + k * 8].try_into().unwrap());
-                    let mag = f64::from_be_bytes(
-                        raw[6 + n_pts * 8 + k * 8..14 + n_pts * 8 + k * 8]
-                            .try_into()
-                            .unwrap(),
-                    );
-                    let phase = f64::from_be_bytes(
-                        raw[6 + 2 * n_pts * 8 + k * 8..14 + 2 * n_pts * 8 + k * 8]
-                            .try_into()
-                            .unwrap(),
-                    );
+                    let (Some(f), Some(mag), Some(phase)) = (
+                        read_f64_be(&raw, 6 + k * 8),
+                        read_f64_be(&raw, 6 + n_pts * 8 + k * 8),
+                        read_f64_be(&raw, 6 + 2 * n_pts * 8 + k * 8),
+                    ) else {
+                        break;
+                    };
                     freq.push(f);
                     z_re.push(mag * phase.cos());
                     z_im.push(mag * phase.sin());
@@ -908,10 +917,18 @@ fn parse_neware_binary_records(raw: &[u8], ds: &mut ElectrochemDataset) -> bool 
         if raw[pos] == 0x55 && raw[pos + 1] == 0x00 {
             let step_id = raw[pos + 2] as u32;
             let status = raw[pos + 3];
-            let t_ms = u32::from_le_bytes(raw[pos + 8..pos + 12].try_into().unwrap()) as f64;
-            let v_01mv = i32::from_le_bytes(raw[pos + 12..pos + 16].try_into().unwrap()) as f64;
-            let i_01ma = i32::from_le_bytes(raw[pos + 16..pos + 20].try_into().unwrap()) as f64;
-            let q_mah = i64::from_le_bytes(raw[pos + 24..pos + 32].try_into().unwrap()) as f64 * 1e-6;
+            let (Some(t_raw), Some(v_raw), Some(i_raw), Some(q_raw)) = (
+                read_u32_le(raw, pos + 8),
+                read_i32_le(raw, pos + 12),
+                read_i32_le(raw, pos + 16),
+                read_i64_le(raw, pos + 24),
+            ) else {
+                break;
+            };
+            let t_ms = t_raw as f64;
+            let v_01mv = v_raw as f64;
+            let i_01ma = i_raw as f64;
+            let q_mah = q_raw as f64 * 1e-6;
             let idx = time_s.len();
             if step_id != last_step {
                 if idx > seg_start {
@@ -1172,7 +1189,11 @@ pub fn read_metrohm_dropsens(path: &Path) -> Result<ElectrochemDataset> {
     ds.metadata.source_format = "metrohm_dropsens".to_string();
 
     // Parse DropView 8400M metadata preamble (Scan rate, E begin, E end, Technique)
-    let re_sr = Regex::new(r"(?i)Scan\s*rate\s*[:=]\s*([-+]?\d+(?:[.,]\d+)?)\s*(m?V/s)").unwrap();
+    static RE_DS_SR: OnceLock<Regex> = OnceLock::new();
+    let re_sr = RE_DS_SR.get_or_init(|| {
+        Regex::new(r"(?i)Scan\s*rate\s*[:=]\s*([-+]?\d+(?:[.,]\d+)?)\s*(m?V/s)")
+            .expect("static regex: RE_DS_SR")
+    });
     if let Some(cap) = re_sr.captures(&text) {
         if let Ok(v) = cap[1].replace(',', ".").parse::<f64>() {
             let is_mv = cap[2].to_lowercase().starts_with("mv");
@@ -1182,8 +1203,16 @@ pub fn read_metrohm_dropsens(path: &Path) -> Result<ElectrochemDataset> {
                 .insert("scan_rate_v_s".to_string(), crate::ir::ParamSource::NativeHeader);
         }
     }
-    let re_eb = Regex::new(r"(?i)E\s*(?:begin|start|min)\s*[:=]\s*([-+]?\d+(?:[.,]\d+)?)\s*(m?V)?").unwrap();
-    let re_ee = Regex::new(r"(?i)E\s*(?:end|vertex|max)\s*[:=]\s*([-+]?\d+(?:[.,]\d+)?)\s*(m?V)?").unwrap();
+    static RE_DS_EB: OnceLock<Regex> = OnceLock::new();
+    static RE_DS_EE: OnceLock<Regex> = OnceLock::new();
+    let re_eb = RE_DS_EB.get_or_init(|| {
+        Regex::new(r"(?i)E\s*(?:begin|start|min)\s*[:=]\s*([-+]?\d+(?:[.,]\d+)?)\s*(m?V)?")
+            .expect("static regex: RE_DS_EB")
+    });
+    let re_ee = RE_DS_EE.get_or_init(|| {
+        Regex::new(r"(?i)E\s*(?:end|vertex|max)\s*[:=]\s*([-+]?\d+(?:[.,]\d+)?)\s*(m?V)?")
+            .expect("static regex: RE_DS_EE")
+    });
     if let (Some(c1), Some(c2)) = (re_eb.captures(&text), re_ee.captures(&text)) {
         if let (Ok(v1), Ok(v2)) = (
             c1[1].replace(',', ".").parse::<f64>(),

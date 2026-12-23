@@ -1,6 +1,14 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { SlidersHorizontal, Sparkles, UploadCloud } from "lucide-react";
+import {
+  AlertTriangle,
+  FolderSearch,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  UploadCloud,
+} from "lucide-react";
 import { isTauriRuntime } from "./api/bridge";
 import { TopRibbon } from "./components/TopRibbon";
 import { ProjectExplorer } from "./components/ProjectExplorer";
@@ -16,11 +24,12 @@ import { useInstrumentSession } from "./hooks/useInstrumentSession";
 import {
   EMPTY_RESULTS,
   mergeDefaultCycles,
+  shouldIgnoreGlobalShortcut,
   useWorkspaceController,
 } from "./hooks/useWorkspaceController";
 import { useI18n } from "./i18n";
 
-export { EMPTY_RESULTS, mergeDefaultCycles };
+export { EMPTY_RESULTS, mergeDefaultCycles, shouldIgnoreGlobalShortcut };
 
 type RightPanelTab = "analyze" | "inspect";
 
@@ -48,7 +57,7 @@ export const App: React.FC = () => {
     onStreamDataset: ws.handleStreamDataset,
   });
 
-  // Native Tauri v2 OS Drag-and-Drop listener
+  // Native Tauri v2 OS Drag-and-Drop listener (supports data files AND `.ecproj` project files)
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | null = null;
@@ -79,20 +88,36 @@ export const App: React.FC = () => {
     };
   }, [ws.loadFilePaths]);
 
-  // Keyboard shortcuts on Windows desktop (Ctrl+O Import, Ctrl+E Export)
+  // Global desktop keyboard shortcuts (auto-yield when an input/textarea/select has focus):
+  // Ctrl/Cmd+O Import | Ctrl/Cmd+S Save Project | Ctrl/Cmd+E Export | Ctrl/Cmd+Z Undo EIS circuit
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (shouldIgnoreGlobalShortcut(e.target)) return;
+      const key = e.key.toLowerCase();
+      if (key === "o") {
         e.preventDefault();
         void ws.handleImportFiles();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "e") {
+      } else if (key === "s") {
+        e.preventDefault();
+        void ws.handleSaveProject();
+      } else if (key === "e") {
         e.preventDefault();
         if (ws.activeDataset) setExportModalOpen(true);
+      } else if (key === "z" && !e.shiftKey && ws.analysisTab === "eis") {
+        e.preventDefault();
+        ws.triggerEisUndo();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [ws.handleImportFiles, ws.activeDataset]);
+  }, [
+    ws.handleImportFiles,
+    ws.handleSaveProject,
+    ws.activeDataset,
+    ws.analysisTab,
+    ws.triggerEisUndo,
+  ]);
 
   // HTML5 Drag-and-Drop Fallback for browser preview/testing
   const handleHtmlDragOver = (e: React.DragEvent<HTMLDivElement>) => {
@@ -146,6 +171,8 @@ export const App: React.FC = () => {
       {/* Zone 1: Compact Top Ribbon */}
       <TopRibbon
         onImport={() => void ws.handleImportFiles()}
+        onOpenProject={() => void ws.handleOpenProject()}
+        onSaveProject={() => void ws.handleSaveProject()}
         onOpenWizard={() => setWizardModalOpen(true)}
         onLoadDemo={() => void ws.handleLoadDemo()}
         onOpenExport={() => setExportModalOpen(true)}
@@ -158,6 +185,107 @@ export const App: React.FC = () => {
         onToggleRight={() => setRightOpen((v) => !v)}
         hasActiveDataset={ws.activeDataset !== null}
       />
+
+      {/* Startup Workspace Auto-Recovery Banner */}
+      {ws.pendingRecovery && ws.datasets.length === 0 && (
+        <div
+          data-testid="autosave-recovery-banner"
+          className="px-3 py-1.5 text-xs flex flex-wrap items-center justify-between gap-2 border-b shrink-0 ec-panel-elevated"
+          style={{ borderColor: "var(--ec-border)" }}
+        >
+          <div className="flex items-center gap-2">
+            <RotateCcw size={13} style={{ color: "var(--ec-accent)" }} />
+            <span>
+              {t("project.recoveryPrompt")} ({ws.pendingRecovery.project.datasets.length})
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="autosave-restore-btn"
+              onClick={() => void ws.handleRestoreAutosave()}
+              className="ec-btn ec-btn-primary !py-0.5 !px-2 !text-[11px]"
+            >
+              {t("project.recoveryRestore")}
+            </button>
+            <button
+              type="button"
+              data-testid="autosave-reset-btn"
+              onClick={() => void ws.handleClearAndResetWorkspace()}
+              className="ec-btn !py-0.5 !px-2 !text-[11px]"
+            >
+              <Trash2 size={11} />
+              {t("project.recoveryReset")}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Missing Project Files Relocation Banner (non-blocking graceful degradation) */}
+      {ws.missingProjectFiles.length > 0 && (
+        <div
+          data-testid="missing-project-files-banner"
+          className="px-3 py-2 text-xs border-b shrink-0 space-y-1.5"
+          style={{
+            backgroundColor: "rgba(245, 158, 11, 0.12)",
+            borderColor: "var(--ec-border)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-semibold text-amber-400">
+              <AlertTriangle size={14} />
+              <span>
+                {t("project.missingBannerTitle")} ({ws.missingProjectFiles.length})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={ws.dismissMissingFiles}
+              className="ec-btn !py-0.5 !px-2 !text-[10px]"
+            >
+              {t("project.missingDismiss")}
+            </button>
+          </div>
+          <div className="space-y-1">
+            {ws.missingProjectFiles.map((mf) => (
+              <div
+                key={mf.dataset_id}
+                className="flex items-center justify-between gap-2 text-[11px] font-mono"
+              >
+                <span className="truncate">
+                  <strong>{mf.name}</strong>
+                  {mf.original_path ? ` — ${mf.original_path}` : ""}
+                </span>
+                <button
+                  type="button"
+                  data-testid={`relocate-file-${mf.dataset_id}`}
+                  onClick={() => void ws.handleRelocateMissingFile(mf)}
+                  className="ec-btn !py-0.5 !px-2 !text-[10px] shrink-0"
+                >
+                  <FolderSearch size={11} />
+                  {t("project.missingRelocate")}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {ws.projectStatusMessage && !ws.errorBanner && (
+        <div
+          className="px-3 py-1 text-[11px] flex items-center justify-between border-b shrink-0 ec-panel-elevated"
+          style={{ borderColor: "var(--ec-border)", color: "var(--ec-accent)" }}
+        >
+          <span className="truncate font-mono">{ws.projectStatusMessage}</span>
+          <button
+            type="button"
+            onClick={() => ws.setProjectStatusMessage(null)}
+            className="underline ml-2 cursor-pointer"
+          >
+            {t("common.close")}
+          </button>
+        </div>
+      )}
 
       {ws.errorBanner && (
         <div
@@ -246,6 +374,7 @@ export const App: React.FC = () => {
             onPickLine={ws.handlePickLine}
             onPickBox={ws.handlePickBox}
             onOpenExport={() => setExportModalOpen(true)}
+            onExportWysiwyg={ws.handleWysiwygExport}
           />
         </section>
 
@@ -317,6 +446,7 @@ export const App: React.FC = () => {
                 busy={ws.busy}
                 results={ws.results}
                 recomputeSignal={ws.recomputeSignal}
+                eisUndoSignal={ws.eisUndoSignal}
                 eisCircuitExpr={ws.activeEisCircuit}
                 onChangeEisCircuitExpr={ws.handleChangeEisCircuitExpr}
                 eisRecommendation={ws.activeEisRec}
@@ -360,8 +490,11 @@ export const App: React.FC = () => {
       <ExportModal
         open={exportModalOpen}
         datasetName={ws.activeDataset?.name ?? "electrochem_dataset"}
+        selectedDatasetIds={ws.selectedIds}
         onClose={() => setExportModalOpen(false)}
         onExport={ws.handleExport}
+        onBatchExport={ws.handleBatchExport}
+        onWysiwygExport={ws.handleWysiwygExport}
       />
       <FormatWizardModal
         open={wizardModalOpen}

@@ -60,6 +60,7 @@ interface AnalysisWorkbenchProps {
   busy: boolean;
   results: AnalysisResultsBundle;
   recomputeSignal?: number;
+  eisUndoSignal?: number;
   eisCircuitExpr?: string;
   onChangeEisCircuitExpr?: (expr: string) => void;
   eisRecommendation?: EisCircuitRecommendation | null;
@@ -86,6 +87,7 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
   busy,
   results,
   recomputeSignal = 0,
+  eisUndoSignal = 0,
   eisCircuitExpr,
   onChangeEisCircuitExpr,
   eisRecommendation = null,
@@ -475,6 +477,7 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
             onChangeCircuit={setCircuitExpr}
             busy={busy}
             hasDataset={Boolean(activeDataset)}
+            undoTrigger={eisUndoSignal}
             recommendation={eisRecommendation}
             initialGuess={eisInitialGuess}
             onAutoRecommend={onEisRecommend}

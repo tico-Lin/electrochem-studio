@@ -70,8 +70,14 @@ pub fn run_lin_kk(
     pts.sort_by(|a, b| b.0.total_cmp(&a.0)); // high to low frequency
 
     let n_pts = pts.len();
-    let f_min = pts.last().unwrap().0;
-    let f_max = pts.first().unwrap().0;
+    let (Some(first_pt), Some(last_pt)) = (pts.first(), pts.last()) else {
+        return Err(ElectrochemError::Analysis {
+            module: "eis_linkk".to_string(),
+            message: "Insufficient finite positive frequency points for Lin-KK.".to_string(),
+        });
+    };
+    let f_min = last_pt.0;
+    let f_max = first_pt.0;
     let tau_min = 1.0 / (2.0 * PI * f_max);
     let tau_max = 1.0 / (2.0 * PI * f_min);
 
@@ -426,10 +432,11 @@ impl CircuitParser {
             nodes.push(self.parse_parallel_infix()?);
         }
         if nodes.len() == 1 {
-            Ok(nodes.pop().unwrap())
-        } else {
-            Ok(CircuitNode::Series(nodes))
+            if let Some(single) = nodes.pop() {
+                return Ok(single);
+            }
         }
+        Ok(CircuitNode::Series(nodes))
     }
 
     fn parse_parallel_infix(&mut self) -> Result<CircuitNode> {
@@ -439,10 +446,11 @@ impl CircuitParser {
             nodes.push(self.parse_primary()?);
         }
         if nodes.len() == 1 {
-            Ok(nodes.pop().unwrap())
-        } else {
-            Ok(CircuitNode::Parallel(nodes))
+            if let Some(single) = nodes.pop() {
+                return Ok(single);
+            }
         }
+        Ok(CircuitNode::Parallel(nodes))
     }
 
     fn parse_primary(&mut self) -> Result<CircuitNode> {
@@ -707,17 +715,45 @@ fn heuristic_initial_params(
     z_im: &[f64],
     seed_scale: f64,
 ) -> Vec<f64> {
-    let n = freq_hz.len();
+    let n = freq_hz.len().min(z_re.len()).min(z_im.len());
+    if n == 0 {
+        return circuit
+            .params
+            .iter()
+            .map(|pm| match pm.kind {
+                ElementKind::R => 10.0,
+                ElementKind::C => 1e-5,
+                ElementKind::L => 1e-6,
+                ElementKind::Q => {
+                    if pm.is_exponent {
+                        0.85
+                    } else {
+                        1e-5
+                    }
+                }
+                ElementKind::W => 10.0,
+                ElementKind::Wo | ElementKind::Ws => {
+                    if pm.name.ends_with("_tau") {
+                        1.0
+                    } else {
+                        10.0
+                    }
+                }
+            })
+            .collect();
+    }
     // Sort indices high -> low freq
     let mut idxs: Vec<usize> = (0..n).collect();
     idxs.sort_by(|&a, &b| freq_hz[b].total_cmp(&freq_hz[a]));
 
-    let r_hf = z_re[idxs[0]].max(0.1);
-    let r_lf = z_re[*idxs.last().unwrap()].max(r_hf + 1.0);
+    let first_idx = idxs[0];
+    let last_idx = idxs.last().copied().unwrap_or(first_idx);
+    let r_hf = z_re[first_idx].max(0.1);
+    let r_lf = z_re[last_idx].max(r_hf + 1.0);
     // Find semicircle apex (first local maximum of -Z'' from high frequency)
-    let mut apex_i = idxs[n / 3];
+    let mut apex_i = idxs[(n / 3).min(n - 1)];
     let mut apex_neg_im = 0.0f64;
-    for &idx in idxs.iter().take((n * 3 / 4).max(3)) {
+    for &idx in idxs.iter().take((n * 3 / 4).max(3).min(n)) {
         if -z_im[idx] > apex_neg_im {
             apex_neg_im = -z_im[idx];
             apex_i = idx;
@@ -726,8 +762,8 @@ fn heuristic_initial_params(
     let r_ct_est = (2.0 * apex_neg_im).clamp(1.0, (r_lf - r_hf).max(2.0)) * seed_scale;
     let w_apex = (2.0 * PI * freq_hz[apex_i]).max(1.0);
     let c_est = (1.0 / (r_ct_est * w_apex)).clamp(1e-9, 1e-1);
-    let w_min = (2.0 * PI * freq_hz[*idxs.last().unwrap()]).max(1e-4);
-    let sigma_est = ((-z_im[*idxs.last().unwrap()]).max(0.5) * w_min.sqrt() * 0.5 * seed_scale).max(0.5);
+    let w_min = (2.0 * PI * freq_hz[last_idx]).max(1e-4);
+    let sigma_est = ((-z_im[last_idx]).max(0.5) * w_min.sqrt() * 0.5 * seed_scale).max(0.5);
 
     let mut r_seen = 0usize;
     let mut q_seen = 0usize;
@@ -1091,8 +1127,15 @@ pub fn run_drt(
     let n_pts = pts.len();
     let m = n_tau.clamp(25, 160);
 
-    let f_min = pts.last().unwrap().0;
-    let f_max = pts.first().unwrap().0;
+    let (Some(first_pt), Some(last_pt)) = (pts.first(), pts.last()) else {
+        return Err(ElectrochemError::Analysis {
+            module: "eis_drt".to_string(),
+            message: "DRT requires at least 6 non-inductive (Im(Z) <= 0) EIS frequency points."
+                .to_string(),
+        });
+    };
+    let f_min = last_pt.0;
+    let f_max = first_pt.0;
     let ln_tau_min = (1.0 / (2.0 * PI * f_max)).ln() - 1.0;
     let ln_tau_max = (1.0 / (2.0 * PI * f_min)).ln() + 1.0;
     let d_ln_tau = (ln_tau_max - ln_tau_min) / (m - 1) as f64;

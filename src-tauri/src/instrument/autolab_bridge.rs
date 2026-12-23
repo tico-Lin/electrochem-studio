@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::analysis::eis::parse_circuit;
 use crate::ir::{DatasetSummary, ElectrochemDataset, ParamSource, Technique};
+use crate::error::lock_unpoisoned;
 use crate::WorkspaceState;
 
 const STREAM_FLUSH_BATCH_SIZE: usize = 50;
@@ -392,7 +393,7 @@ impl AutolabBridgeManager {
     }
 
     pub fn status(&self) -> InstrumentSessionStatus {
-        let g = self.inner.lock().unwrap();
+        let g = lock_unpoisoned(&self.inner);
         snapshot_status(&g)
     }
 
@@ -405,7 +406,7 @@ impl AutolabBridgeManager {
 
         match mode {
             ConnectionMode::MockSimulator => {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = lock_unpoisoned(&self.inner);
                 g.connected = true;
                 g.running = false;
                 g.mode = Some(ConnectionMode::MockSimulator);
@@ -431,7 +432,7 @@ impl AutolabBridgeManager {
                 {
                     verify_windows_sdk_dll(&ps_exe, &dll_path)?;
                 }
-                let mut g = self.inner.lock().unwrap();
+                let mut g = lock_unpoisoned(&self.inner);
                 g.connected = true;
                 g.running = false;
                 g.mode = Some(ConnectionMode::AutolabSdk);
@@ -447,7 +448,7 @@ impl AutolabBridgeManager {
 
     pub fn disconnect(&self) -> InstrumentSessionStatus {
         self.stop_measurement();
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_unpoisoned(&self.inner);
         g.connected = false;
         g.running = false;
         g.mode = None;
@@ -456,7 +457,7 @@ impl AutolabBridgeManager {
     }
 
     pub fn stop_measurement(&self) -> InstrumentSessionStatus {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = lock_unpoisoned(&self.inner);
         if let Some(flag) = g.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -475,7 +476,7 @@ impl AutolabBridgeManager {
     {
         self.stop_measurement();
         let (connected, mode, sdk_path, ps_exe) = {
-            let g = self.inner.lock().unwrap();
+            let g = lock_unpoisoned(&self.inner);
             (
                 g.connected,
                 g.mode,
@@ -497,7 +498,7 @@ impl AutolabBridgeManager {
             chrono::Utc::now().timestamp()
         );
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = lock_unpoisoned(&self.inner);
             g.running = true;
             g.points_streamed = 0;
             g.progress_pct = 0.0;
@@ -534,7 +535,7 @@ impl AutolabBridgeManager {
                 #[cfg(not(target_os = "windows"))]
                 {
                     let _ = (sdk_path, ps_exe, workspace, on_progress);
-                    let mut g = inner_ref.lock().unwrap();
+                    let mut g = lock_unpoisoned(&inner_ref);
                     g.running = false;
                     g.last_error = Some("instErr.SDK_WINDOWS_ONLY".to_string());
                 }
@@ -596,7 +597,7 @@ fn run_mock_stream<F>(
             .insert("eis_amplitude_v".to_string(), ParamSource::NativeHeader);
         workspace.upsert_by_id(ds);
 
-        let circuit = parse_circuit("R0-p(Q1,R1-W1)").unwrap();
+        let Ok(circuit) = parse_circuit("R0-p(Q1,R1-W1)") else { return; };
         let params = [9.2, 3.8e-5, 0.89, 46.0, 14.0];
         let total = 48usize;
         let log_hi = cfg.f_start_hz.max(1e-2).log10();
@@ -752,7 +753,7 @@ fn run_mock_stream<F>(
     }
 
     let final_st = {
-        let mut g = inner.lock().unwrap();
+        let mut g = lock_unpoisoned(&inner);
         g.running = false;
         g.stop_flag = None;
         snapshot_status(&g)
@@ -768,7 +769,7 @@ fn update_stream_progress(
     points: usize,
     pct: f64,
 ) -> InstrumentSessionStatus {
-    let mut g = inner.lock().unwrap();
+    let mut g = lock_unpoisoned(inner);
     g.points_streamed = points;
     g.progress_pct = pct.clamp(0.0, 100.0);
     snapshot_status(&g)
@@ -811,7 +812,7 @@ fn run_windows_sdk_worker<F>(
     let nox_raw = cfg.nox_procedure_path.clone().unwrap_or_default();
     if nox_raw.trim().is_empty() {
         let st = {
-            let mut g = inner.lock().unwrap();
+            let mut g = lock_unpoisoned(&inner);
             g.running = false;
             g.last_error = Some("instErr.MISSING_NOX_PROCEDURE".to_string());
             g.stop_flag = None;
@@ -838,7 +839,7 @@ fn run_windows_sdk_worker<F>(
 
     if resolved_hw_setup.is_empty() {
         let st = {
-            let mut g = inner.lock().unwrap();
+            let mut g = lock_unpoisoned(&inner);
             g.running = false;
             g.last_error = Some("instErr.MISSING_HARDWARE_SETUP".to_string());
             g.stop_flag = None;
@@ -909,7 +910,7 @@ try {{
         Ok(c) => c,
         Err(e) => {
             let st = {
-                let mut g = inner.lock().unwrap();
+                let mut g = lock_unpoisoned(&inner);
                 g.running = false;
                 g.last_error = Some(format!("instErr.WORKER_SPAWN_FAILED|{e}"));
                 g.stop_flag = None;
@@ -1033,7 +1034,7 @@ try {{
     let final_summary = workspace.finalize_live_dataset(&ds_id);
 
     let final_st = {
-        let mut g = inner.lock().unwrap();
+        let mut g = lock_unpoisoned(&inner);
         g.running = false;
         g.points_streamed = total_pts;
         g.progress_pct = if err_msg.is_none() { 100.0 } else { g.progress_pct };

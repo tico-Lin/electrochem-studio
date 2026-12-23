@@ -4,6 +4,7 @@ import type { ECharts, EChartsOption } from "echarts";
 import { LOCALES, useI18n } from "../i18n";
 import { useTheme } from "../theme";
 import type { ThemeTokens } from "../theme/presets";
+import { registerActiveChart, unregisterActiveChart } from "../utils/chartExport";
 
 export interface EqualAspectSpec {
   xValues: number[];
@@ -291,17 +292,26 @@ export const EChartCanvas: React.FC<EChartCanvasProps> = ({
 
     return () => {
       ro?.disconnect();
+      unregisterActiveChart(chartId, chart);
       chart.dispose();
       chartRef.current = null;
       if (instanceRef) instanceRef.current = null;
     };
-  }, [instanceRef]);
+  }, [chartId, instanceRef]);
 
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
     chart.setOption(finalOption, { notMerge: true, lazyUpdate: false });
-  }, [finalOption, resetKey]);
+    registerActiveChart({
+      chartId,
+      chart,
+      option: finalOption,
+      width: dims.width,
+      height: dims.height,
+      backgroundColor: tokens.plotBg,
+    });
+  }, [chartId, finalOption, resetKey, dims.width, dims.height, tokens.plotBg]);
 
   return (
     <div

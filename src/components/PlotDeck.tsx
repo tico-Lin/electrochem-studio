@@ -1,9 +1,11 @@
-import React from "react";
+import React, { useState } from "react";
+import { Camera } from "lucide-react";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
   DatasetSummary,
   DisplayUnitPrefs,
   EisBodeSpectrum,
+  WysiwygFormat,
 } from "../types/electrochem";
 import type { AnalysisResultsBundle, AnalysisTab } from "./AnalysisWorkbench";
 import { HelpTooltip } from "./HelpTooltip";
@@ -126,6 +128,7 @@ interface PlotDeckProps {
   onPickLine: (x1: number, y1: number, x2: number, y2: number, g: PeakGroupId) => void;
   onPickBox: (xmin: number, xmax: number, ymin: number, ymax: number, g: PeakGroupId) => void;
   onOpenExport: () => void;
+  onExportWysiwyg?: (fmt: WysiwygFormat) => Promise<string | null>;
 }
 
 export const PlotDeck: React.FC<PlotDeckProps> = ({
@@ -156,8 +159,10 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
   onPickLine,
   onPickBox,
   onOpenExport,
+  onExportWysiwyg,
 }) => {
   const { t } = useI18n();
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const subTabs = getSubTabsForModule(analysisTab, results);
   const resolvedTab = subTabs.some((st) => st.id === activeSubTab)
     ? activeSubTab
@@ -280,6 +285,13 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
     }
   };
 
+  const triggerWysiwyg = (fmt: WysiwygFormat) => {
+    setExportMenuOpen(false);
+    if (onExportWysiwyg) {
+      void onExportWysiwyg(fmt).catch(() => {});
+    }
+  };
+
   return (
     <div className="flex flex-col h-full w-full overflow-hidden">
       {/* Multi-View Plot Deck Sub-Tab Strip */}
@@ -314,16 +326,59 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
           );
         })}
 
-        {analysisTab === "eis" && (
-          <div className="ml-auto shrink-0 flex items-center">
+        <div className="ml-auto shrink-0 flex items-center gap-1.5">
+          {onExportWysiwyg && resolvedTab !== "table" && (
+            <div className="relative flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="deck-wysiwyg-trigger"
+                onClick={() => setExportMenuOpen((v) => !v)}
+                className="ec-btn !px-2 !py-1 !text-[11px]"
+                title={t("export.wysiwygTitle")}
+              >
+                <Camera size={12} />
+                <span className="hidden sm:inline">{t("deck.exportView")}</span>
+              </button>
+              {exportMenuOpen && (
+                <div
+                  data-testid="deck-wysiwyg-menu"
+                  className="flex items-center gap-1"
+                >
+                  <button
+                    type="button"
+                    onClick={() => triggerWysiwyg("svg")}
+                    className="ec-btn !px-2 !py-0.5 !text-[10px]"
+                  >
+                    SVG
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerWysiwyg("png600")}
+                    className="ec-btn !px-2 !py-0.5 !text-[10px]"
+                  >
+                    600 DPI PNG
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => triggerWysiwyg("pdf")}
+                    className="ec-btn !px-2 !py-0.5 !text-[10px]"
+                  >
+                    PDF
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {analysisTab === "eis" && (
             <HelpTooltip
               title={t("help.eis.nyquistBode.title")}
               definition={t("help.eis.nyquistBode.def")}
               physics={t("help.eis.nyquistBode.phys")}
               interpret={t("help.eis.nyquistBode.interp")}
             />
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {/* Active Sub-Tab Viewport */}

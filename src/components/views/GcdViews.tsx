@@ -189,6 +189,56 @@ export const GcdCyclingView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
       <div className="flex-1 min-h-0">
         <EChartCanvas chartId="gcd-cycling-chart" option={option} />
       </div>
+
+      {gcd.rate_steps && gcd.rate_steps.length >= 2 && (
+        <div
+          data-testid="gcd-rate-capability-table"
+          className="ec-panel border-t px-3 py-2 shrink-0 max-h-44 overflow-y-auto"
+          style={{ borderColor: "var(--ec-border)" }}
+        >
+          <div className="text-[11px] font-semibold mb-1.5 flex items-center justify-between">
+            <span>{t("gcd.rateSummaryTitle")}</span>
+            <span className="text-[10px] font-mono" style={{ color: "var(--ec-text-muted)" }}>
+              {gcd.rate_steps.length} {t("gcd.rateStep")}
+            </span>
+          </div>
+          <table className="w-full text-[11px] font-mono">
+            <thead>
+              <tr style={{ color: "var(--ec-text-muted)" }} className="border-b">
+                <th className="text-left py-1 pr-2">{t("gcd.rateStep")}</th>
+                <th className="text-left py-1 pr-2">{t("gcd.rateCycles")}</th>
+                <th className="text-right py-1 px-2">{t("gcd.rateCurrentAg")}</th>
+                <th className="text-right py-1 px-2">{t("gcd.rateCurrentArea")}</th>
+                <th className="text-right py-1 px-2">{t("gcd.rateMeanCap")}</th>
+                <th className="text-right py-1 px-2">{t("gcd.rateMeanQ")}</th>
+                <th className="text-right py-1 px-2">{t("gcd.rateMeanCe")}</th>
+                <th className="text-right py-1 pl-2">{t("gcd.rateRecovery")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {gcd.rate_steps.map((s) => (
+                <tr key={s.step_index} className="border-b border-white/5">
+                  <td className="py-1 pr-2">#{s.step_index}</td>
+                  <td className="py-1 pr-2">
+                    {s.start_cycle}–{s.end_cycle} ({s.cycle_count})
+                  </td>
+                  <td className="text-right py-1 px-2">{s.rate_a_g.toFixed(2)}</td>
+                  <td className="text-right py-1 px-2">{s.rate_ma_cm2.toFixed(2)}</td>
+                  <td className="text-right py-1 px-2">{s.mean_c_iec_f_g.toFixed(1)}</td>
+                  <td className="text-right py-1 px-2">{s.mean_q_discharge_mah_g.toFixed(2)}</td>
+                  <td className="text-right py-1 px-2">{s.mean_ce_pct.toFixed(1)}%</td>
+                  <td
+                    className="text-right py-1 pl-2 font-semibold"
+                    style={{ color: s.recovery_pct !== null ? "var(--ec-accent)" : "var(--ec-text-muted)" }}
+                  >
+                    {s.recovery_pct !== null ? `${s.recovery_pct.toFixed(1)}%` : "—"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 };

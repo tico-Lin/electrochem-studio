@@ -5,6 +5,7 @@ pub mod export;
 pub mod ingest;
 pub mod instrument;
 pub mod ir;
+pub mod project;
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -45,7 +46,9 @@ use crate::analysis::transient::{
     PittResult, TransientCaOcvResult,
 };
 #[cfg(feature = "gui")]
-use crate::export::{export_dataset, ExportOptions};
+use crate::export::wysiwyg::{save_wysiwyg_export, WysiwygFormat};
+#[cfg(feature = "gui")]
+use crate::export::{export_batch_datasets, export_dataset, BatchExportReport, ExportOptions};
 #[cfg(feature = "gui")]
 use crate::ingest::generic_text::{inspect_text_file, CustomImportProfile, TextPreview};
 #[cfg(feature = "gui")]
@@ -57,6 +60,11 @@ use crate::instrument::{
 };
 #[cfg(feature = "gui")]
 use crate::ir::{DownsampledSeries, PhysicalMetadata};
+#[cfg(feature = "gui")]
+use crate::project::{
+    load_project_file, relocate_project_dataset, save_project_file, MissingProjectFile,
+    ProjectFile, ProjectLoadResult,
+};
 
 /// In-memory workspace state shared across Tauri IPC commands, Watch Folder, and live streaming.
 #[derive(Default)]
@@ -66,7 +74,7 @@ pub struct WorkspaceState {
 
 impl WorkspaceState {
     pub fn insert(&self, mut ds: ElectrochemDataset) -> DatasetSummary {
-        let mut map = self.datasets.lock().unwrap();
+        let mut map = crate::error::lock_unpoisoned(&self.datasets);
         let base_id = ds.id.clone();
         let mut unique_id = base_id.clone();
         let mut suffix = 2usize;
@@ -82,7 +90,7 @@ impl WorkspaceState {
 
     /// Insert or replace an existing dataset in-place by its exact `id` (used for live streaming).
     pub fn upsert_by_id(&self, ds: ElectrochemDataset) -> DatasetSummary {
-        let mut map = self.datasets.lock().unwrap();
+        let mut map = crate::error::lock_unpoisoned(&self.datasets);
         let id = ds.id.clone();
         let summary = ds.summary();
         map.insert(id, ds);
@@ -92,7 +100,7 @@ impl WorkspaceState {
     /// Insert or update an existing dataset matching the same `source_path` (used by Watch Folder
     /// when EC-Lab / NOVA / INTELLO overwrites an exported file on disk).
     pub fn upsert_by_source_path(&self, mut ds: ElectrochemDataset) -> DatasetSummary {
-        let mut map = self.datasets.lock().unwrap();
+        let mut map = crate::error::lock_unpoisoned(&self.datasets);
         if let Some(ref sp) = ds.source_path {
             if let Some(existing_id) = map
                 .values()
@@ -127,7 +135,7 @@ impl WorkspaceState {
         e_we_v: &[f64],
         current_a: &[f64],
     ) -> Option<DatasetSummary> {
-        let mut map = self.datasets.lock().unwrap();
+        let mut map = crate::error::lock_unpoisoned(&self.datasets);
         let ds = map.get_mut(id)?;
         ds.time_s.extend_from_slice(time_s);
         ds.e_we_v.extend_from_slice(e_we_v);
@@ -146,7 +154,7 @@ impl WorkspaceState {
         z_re_ohm: &[f64],
         z_im_ohm: &[f64],
     ) -> Option<DatasetSummary> {
-        let mut map = self.datasets.lock().unwrap();
+        let mut map = crate::error::lock_unpoisoned(&self.datasets);
         let ds = map.get_mut(id)?;
         ds.time_s.extend_from_slice(time_s);
         ds.freq_hz
@@ -165,7 +173,7 @@ impl WorkspaceState {
 
     /// Finalize a live-streamed dataset in-place (rebuilds segments & infers any missing params).
     pub fn finalize_live_dataset(&self, id: &str) -> Option<DatasetSummary> {
-        let mut map = self.datasets.lock().unwrap();
+        let mut map = crate::error::lock_unpoisoned(&self.datasets);
         let ds = map.get_mut(id)?;
         if ds.row_count() == 0 {
             return None;
@@ -174,6 +182,12 @@ impl WorkspaceState {
         ds.ensure_segments();
         crate::ingest::biologic::infer_missing_params_from_signals(ds);
         Some(ds.summary())
+    }
+
+    /// Clear all loaded datasets from the live workspace (used before restoring a `.ecproj`).
+    pub fn clear_all(&self) {
+        let mut map = crate::error::lock_unpoisoned(&self.datasets);
+        map.clear();
     }
 }
 
@@ -339,26 +353,27 @@ pub fn build_demo_datasets() -> Vec<ElectrochemDataset> {
             .param_sources
             .insert("eis_amplitude_v".to_string(), ParamSource::NativeHeader);
 
-        let circuit = parse_circuit("R0-p(Q1,R1-W1)").unwrap();
-        let true_params = [8.5, 4.5e-5, 0.88, 42.0, 12.0]; // Rs=8.5, Q=45u, n=0.88, Rct=42, sigma=12
-        let n_f = 55usize;
-        let mut freq = Vec::with_capacity(n_f);
-        let mut zr = Vec::with_capacity(n_f);
-        let mut zi = Vec::with_capacity(n_f);
-        for k in 0..n_f {
-            let log_f = 5.0 - 7.0 * (k as f64 / (n_f - 1) as f64); // 100 kHz -> 0.01 Hz
-            let f = 10f64.powf(log_f);
-            let z = circuit.eval_impedance(2.0 * PI * f, &true_params);
-            ds.time_s.push(k as f64 * 0.5);
-            freq.push(f);
-            zr.push(z.re);
-            zi.push(z.im);
+        if let Ok(circuit) = parse_circuit("R0-p(Q1,R1-W1)") {
+            let true_params = [8.5, 4.5e-5, 0.88, 42.0, 12.0]; // Rs=8.5, Q=45u, n=0.88, Rct=42, sigma=12
+            let n_f = 55usize;
+            let mut freq = Vec::with_capacity(n_f);
+            let mut zr = Vec::with_capacity(n_f);
+            let mut zi = Vec::with_capacity(n_f);
+            for k in 0..n_f {
+                let log_f = 5.0 - 7.0 * (k as f64 / (n_f - 1) as f64); // 100 kHz -> 0.01 Hz
+                let f = 10f64.powf(log_f);
+                let z = circuit.eval_impedance(2.0 * PI * f, &true_params);
+                ds.time_s.push(k as f64 * 0.5);
+                freq.push(f);
+                zr.push(z.re);
+                zi.push(z.im);
+            }
+            ds.freq_hz = Some(freq);
+            ds.z_re_ohm = Some(zr);
+            ds.z_im_ohm = Some(zi);
+            ds.ensure_segments();
+            out.push(ds);
         }
-        ds.freq_hz = Some(freq);
-        ds.z_re_ohm = Some(zr);
-        ds.z_im_ohm = Some(zi);
-        ds.ensure_segments();
-        out.push(ds);
     }
 
     // 4. LSV OER Electrocatalysis curve (Tafel slope = 60 mV/dec, Rs = 5 Ohm)
@@ -485,13 +500,13 @@ mod tauri_commands {
 
     #[tauri::command]
     pub fn list_datasets_cmd(state: State<'_, Arc<WorkspaceState>>) -> Vec<DatasetSummary> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         map.values().map(ElectrochemDataset::summary).collect()
     }
 
     #[tauri::command]
     pub fn remove_dataset_cmd(id: String, state: State<'_, Arc<WorkspaceState>>) -> bool {
-        let mut map = state.datasets.lock().unwrap();
+        let mut map = crate::error::lock_unpoisoned(&state.datasets);
         map.remove(&id).is_some()
     }
 
@@ -501,7 +516,7 @@ mod tauri_commands {
         metadata: PhysicalMetadata,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<DatasetSummary, String> {
-        let mut map = state.datasets.lock().unwrap();
+        let mut map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get_mut(&id)
             .ok_or_else(|| format!("Dataset '{id}' not found"))?;
@@ -518,7 +533,7 @@ mod tauri_commands {
         target_points: Option<usize>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<DownsampledSeries, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&id)
             .ok_or_else(|| format!("Dataset '{id}' not found"))?;
@@ -532,7 +547,7 @@ mod tauri_commands {
         cycle_by_dataset: Option<&BTreeMap<String, u32>>,
         state: &WorkspaceState,
     ) -> Result<Vec<CvCurveInput>, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let mut curves = Vec::new();
         for id in ids {
             let ds = map
@@ -682,7 +697,7 @@ mod tauri_commands {
         params: GcdParams,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<GcdAnalysisResult, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -695,7 +710,7 @@ mod tauri_commands {
         cycle_metrics: GcdCycleMetrics,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<GcdCycleIrProfile, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -716,7 +731,7 @@ mod tauri_commands {
         dataset_id: String,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<EisBodeSpectrum, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -754,7 +769,7 @@ mod tauri_commands {
         lambda: f64,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<LinKkResult, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -771,7 +786,7 @@ mod tauri_commands {
         initial_guess: Option<Vec<f64>>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<CircuitFitResult, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -813,7 +828,7 @@ mod tauri_commands {
         dataset_id: String,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<EisCircuitRecommendation, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -829,7 +844,7 @@ mod tauri_commands {
         circuit_expr: String,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<EisInitialGuessResult, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -846,7 +861,7 @@ mod tauri_commands {
         lambda: f64,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<DrtResult, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -862,7 +877,7 @@ mod tauri_commands {
         params: MottSchottkyParams,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<MottSchottkyResult, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -876,7 +891,7 @@ mod tauri_commands {
         params: LsvTafelParams,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<LsvTafelResult, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -889,7 +904,7 @@ mod tauri_commands {
         params: GittParams,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<GittResult, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -902,7 +917,7 @@ mod tauri_commands {
         diffusion_length_cm: f64,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<PittResult, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -915,7 +930,7 @@ mod tauri_commands {
         params: CottrellParams,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<TransientCaOcvResult, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
@@ -929,12 +944,77 @@ mod tauri_commands {
         options: ExportOptions,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<String, String> {
-        let map = state.datasets.lock().unwrap();
+        let map = crate::error::lock_unpoisoned(&state.datasets);
         let ds = map
             .get(&dataset_id)
             .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
         export_dataset(ds, &PathBuf::from(&target_path), &options).map_err(String::from)?;
         Ok(target_path)
+    }
+
+    #[tauri::command]
+    pub fn export_batch_cmd(
+        dataset_ids: Vec<String>,
+        output_dir: String,
+        options: ExportOptions,
+        state: State<'_, Arc<WorkspaceState>>,
+    ) -> Result<BatchExportReport, String> {
+        let map = crate::error::lock_unpoisoned(&state.datasets);
+        let selected: Vec<&ElectrochemDataset> = dataset_ids
+            .iter()
+            .filter_map(|id| map.get(id))
+            .collect();
+        if selected.is_empty() {
+            return Err("No matching datasets found for batch export".to_string());
+        }
+        export_batch_datasets(&selected, &PathBuf::from(&output_dir), &options)
+            .map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn save_wysiwyg_export_cmd(
+        target_path: String,
+        format: WysiwygFormat,
+        svg_markup: Option<String>,
+        png_base64: Option<String>,
+        title: Option<String>,
+    ) -> Result<String, String> {
+        save_wysiwyg_export(
+            &PathBuf::from(&target_path),
+            format,
+            svg_markup.as_deref(),
+            png_base64.as_deref(),
+            title.as_deref(),
+        )
+        .map_err(String::from)
+    }
+
+    // --- Workspace Project File (.ecproj) Commands ---
+
+    #[tauri::command]
+    pub fn save_project_cmd(
+        target_path: String,
+        project: ProjectFile,
+    ) -> Result<String, String> {
+        save_project_file(&PathBuf::from(&target_path), &project).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn load_project_cmd(
+        path: String,
+        state: State<'_, Arc<WorkspaceState>>,
+    ) -> Result<ProjectLoadResult, String> {
+        load_project_file(&PathBuf::from(&path), &state).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn relocate_project_file_cmd(
+        missing: MissingProjectFile,
+        new_path: String,
+        state: State<'_, Arc<WorkspaceState>>,
+    ) -> Result<DatasetSummary, String> {
+        relocate_project_dataset(&missing, &PathBuf::from(&new_path), &state)
+            .map_err(String::from)
     }
 
     // --- Watch Folder & Metrohm Autolab SDK / Mock Simulator Commands ---
@@ -1056,6 +1136,11 @@ pub fn run() {
             tauri_commands::transient_pitt_cmd,
             tauri_commands::transient_ca_ocv_cmd,
             tauri_commands::export_dataset_cmd,
+            tauri_commands::export_batch_cmd,
+            tauri_commands::save_wysiwyg_export_cmd,
+            tauri_commands::save_project_cmd,
+            tauri_commands::load_project_cmd,
+            tauri_commands::relocate_project_file_cmd,
             tauri_commands::watch_folder_status_cmd,
             tauri_commands::watch_folder_start_cmd,
             tauri_commands::watch_folder_stop_cmd,

@@ -2,8 +2,11 @@ pub mod excel;
 pub mod publication;
 pub mod scientific;
 pub mod tabular;
+pub mod wysiwyg;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +37,30 @@ pub enum ExportFormat {
     HtmlReport,
     FairJson,
     FairYaml,
+}
+
+pub fn export_format_extension(format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Txt => "txt",
+        ExportFormat::Csv => "csv",
+        ExportFormat::Tsv | ExportFormat::OriginTsv => "tsv",
+        ExportFormat::OriginOpjuScript => "py",
+        ExportFormat::BioLogicMpt => "mpt",
+        ExportFormat::ZViewZ => "z",
+        ExportFormat::Hdf5Fair => "h5",
+        ExportFormat::Parquet => "parquet",
+        ExportFormat::NetCdf4 => "nc",
+        ExportFormat::MatlabV5 | ExportFormat::MatlabV73 => "mat",
+        ExportFormat::ExcelXlsx | ExportFormat::OriginXlsx => "xlsx",
+        ExportFormat::Svg => "svg",
+        ExportFormat::Pdf => "pdf",
+        ExportFormat::Eps => "eps",
+        ExportFormat::Png600 => "png",
+        ExportFormat::Tiff600 => "tiff",
+        ExportFormat::HtmlReport => "html",
+        ExportFormat::FairJson => "json",
+        ExportFormat::FairYaml => "yaml",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -74,6 +101,26 @@ impl Default for ExportOptions {
     }
 }
 
+/// Per-dataset failure entry reported by `export_batch_datasets`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchExportFailure {
+    pub dataset_id: String,
+    pub dataset_name: String,
+    pub target_path: String,
+    pub error: String,
+}
+
+/// Aggregated summary of a parallel multi-file batch export.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchExportReport {
+    pub output_dir: String,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub exported_paths: Vec<String>,
+    pub failures: Vec<BatchExportFailure>,
+}
+
 /// Atomic file write helper: writes via `<target>.tmp` and atomically renames into place,
 /// automatically cleaning up the temporary file if any error occurs.
 pub fn atomic_write<F>(target: &Path, write_fn: F) -> Result<()>
@@ -103,6 +150,91 @@ fn make_tmp_path(target: &Path) -> PathBuf {
     let mut os = target.as_os_str().to_os_string();
     os.push(".tmp");
     PathBuf::from(os)
+}
+
+fn sanitize_filename_stem(name: &str) -> String {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let cleaned: String = stem
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "dataset".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Parallel multi-file batch export using `rayon`.
+/// Deduplicates output filenames upfront so parallel tasks never race on the same path.
+pub fn export_batch_datasets(
+    datasets: &[&ElectrochemDataset],
+    output_dir: &Path,
+    options: &ExportOptions,
+) -> Result<BatchExportReport> {
+    fs::create_dir_all(output_dir)?;
+    let ext = export_format_extension(options.format);
+
+    let mut used_names: HashSet<String> = HashSet::with_capacity(datasets.len());
+    let jobs: Vec<(&ElectrochemDataset, PathBuf)> = datasets
+        .iter()
+        .map(|ds| {
+            let base = sanitize_filename_stem(&ds.name);
+            let mut candidate = format!("{base}.{ext}");
+            let mut suffix = 2usize;
+            while used_names.contains(&candidate.to_lowercase()) {
+                candidate = format!("{base}_{suffix}.{ext}");
+                suffix += 1;
+            }
+            used_names.insert(candidate.to_lowercase());
+            (*ds, output_dir.join(candidate))
+        })
+        .collect();
+
+    let outcomes: Vec<std::result::Result<String, BatchExportFailure>> = jobs
+        .par_iter()
+        .map(|(ds, target_path)| {
+            let mut per_opts = options.clone();
+            if per_opts.title.is_none() {
+                per_opts.title = Some(ds.name.clone());
+            }
+            match export_dataset(ds, target_path, &per_opts) {
+                Ok(()) => Ok(target_path.to_string_lossy().to_string()),
+                Err(e) => Err(BatchExportFailure {
+                    dataset_id: ds.id.clone(),
+                    dataset_name: ds.name.clone(),
+                    target_path: target_path.to_string_lossy().to_string(),
+                    error: e.to_string(),
+                }),
+            }
+        })
+        .collect();
+
+    let mut exported_paths = Vec::new();
+    let mut failures = Vec::new();
+    for item in outcomes {
+        match item {
+            Ok(p) => exported_paths.push(p),
+            Err(f) => failures.push(f),
+        }
+    }
+
+    Ok(BatchExportReport {
+        output_dir: output_dir.to_string_lossy().to_string(),
+        total: datasets.len(),
+        succeeded: exported_paths.len(),
+        failed: failures.len(),
+        exported_paths,
+        failures,
+    })
 }
 
 /// Unified single-dispatch export function across all 22 supported formats.

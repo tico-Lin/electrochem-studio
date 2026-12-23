@@ -9,6 +9,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::ingest::load_dataset;
 use crate::ir::DatasetSummary;
+use crate::error::lock_unpoisoned;
 use crate::WorkspaceState;
 
 const WATCHED_EXTENSIONS: &[&str] = &[
@@ -71,7 +72,7 @@ impl WatchFolderManager {
     }
 
     pub fn status(&self) -> WatchFolderStatus {
-        let guard = self.inner.lock().unwrap();
+        let guard = lock_unpoisoned(&self.inner);
         WatchFolderStatus {
             supported: Self::is_supported(),
             active: guard.active,
@@ -109,7 +110,7 @@ impl WatchFolderManager {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let initial_snapshot = scan_dir_fingerprints(&folder);
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = lock_unpoisoned(&self.inner);
             guard.active = true;
             guard.folder_path = Some(folder.clone());
             guard.watched_files_count = initial_snapshot.len();
@@ -137,7 +138,7 @@ impl WatchFolderManager {
                     }
                 }
                 {
-                    let mut guard = inner_ref.lock().unwrap();
+                    let mut guard = lock_unpoisoned(&inner_ref);
                     guard.watched_files_count = current.len();
                 }
 
@@ -184,7 +185,7 @@ impl WatchFolderManager {
     }
 
     pub fn stop(&self) -> WatchFolderStatus {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.inner);
         if let Some(flag) = guard.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -203,7 +204,7 @@ impl WatchFolderManager {
 }
 
 fn push_event(inner: &Arc<Mutex<WatchInner>>, ev: WatchEvent) {
-    let mut guard = inner.lock().unwrap();
+    let mut guard = lock_unpoisoned(inner);
     guard.recent_events.insert(0, ev);
     if guard.recent_events.len() > 50 {
         guard.recent_events.truncate(50);

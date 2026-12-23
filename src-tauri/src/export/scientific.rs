@@ -263,7 +263,7 @@ fn sanitize_matlab_ident(name: &str) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
         .collect();
-    if s.is_empty() || !s.chars().next().unwrap().is_ascii_alphabetic() {
+    if s.chars().next().is_none_or(|c| !c.is_ascii_alphabetic()) {
         s.insert_str(0, "var_");
     }
     s.truncate(63);

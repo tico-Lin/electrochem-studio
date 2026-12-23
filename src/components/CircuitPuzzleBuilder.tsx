@@ -46,6 +46,7 @@ interface CircuitPuzzleBuilderProps {
   onChangeCircuit: (nextExpr: string) => void;
   busy?: boolean;
   hasDataset?: boolean;
+  undoTrigger?: number;
   recommendation?: EisCircuitRecommendation | null;
   initialGuess?: EisInitialGuessResult | null;
   onAutoRecommend?: () => void;
@@ -173,6 +174,7 @@ export const CircuitPuzzleBuilder: React.FC<CircuitPuzzleBuilderProps> = ({
   onChangeCircuit,
   busy = false,
   hasDataset = false,
+  undoTrigger = 0,
   recommendation = null,
   initialGuess = null,
   onAutoRecommend,
@@ -262,6 +264,14 @@ export const CircuitPuzzleBuilder: React.FC<CircuitPuzzleBuilderProps> = ({
       return prev.slice(0, -1);
     });
   };
+
+  // Trigger Undo from global Ctrl/Cmd+Z shortcut when EIS tab is active
+  useEffect(() => {
+    if (undoTrigger > 0) {
+      handleUndo();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [undoTrigger]);
 
   const handleFormulaInput = (val: string) => {
     setFormulaText(val);

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::error::{ElectrochemError, Result};
 use crate::ir::units::{
@@ -203,7 +204,10 @@ fn detect_decimal(sample_lines: &[&str], delim: Delimiter) -> char {
     if delim == Delimiter::Comma {
         return '.';
     }
-    let re_eu = Regex::new(r"^[+-]?\d+,\d+(?:[eE][+-]?\d+)?$").unwrap();
+    static RE_EU: OnceLock<Regex> = OnceLock::new();
+    let re_eu = RE_EU.get_or_init(|| {
+        Regex::new(r"^[+-]?\d+,\d+(?:[eE][+-]?\d+)?$").expect("static regex: RE_EU")
+    });
     let mut eu_hits = 0usize;
     let mut dot_hits = 0usize;
     for line in sample_lines.iter().take(10) {
@@ -269,7 +273,10 @@ pub fn inspect_text_file(path: &Path) -> Result<TextPreview> {
 }
 
 fn detect_table_structure(lines: &[&str]) -> (usize, Delimiter, char, Vec<String>) {
-    let re_nb = Regex::new(r"(?i)Nb\s+header\s+lines\s*:\s*(\d+)").unwrap();
+    static RE_NB: OnceLock<Regex> = OnceLock::new();
+    let re_nb = RE_NB.get_or_init(|| {
+        Regex::new(r"(?i)Nb\s+header\s+lines\s*:\s*(\d+)").expect("static regex: RE_NB")
+    });
     for line in lines.iter().take(50) {
         if let Some(cap) = re_nb.captures(line) {
             if let Ok(nb) = cap[1].parse::<usize>() {
@@ -500,7 +507,11 @@ pub fn extract_header_metadata(header_text: &str, ds: &mut ElectrochemDataset) {
         ds.metadata.technique = detected_tech;
     }
 
-    let re_mass = Regex::new(r"(?i)(?:characteristic\s+mass|active\s+mass|mass)\s*[:=]\s*([\d.]+)\s*(m?g)").unwrap();
+    static RE_MASS: OnceLock<Regex> = OnceLock::new();
+    let re_mass = RE_MASS.get_or_init(|| {
+        Regex::new(r"(?i)(?:characteristic\s+mass|active\s+mass|mass)\s*[:=]\s*([\d.]+)\s*(m?g)")
+            .expect("static regex: RE_MASS")
+    });
     if let Some(cap) = re_mass.captures(header_text) {
         if let Ok(v) = cap[1].parse::<f64>() {
             let unit = cap[2].to_lowercase();
@@ -508,14 +519,22 @@ pub fn extract_header_metadata(header_text: &str, ds: &mut ElectrochemDataset) {
         }
     }
 
-    let re_area = Regex::new(r"(?i)(?:electrode\s+surface\s+area|area)\s*[:=]\s*([\d.]+)\s*cm").unwrap();
+    static RE_AREA: OnceLock<Regex> = OnceLock::new();
+    let re_area = RE_AREA.get_or_init(|| {
+        Regex::new(r"(?i)(?:electrode\s+surface\s+area|area)\s*[:=]\s*([\d.]+)\s*cm")
+            .expect("static regex: RE_AREA")
+    });
     if let Some(cap) = re_area.captures(header_text) {
         if let Ok(v) = cap[1].parse::<f64>() {
             ds.metadata.electrode_area_cm2 = Some(v);
         }
     }
 
-    let re_sr = Regex::new(r"(?i)(?:dE/dt|scan[\s_]*rate)\s*[:=\t ]+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*(m?V/s)?").unwrap();
+    static RE_SR: OnceLock<Regex> = OnceLock::new();
+    let re_sr = RE_SR.get_or_init(|| {
+        Regex::new(r"(?i)(?:dE/dt|scan[\s_]*rate)\s*[:=\t ]+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*(m?V/s)?")
+            .expect("static regex: RE_SR")
+    });
     for line in header_text.lines() {
         if line.to_lowercase().contains("unit") {
             continue;
@@ -534,7 +553,11 @@ pub fn extract_header_metadata(header_text: &str, ds: &mut ElectrochemDataset) {
         }
     }
 
-    let re_curr = Regex::new(r"(?i)(?:ctrl1_val|applied\s+current)\s*[:=\t ]+([-+]?\d+(?:\.\d+)?)\s*(m?A)?").unwrap();
+    static RE_CURR: OnceLock<Regex> = OnceLock::new();
+    let re_curr = RE_CURR.get_or_init(|| {
+        Regex::new(r"(?i)(?:ctrl1_val|applied\s+current)\s*[:=\t ]+([-+]?\d+(?:\.\d+)?)\s*(m?A)?")
+            .expect("static regex: RE_CURR")
+    });
     if let Some(cap) = re_curr.captures(header_text) {
         if let Ok(v) = cap[1].parse::<f64>() {
             let is_ma = cap

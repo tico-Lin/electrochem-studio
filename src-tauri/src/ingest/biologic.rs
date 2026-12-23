@@ -7,9 +7,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::analysis::Diagnostic;
-use crate::error::{ElectrochemError, Result};
+use crate::error::{
+    read_f32_le, read_f64_le, read_u32_le, read_u64_le, ElectrochemError, Result,
+};
 use crate::ir::downsample::DownsampledSeries;
 use crate::ir::{
     sha256_file, ElectrochemDataset, ParamSource, PhysicalMetadata, SegmentIndex, SegmentPhase,
@@ -262,19 +265,28 @@ pub fn scan_mpr_modules(bytes: &[u8]) -> Result<HashMap<String, MprModuleInfo>> 
         }
         let short_name = decode_latin1_trimmed(&bytes[pos + 6..pos + 16]);
         let long_name = decode_latin1_trimmed(&bytes[pos + 16..pos + 41]);
-        let marker = u32::from_le_bytes(bytes[pos + 41..pos + 45].try_into().unwrap());
-
-        let (mut length, version, date_str, hdr_len) = if marker == 0xFFFF_FFFF && pos + 65 <= file_size {
-            let len64 = u64::from_le_bytes(bytes[pos + 45..pos + 53].try_into().unwrap()) as usize;
-            let ver = u32::from_le_bytes(bytes[pos + 53..pos + 57].try_into().unwrap());
-            let date = decode_latin1_trimmed(&bytes[pos + 57..pos + 65]);
-            (len64, ver, date, 65usize)
-        } else {
-            let len32 = marker as usize;
-            let ver = u32::from_le_bytes(bytes[pos + 45..pos + 49].try_into().unwrap());
-            let date = decode_latin1_trimmed(&bytes[pos + 49..pos + 57]);
-            (len32, ver, date, 57usize)
+        let Some(marker) = read_u32_le(bytes, pos + 41) else {
+            break;
         };
+
+        let (mut length, version, date_str, hdr_len) =
+            if marker == 0xFFFF_FFFF && pos + 65 <= file_size {
+                let Some(len64) = read_u64_le(bytes, pos + 45) else {
+                    break;
+                };
+                let Some(ver) = read_u32_le(bytes, pos + 53) else {
+                    break;
+                };
+                let date = decode_latin1_trimmed(&bytes[pos + 57..pos + 65]);
+                (len64 as usize, ver, date, 65usize)
+            } else {
+                let len32 = marker as usize;
+                let Some(ver) = read_u32_le(bytes, pos + 45) else {
+                    break;
+                };
+                let date = decode_latin1_trimmed(&bytes[pos + 49..pos + 57]);
+                (len32, ver, date, 57usize)
+            };
 
         let data_start = pos + hdr_len;
         if data_start.saturating_add(length) > file_size {
@@ -364,7 +376,10 @@ fn parse_vmp_data_layout(mod_bytes: &[u8], mod_start: usize, version: u32) -> Re
         });
     }
 
-    let declared_pts = u32::from_le_bytes(mod_bytes[0..4].try_into().unwrap()) as usize;
+    let declared_pts = read_u32_le(mod_bytes, 0).ok_or_else(|| ElectrochemError::Parse {
+        format: "mpr".to_string(),
+        message: "VMP data module missing point count header".to_string(),
+    })? as usize;
     let total_mod_len = mod_bytes.len();
 
     // EC-Lab >= 11.50 (version >= 10) or zero-padded u16 column count uses 16-bit column IDs
@@ -556,21 +571,21 @@ fn parse_vmp_set(mod_bytes: &[u8], date_str: &str, meta: &mut PhysicalMetadata) 
             meta.electrolyte = Some(electrolyte);
         }
         let ref_elec = read_pascal_str(mod_bytes, 533, 50);
-        let ref_vol = f32::from_le_bytes(mod_bytes[584..588].try_into().unwrap()) as f64;
+        let ref_vol = read_f32_le(mod_bytes, 584).map(f64::from).unwrap_or(f64::NAN);
         if !ref_elec.is_empty() && ref_elec != "(unspecified)" {
             meta.reference_electrode = Some(ref_elec);
             if ref_vol.is_finite() && ref_vol.abs() < 50.0 {
                 meta.ref_potential_vs_she_v = Some(ref_vol);
             }
         }
-        let area_cm2 = f32::from_le_bytes(mod_bytes[529..533].try_into().unwrap()) as f64;
+        let area_cm2 = read_f32_le(mod_bytes, 529).map(f64::from).unwrap_or(f64::NAN);
         if (1e-6..=1e5).contains(&area_cm2) {
             meta.electrode_area_cm2 = Some(area_cm2);
             meta.param_sources
                 .insert("electrode_area_cm2".to_string(), ParamSource::NativeHeader);
         }
-        let char_mass_g = f32::from_le_bytes(mod_bytes[588..592].try_into().unwrap()) as f64;
-        let active_mass_mg = f32::from_le_bytes(mod_bytes[263..267].try_into().unwrap()) as f64;
+        let char_mass_g = read_f32_le(mod_bytes, 588).map(f64::from).unwrap_or(f64::NAN);
+        let active_mass_mg = read_f32_le(mod_bytes, 263).map(f64::from).unwrap_or(f64::NAN);
         if (1e-4..=1e7).contains(&active_mass_mg) {
             meta.active_mass_g = Some(active_mass_mg * 1e-3);
             meta.param_sources
@@ -587,10 +602,7 @@ fn parse_vmp_set(mod_bytes: &[u8], date_str: &str, meta: &mut PhysicalMetadata) 
 }
 
 fn read_le_f32(buf: &[u8], off: usize) -> Option<f64> {
-    if off + 4 > buf.len() {
-        return None;
-    }
-    let v = f32::from_le_bytes(buf[off..off + 4].try_into().ok()?) as f64;
+    let v = read_f32_le(buf, off)? as f64;
     if v.is_finite() { Some(v) } else { None }
 }
 
@@ -720,11 +732,11 @@ fn parse_vmp_log(mod_bytes: &[u8], meta: &mut PhysicalMetadata) {
         return;
     }
     for off in [0x0249usize, 0x03E1usize] {
-        if off + 8 <= mod_bytes.len() {
-            let ole_days = f64::from_le_bytes(mod_bytes[off..off + 8].try_into().unwrap());
+        if let Some(ole_days) = read_f64_le(mod_bytes, off) {
             if ole_days.is_finite() && (30_000.0..65_000.0).contains(&ole_days) {
-                if let Some(base) = NaiveDate::from_ymd_opt(1899, 12, 30) {
-                    let base_dt = base.and_hms_opt(0, 0, 0).unwrap();
+                if let Some(base_dt) =
+                    NaiveDate::from_ymd_opt(1899, 12, 30).and_then(|d| d.and_hms_opt(0, 0, 0))
+                {
                     let ms = (ole_days * 86_400_000.0).round() as i64;
                     let dt = base_dt + Duration::milliseconds(ms);
                     meta.timestamp_iso8601 = dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -816,16 +828,22 @@ pub fn auto_pair_mps_for_mpr(mpr_path: &Path) -> (Option<PathBuf>, Vec<PathBuf>,
         return (None, Vec::new(), None);
     };
     let stem = raw_stem.trim_start_matches('~');
-    let re_ch = Regex::new(r"(?i)_C\d+$").unwrap();
+    static RE_CH: OnceLock<Regex> = OnceLock::new();
+    let re_ch = RE_CH.get_or_init(|| Regex::new(r"(?i)_C\d+$").expect("static regex: RE_CH"));
     let stem_no_ch = re_ch.replace(stem, "").to_string();
 
     let mut candidates = vec![folder.join(format!("{stem_no_ch}.mps"))];
-    let re_seq = Regex::new(r"_(\d+)_([A-Za-z0-9]+)$").unwrap();
+    static RE_SEQ: OnceLock<Regex> = OnceLock::new();
+    let re_seq = RE_SEQ.get_or_init(|| {
+        Regex::new(r"_(\d+)_([A-Za-z0-9]+)$").expect("static regex: RE_SEQ")
+    });
     let mut tech_idx = None;
     if let Some(cap) = re_seq.captures(&stem_no_ch) {
         tech_idx = cap.get(1).and_then(|m| m.as_str().parse::<usize>().ok());
-        let base_prefix = &stem_no_ch[..cap.get(0).unwrap().start()];
-        candidates.push(folder.join(format!("{base_prefix}.mps")));
+        if let Some(m0) = cap.get(0) {
+            let base_prefix = &stem_no_ch[..m0.start()];
+            candidates.push(folder.join(format!("{base_prefix}.mps")));
+        }
     }
 
     for cand in candidates {
@@ -908,7 +926,8 @@ fn split_mps_row(line: &str) -> Option<(String, Vec<String>)> {
         }
     }
     // EC-Lab often pads key column with >= 2 spaces before value column(s)
-    let re_col = Regex::new(r"\s{2,}").unwrap();
+    static RE_COL: OnceLock<Regex> = OnceLock::new();
+    let re_col = RE_COL.get_or_init(|| Regex::new(r"\s{2,}").expect("static regex: RE_COL"));
     let parts: Vec<&str> = re_col.split(trimmed).filter(|s| !s.is_empty()).collect();
     if parts.len() >= 2 {
         return Some((
@@ -931,10 +950,24 @@ pub fn parse_mps_metadata(mps_path: &Path, target_tech_index: Option<usize>, met
     let text = cow.into_owned();
     meta.raw_header = Some(text.clone());
 
-    let re_mass = Regex::new(r"(?i)(?:characteristic\s+mass|mass\s+of\s+active\s+material)\s*:\s*([\d.]+)\s*(m?g)").unwrap();
-    let re_area = Regex::new(r"(?i)electrode\s+surface\s+area\s*:\s*([\d.]+)\s*cm").unwrap();
-    let re_tech = Regex::new(r"^\s*Technique\s*:\s*(\d+)\s*$").unwrap();
-    let re_inline_unit = Regex::new(r"^(.*?)\s*\(([^)]+)\)\s*$").unwrap();
+    static RE_MASS: OnceLock<Regex> = OnceLock::new();
+    static RE_AREA: OnceLock<Regex> = OnceLock::new();
+    static RE_TECH: OnceLock<Regex> = OnceLock::new();
+    static RE_INLINE_UNIT: OnceLock<Regex> = OnceLock::new();
+    let re_mass = RE_MASS.get_or_init(|| {
+        Regex::new(r"(?i)(?:characteristic\s+mass|mass\s+of\s+active\s+material)\s*:\s*([\d.]+)\s*(m?g)")
+            .expect("static regex: RE_MASS")
+    });
+    let re_area = RE_AREA.get_or_init(|| {
+        Regex::new(r"(?i)electrode\s+surface\s+area\s*:\s*([\d.]+)\s*cm")
+            .expect("static regex: RE_AREA")
+    });
+    let re_tech = RE_TECH.get_or_init(|| {
+        Regex::new(r"^\s*Technique\s*:\s*(\d+)\s*$").expect("static regex: RE_TECH")
+    });
+    let re_inline_unit = RE_INLINE_UNIT.get_or_init(|| {
+        Regex::new(r"^(.*?)\s*\(([^)]+)\)\s*$").expect("static regex: RE_INLINE_UNIT")
+    });
 
     if let Some(cap) = re_mass.captures(&text) {
         if let Ok(v) = cap[1].parse::<f64>() {
@@ -1368,12 +1401,13 @@ impl MprMmapHandle {
         if let Some(loop_mod) = modules.get("VMP loop") {
             let end = (loop_mod.data_start + loop_mod.length.min(65536)).min(mmap.len());
             let lb = &mmap[loop_mod.data_start..end];
-            if lb.len() >= 4 {
-                let n_idx = u32::from_le_bytes(lb[0..4].try_into().unwrap()) as usize;
-                let max_idx = n_idx.min((lb.len() - 4) / 4);
+            if let Some(n_idx_u32) = read_u32_le(lb, 0) {
+                let n_idx = n_idx_u32 as usize;
+                let max_idx = n_idx.min((lb.len().saturating_sub(4)) / 4);
                 for i in 0..max_idx {
-                    let off = 4 + 4 * i;
-                    loop_indices.push(u32::from_le_bytes(lb[off..off + 4].try_into().unwrap()) as usize);
+                    if let Some(v) = read_u32_le(lb, 4 + 4 * i) {
+                        loop_indices.push(v as usize);
+                    }
                 }
             }
         }
@@ -1805,8 +1839,7 @@ pub fn write_synthetic_mpr_with_params(
 
     // Module 1: VMP Set (620 bytes common + optional raw tail OR 28-byte VTP1 technique block)
     let extra_len = match tech_params {
-        Some(tp) if tp.raw_tail_bytes.is_some() => tp.raw_tail_bytes.as_ref().unwrap().len(),
-        Some(_) => 28,
+        Some(tp) => tp.raw_tail_bytes.as_ref().map_or(28, Vec::len),
         None => 0,
     };
     let mut set_payload = vec![0u8; 620 + extra_len];
