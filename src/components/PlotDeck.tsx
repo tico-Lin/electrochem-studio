@@ -1,6 +1,5 @@
 import React from "react";
-import { useI18n } from "../i18n";
-import type { TranslationKey } from "../i18n/locales/en-US";
+import { useI18n, type TranslationKey } from "../i18n";
 import type {
   DatasetSummary,
   DisplayUnitPrefs,

@@ -301,11 +301,18 @@ export const EisDrtView: React.FC<{ drt: DrtResult | null }> = ({ drt }) => {
           itemStyle: { color: tokens.palette[4] },
           areaStyle: { color: tokens.palette[4], opacity: 0.16 },
           markPoint: {
-            symbolSize: 36,
+            symbolSize: 38,
             data: drt.peaks.map((pk) => ({
-              name: `${pk.tau_s.toExponential(1)}s`,
+              name: pk.is_boundary_artifact
+                ? `${t("eis.drtBoundaryArtifact")} (${pk.tau_s.toExponential(1)}s)`
+                : `${pk.tau_s.toExponential(1)}s`,
               coord: [pk.tau_s, pk.gamma_ohm],
-              value: `${pk.freq_hz.toFixed(1)}Hz`,
+              value: pk.is_boundary_artifact
+                ? t("eis.drtBoundaryArtifact")
+                : `${pk.freq_hz.toFixed(1)}Hz`,
+              itemStyle: pk.is_boundary_artifact
+                ? { color: "#F59E0B", opacity: 0.72 }
+                : undefined,
             })),
           },
         },
@@ -315,17 +322,27 @@ export const EisDrtView: React.FC<{ drt: DrtResult | null }> = ({ drt }) => {
 
   if (!drt) return <EmptyPrompt />;
 
+  const effectiveCount =
+    drt.effective_peak_count ?? drt.peaks.filter((p) => !p.is_boundary_artifact).length;
+  const inductiveFiltered = drt.inductive_points_filtered ?? 0;
+
   return (
     <div className="flex flex-col h-full w-full overflow-hidden">
       <div
-        className="ec-panel border-b px-3 py-1.5 flex items-center justify-between text-xs font-mono shrink-0"
+        className="ec-panel border-b px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono shrink-0"
         style={{ borderColor: "var(--ec-border)" }}
       >
         <span>
           R_∞ = <strong>{drt.r_inf_ohm.toFixed(2)} Ω</strong> · λ = {drt.lambda}
+          {inductiveFiltered > 0 && (
+            <span className="ml-2 text-amber-500">
+              · {t("eis.drtInductiveFiltered")}: {inductiveFiltered}
+            </span>
+          )}
         </span>
         <span>
-          {t("cv.peaksFound")}: {drt.peaks.length} · RMS = {drt.rms_residual_pct.toFixed(2)}%
+          {t("eis.drtEffectivePeaks")}: <strong>{effectiveCount}</strong> · RMS ={" "}
+          {drt.rms_residual_pct.toFixed(2)}%
         </span>
       </div>
       <div className="flex-1 min-h-0">

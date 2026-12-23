@@ -92,7 +92,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({ open, onClos
                 type="button"
                 onClick={() => {
                   setJsonText(exportCustomPresetJson());
-                  setStatus("JSON preset generated below.");
+                  setStatus(t("theme.presetGenerated"));
                 }}
                 className="ec-btn"
               >
@@ -102,7 +102,7 @@ export const ThemeStudioModal: React.FC<ThemeStudioModalProps> = ({ open, onClos
                 type="button"
                 onClick={() => {
                   const ok = importCustomPresetJson(jsonText);
-                  setStatus(ok ? "Custom preset applied!" : "Invalid preset JSON.");
+                  setStatus(ok ? t("theme.presetApplied") : t("theme.presetInvalid"));
                 }}
                 className="ec-btn ec-btn-primary"
               >

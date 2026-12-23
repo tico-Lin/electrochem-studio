@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LOCALES, SUPPORTED_LOCALES, type LocaleId } from "../index";
-import { enUS } from "../locales/en-US";
+import { enUS, LOCALES, SUPPORTED_LOCALES, type LocaleId } from "../index";
 
 describe("i18n 4-locale key parity and domain terminology", () => {
   const referenceKeys = Object.keys(enUS).sort();

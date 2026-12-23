@@ -33,6 +33,8 @@ const SAMPLE_DIAG_PARAMS: Record<string, Record<string, string | number>> = {
   "diag.EIS_FIT_HIGH_RESIDUAL": { rms_pct: 7.4 },
   "diag.EIS_CIRCUIT_RECOMMENDED": { circuit: "R0-p(Q1,R1-W1)", semicircles: 1, slope: 0.98 },
   "diag.DRT_PEAKS_DETECTED": { count: 2, rms_pct: 0.85 },
+  "diag.DRT_INDUCTIVE_FILTERED": { count: 3 },
+  "diag.DRT_BOUNDARY_ARTIFACTS": { count: 1 },
   "diag.MOTT_SCHOTTKY_FIT": { semicon_type: "n-type", e_fb: -0.35, carrier_density: 1.2e19, r2: 0.996 },
   "diag.GCD_VOLTAGE_FALLBACK": {},
   "diag.GCD_CE_OVER_105": { cycle: 1, ce_pct: 112.4 },
@@ -52,6 +54,13 @@ const SAMPLE_DIAG_PARAMS: Record<string, Record<string, string | number>> = {
   "diag.PITT_DECAY": { d_chem: 2.5e-10, r2: 0.988 },
   "diag.OCV_DRIFT_HIGH": { drift_mv_h: 95.4 },
   "diag.PARAM_INFERRED_FROM_SIGNAL": { param: "scan_rate", value: 50.0, unit: "mV/s" },
+  "diag.PARAM_HEADER_MISMATCH": {
+    param: "scan_rate",
+    header_value: 100.0,
+    signal_value: 20.0,
+    unit: "mV/s",
+    diff_pct: 400.0,
+  },
 };
 
 describe("v1.2.0 Structured 4-Language Diagnostics Engine", () => {

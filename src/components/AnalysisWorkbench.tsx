@@ -479,17 +479,17 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
             initialGuess={eisInitialGuess}
             onAutoRecommend={onEisRecommend}
             onAutoGuess={onEisEstimateGuess}
-            onFitWithGuess={(expr, vals) => onEisFit(expr, vals)}
           />
 
           <button
             type="button"
+            data-testid="eis-primary-fit-btn"
             disabled={busy || !activeDataset}
             onClick={() => onEisFit(circuitExpr, eisInitialGuess?.values)}
             className="ec-btn ec-btn-primary w-full"
           >
             <Play size={13} />
-            {t("eis.fitCircuit")}
+            {eisInitialGuess ? t("eisPuzzle.applyGuessFit") : t("eis.fitCircuit")}
           </button>
 
           <label className="flex items-center justify-between gap-2 pt-1">

@@ -1,30 +1,34 @@
 import React, { createContext, useContext, useEffect, useState } from "react";
-import { enUS, type TranslationDict, type TranslationKey } from "./locales/en-US";
-import { zhTW } from "./locales/zh-TW";
-import { zhCN } from "./locales/zh-CN";
-import { jaJP } from "./locales/ja-JP";
+import enUS from "./locales/en-US.json";
+import zhTW from "./locales/zh-TW.json";
+import zhCN from "./locales/zh-CN.json";
+import jaJP from "./locales/ja-JP.json";
 
+export type TranslationKey = keyof typeof enUS;
+export type TranslationDict = Record<TranslationKey, string>;
 export type LocaleId = "en-US" | "zh-TW" | "zh-CN" | "ja-JP";
+
+export { enUS, zhTW, zhCN, jaJP };
 
 export const LOCALES: Record<LocaleId, { label: string; dict: TranslationDict; fontStack: string }> = {
   "en-US": {
     label: "English",
-    dict: enUS,
+    dict: enUS as TranslationDict,
     fontStack: '"Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif',
   },
   "zh-TW": {
     label: "繁體中文",
-    dict: zhTW,
+    dict: zhTW as TranslationDict,
     fontStack: '"PingFang TC", "Microsoft JhengHei", "Noto Sans TC", sans-serif',
   },
   "zh-CN": {
     label: "简体中文",
-    dict: zhCN,
+    dict: zhCN as TranslationDict,
     fontStack: '"PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif',
   },
   "ja-JP": {
     label: "日本語",
-    dict: jaJP,
+    dict: jaJP as TranslationDict,
     fontStack: '"Hiragino Sans", "Yu Gothic UI", "Noto Sans JP", sans-serif',
   },
 };
@@ -42,7 +46,7 @@ const I18nContext = createContext<I18nContextValue>({
   locale: "en-US",
   setLocale: () => {},
   t: (k) => enUS[k],
-  dict: enUS,
+  dict: enUS as TranslationDict,
 });
 
 export const I18nProvider: React.FC<{
@@ -89,5 +93,3 @@ export const I18nProvider: React.FC<{
 export function useI18n(): I18nContextValue {
   return useContext(I18nContext);
 }
-
-export type { TranslationKey, TranslationDict };

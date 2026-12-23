@@ -370,12 +370,22 @@ export interface CircuitFitResult {
   diagnostics: Diagnostic[];
 }
 
+export interface DrtPeak {
+  tau_s: number;
+  freq_hz: number;
+  gamma_ohm: number;
+  resistance_ohm: number;
+  is_boundary_artifact?: boolean;
+}
+
 export interface DrtResult {
   r_inf_ohm: number;
   tau_s: number[];
   ln_tau: number[];
   gamma_ohm: number[];
-  peaks: { tau_s: number; freq_hz: number; gamma_ohm: number; resistance_ohm: number }[];
+  peaks: DrtPeak[];
+  effective_peak_count?: number;
+  inductive_points_filtered?: number;
   freq_hz: number[];
   z_recon_re: number[];
   z_recon_im: number[];
@@ -538,6 +548,9 @@ export interface InstrumentBridgeStatus {
   sdk_supported_platform: boolean;
   sdk_available: boolean;
   detected_sdk_path: string | null;
+  sdk_is_32bit?: boolean | null;
+  powershell_executable?: string | null;
+  available_hardware_setups?: string[];
   usb_release_notice_required: boolean;
   fallback_mode: string;
 }
@@ -545,6 +558,7 @@ export interface InstrumentBridgeStatus {
 export interface LiveMeasurementConfig {
   technique: "CV" | "EIS";
   nox_procedure_path: string | null;
+  hardware_setup_path?: string | null;
   e_min_v: number;
   e_max_v: number;
   scan_rate_v_s: number;

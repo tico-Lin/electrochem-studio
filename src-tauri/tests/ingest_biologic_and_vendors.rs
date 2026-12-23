@@ -50,7 +50,7 @@ fn mpr_32bit_and_64bit_roundtrip_bit_exact() {
         });
         fs::write(
             &mps_path,
-            "EC-LAB SETTING FILE\nElectrode surface area : 2.5 cm2\nTechnique : 1\nCyclic Voltammetry\ndE/dt : 20.0 mV/s\n",
+            "EC-LAB SETTING FILE\nElectrode surface area : 2.5 cm2\nTechnique : 1\nCyclic Voltammetry\ndE/dt : 80.0 mV/s\n",
         )
         .unwrap();
 
@@ -59,7 +59,7 @@ fn mpr_32bit_and_64bit_roundtrip_bit_exact() {
         assert_eq!(ds.metadata.technique, Technique::CV);
         assert!(ds.paired_mps_path.is_some());
         assert!((ds.metadata.electrode_area_cm2.unwrap() - 2.5).abs() < 1e-6);
-        assert!((ds.metadata.scan_rate_v_s.unwrap() - 0.02).abs() < 1e-9);
+        assert!((ds.metadata.scan_rate_v_s.unwrap() - 0.08).abs() < 1e-9);
 
         // Verify bit-exact recovery of time (f64), Ewe (f32), I (f32 -> A), flags, and Rosetta unknown col
         let mode_col = ds.extra_columns.get("mode").unwrap();

@@ -100,7 +100,7 @@ impl WatchFolderManager {
             return Ok(self.status());
         }
         if !folder.exists() || !folder.is_dir() {
-            return Err(format!("Watch folder does not exist or is not a directory: {}", folder.display()));
+            return Err(format!("instErr.WATCH_DIR_INVALID|{}", folder.display()));
         }
 
         // Stop any previously running watcher cleanly

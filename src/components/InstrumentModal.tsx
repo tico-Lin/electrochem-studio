@@ -17,8 +17,10 @@ import {
   isTauriRuntime,
   pickFolderNative,
   pickNoxFileNative,
+  pickXmlFileNative,
 } from "../api/bridge";
 import { useI18n } from "../i18n";
+import { formatInstrumentError } from "../i18n/diagnostics";
 import type {
   ConnectionMode,
   InstrumentBridgeStatus,
@@ -43,22 +45,26 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
   sessionStatus,
   onSessionStatusChange,
 }) => {
-  const { t } = useI18n();
+  const { t, dict } = useI18n();
   const [tab, setTab] = useState<"watch" | "autolab">("watch");
   const [folderPath, setFolderPath] = useState(watchStatus.folder_path ?? "");
   const [sdkPath, setSdkPath] = useState("");
+  const [hwSetupPath, setHwSetupPath] = useState("");
   const [bridgeStatus, setBridgeStatus] = useState<InstrumentBridgeStatus>({
     platform: "web",
     sdk_supported_platform: false,
     sdk_available: false,
     detected_sdk_path: null,
+    sdk_is_32bit: null,
+    powershell_executable: null,
+    available_hardware_setups: [],
     usb_release_notice_required: false,
     fallback_mode: "offline_and_watch",
   });
   const [mode, setMode] = useState<ConnectionMode>("MockSimulator");
   const [technique, setTechnique] = useState<"CV" | "EIS">("CV");
   const [noxPath, setNoxPath] = useState("");
-  const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [errRaw, setErrRaw] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const refreshProbe = async (overridePath?: string) => {
@@ -73,11 +79,18 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
       if (probe.sdk_available && !sessionStatus.connected) {
         setMode("AutolabSdk");
       }
+      if (
+        !hwSetupPath &&
+        probe.available_hardware_setups &&
+        probe.available_hardware_setups.length > 0
+      ) {
+        setHwSetupPath(probe.available_hardware_setups[0]);
+      }
       onWatchStatusChange(wSt);
       onSessionStatusChange(sSt);
       if (wSt.folder_path && !folderPath) setFolderPath(wSt.folder_path);
     } catch (err) {
-      setErrMsg(String(err));
+      setErrRaw(String(err));
     }
   };
 
@@ -90,6 +103,14 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
 
   if (!open) return null;
 
+  const displayedError = errRaw
+    ? formatInstrumentError(errRaw, dict)
+    : sessionStatus.last_error
+    ? formatInstrumentError(sessionStatus.last_error, dict)
+    : null;
+
+  const discoveredSetups = bridgeStatus.available_hardware_setups ?? [];
+
   const handleBrowseFolder = async () => {
     const picked = await pickFolderNative();
     if (picked) setFolderPath(picked);
@@ -98,12 +119,12 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
   const handleStartWatch = async () => {
     if (!folderPath.trim()) return;
     setBusy(true);
-    setErrMsg(null);
+    setErrRaw(null);
     try {
       const st = await backend.watchFolderStart(folderPath.trim());
       onWatchStatusChange(st);
     } catch (err) {
-      setErrMsg(String(err));
+      setErrRaw(String(err));
     } finally {
       setBusy(false);
     }
@@ -121,12 +142,12 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
 
   const handleConnect = async () => {
     setBusy(true);
-    setErrMsg(null);
+    setErrRaw(null);
     try {
       const st = await backend.instrumentConnect(mode, sdkPath.trim() || null);
       onSessionStatusChange(st);
     } catch (err) {
-      setErrMsg(String(err));
+      setErrRaw(String(err));
     } finally {
       setBusy(false);
     }
@@ -144,11 +165,12 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
 
   const handleStartMeas = async () => {
     setBusy(true);
-    setErrMsg(null);
+    setErrRaw(null);
     try {
       const st = await backend.instrumentStartMeasurement({
         technique,
         nox_procedure_path: noxPath.trim() || null,
+        hardware_setup_path: hwSetupPath.trim() || null,
         e_min_v: 0.0,
         e_max_v: 1.0,
         scan_rate_v_s: 0.05,
@@ -159,7 +181,7 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
       });
       onSessionStatusChange(st);
     } catch (err) {
-      setErrMsg(String(err));
+      setErrRaw(String(err));
     } finally {
       setBusy(false);
     }
@@ -235,9 +257,12 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
 
         {/* Body */}
         <div className="p-4 overflow-y-auto space-y-3 text-xs flex-1">
-          {errMsg && (
-            <div className="rounded-md border border-red-500/60 bg-red-500/10 px-3 py-2 text-red-400">
-              {errMsg}
+          {displayedError && (
+            <div
+              data-testid="instrument-error-banner"
+              className="rounded-md border border-red-500/60 bg-red-500/10 px-3 py-2 text-red-400"
+            >
+              {displayedError}
             </div>
           )}
 
@@ -384,25 +409,38 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
                 </div>
               </div>
 
-              {/* SDK Detection & Graceful Fallback Status */}
+              {/* SDK Detection & Architecture Status */}
               <div className="ec-panel-elevated rounded-lg border p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold">{t("inst.sdkStatus")}:</span>
-                  <span
-                    className="px-2 py-0.5 rounded font-semibold text-[11px]"
-                    style={{
-                      backgroundColor: bridgeStatus.sdk_available
-                        ? "rgba(16, 185, 129, 0.15)"
-                        : "var(--ec-bg)",
-                      color: bridgeStatus.sdk_available ? "#10B981" : "var(--ec-text-muted)",
-                    }}
-                  >
-                    {bridgeStatus.sdk_available
-                      ? t("inst.sdkDetected")
-                      : bridgeStatus.sdk_supported_platform
-                      ? t("inst.sdkNotFound")
-                      : t("inst.sdkWindowsOnly")}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {bridgeStatus.sdk_available && bridgeStatus.sdk_is_32bit !== null && bridgeStatus.sdk_is_32bit !== undefined && (
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[10px] font-mono"
+                        style={{
+                          backgroundColor: "rgba(59, 130, 246, 0.14)",
+                          color: "#3B82F6",
+                        }}
+                      >
+                        {bridgeStatus.sdk_is_32bit ? t("inst.sdkArch32") : t("inst.sdkArch64")}
+                      </span>
+                    )}
+                    <span
+                      className="px-2 py-0.5 rounded font-semibold text-[11px]"
+                      style={{
+                        backgroundColor: bridgeStatus.sdk_available
+                          ? "rgba(16, 185, 129, 0.15)"
+                          : "var(--ec-bg)",
+                        color: bridgeStatus.sdk_available ? "#10B981" : "var(--ec-text-muted)",
+                      }}
+                    >
+                      {bridgeStatus.sdk_available
+                        ? t("inst.sdkDetected")
+                        : bridgeStatus.sdk_supported_platform
+                        ? t("inst.sdkNotFound")
+                        : t("inst.sdkWindowsOnly")}
+                    </span>
+                  </div>
                 </div>
 
                 {!bridgeStatus.sdk_available && (
@@ -491,8 +529,8 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
                       onChange={(e) => setTechnique(e.target.value as "CV" | "EIS")}
                       className="ec-input w-full"
                     >
-                      <option value="CV">Cyclic Voltammetry (CV)</option>
-                      <option value="EIS">Impedance Spectroscopy (EIS)</option>
+                      <option value="CV">{t("analysis.cv")} (CV)</option>
+                      <option value="EIS">{t("analysis.eis")} (EIS)</option>
                     </select>
                   </label>
 
@@ -520,6 +558,51 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
                       </button>
                     </div>
                   </label>
+                </div>
+
+                {/* HardwareSetup*.xml Selector (Discovered Dropdown + Manual Path) */}
+                <div className="space-y-1">
+                  <span className="block" style={{ color: "var(--ec-text-muted)" }}>
+                    {t("inst.hwSetupLabel")}
+                  </span>
+                  {discoveredSetups.length > 0 && (
+                    <select
+                      data-testid="hw-setup-select"
+                      value={discoveredSetups.includes(hwSetupPath) ? hwSetupPath : ""}
+                      onChange={(e) => setHwSetupPath(e.target.value)}
+                      className="ec-input w-full font-mono text-[11px]"
+                    >
+                      <option value="">{t("inst.hwSetupAuto")}</option>
+                      {discoveredSetups.map((p) => {
+                        const shortLabel = p.split(/[\\/]/).slice(-2).join("/");
+                        return (
+                          <option key={p} value={p}>
+                            {shortLabel}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  )}
+                  <div className="flex gap-1">
+                    <input
+                      type="text"
+                      value={hwSetupPath}
+                      onChange={(e) => setHwSetupPath(e.target.value)}
+                      placeholder="Hardware Setup Files\PGSTAT302N\HardwareSetup.FRA32M.xml"
+                      className="ec-input flex-1 font-mono text-[11px]"
+                      aria-label={t("inst.hwSetupLabel")}
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const p = await pickXmlFileNative();
+                        if (p) setHwSetupPath(p);
+                      }}
+                      className="ec-btn shrink-0 !px-2"
+                    >
+                      {t("inst.pickXml")}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex items-center justify-between gap-2 pt-1">
@@ -563,7 +646,10 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
                 </div>
 
                 {sessionStatus.running && (
-                  <div className="w-full h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: "var(--ec-bg)" }}>
+                  <div
+                    className="w-full h-1.5 rounded-full overflow-hidden"
+                    style={{ backgroundColor: "var(--ec-bg)" }}
+                  >
                     <div
                       className="h-full transition-all"
                       style={{

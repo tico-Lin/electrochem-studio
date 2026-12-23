@@ -77,6 +77,16 @@ export async function pickNoxFileNative(): Promise<string | null> {
   return Array.isArray(selected) ? selected[0] ?? null : selected;
 }
 
+export async function pickXmlFileNative(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "HardwareSetup XML", extensions: ["xml"] }],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected[0] ?? null : selected;
+}
+
 export async function pickSavePathNative(defaultName: string, ext: string): Promise<string | null> {
   if (!isTauriRuntime()) return defaultName;
   const chosen = await save({

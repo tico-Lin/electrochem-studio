@@ -1,5 +1,5 @@
 import type { Diagnostic } from "../types/electrochem";
-import type { TranslationDict, TranslationKey } from "./locales/en-US";
+import type { TranslationDict, TranslationKey } from "./index";
 
 export const ALL_DIAGNOSTIC_CODES = [
   "diag.LINKK_VALID",
@@ -7,6 +7,8 @@ export const ALL_DIAGNOSTIC_CODES = [
   "diag.EIS_FIT_HIGH_RESIDUAL",
   "diag.EIS_CIRCUIT_RECOMMENDED",
   "diag.DRT_PEAKS_DETECTED",
+  "diag.DRT_INDUCTIVE_FILTERED",
+  "diag.DRT_BOUNDARY_ARTIFACTS",
   "diag.MOTT_SCHOTTKY_FIT",
   "diag.GCD_VOLTAGE_FALLBACK",
   "diag.GCD_CE_OVER_105",
@@ -26,6 +28,20 @@ export const ALL_DIAGNOSTIC_CODES = [
   "diag.PITT_DECAY",
   "diag.OCV_DRIFT_HIGH",
   "diag.PARAM_INFERRED_FROM_SIGNAL",
+  "diag.PARAM_HEADER_MISMATCH",
+] as const;
+
+export const ALL_INSTRUMENT_ERROR_CODES = [
+  "instErr.SDK_WINDOWS_ONLY",
+  "instErr.SDK_NOT_FOUND",
+  "instErr.CONNECT_FIRST",
+  "instErr.NO_ACTIVE_MODE",
+  "instErr.MISSING_NOX_PROCEDURE",
+  "instErr.MISSING_HARDWARE_SETUP",
+  "instErr.SDK_LOAD_FAILED",
+  "instErr.WORKER_SPAWN_FAILED",
+  "instErr.WORKER_EXIT_ERROR",
+  "instErr.WATCH_DIR_INVALID",
 ] as const;
 
 export type DiagnosticCode = (typeof ALL_DIAGNOSTIC_CODES)[number];
@@ -110,4 +126,21 @@ export function formatDiagnostic(
     actionHint: null,
     localized: false,
   };
+}
+
+/**
+ * Translate canonical instrument / watch-folder error codes returned by Rust (`instErr.<CODE>` or `instErr.<CODE>|<detail>`)
+ * into the active UI locale.
+ */
+export function formatInstrumentError(raw: string, dict: TranslationDict): string {
+  const cleaned = raw.trim().replace(/^Error:\s*/i, "");
+  const sepIdx = cleaned.indexOf("|");
+  const code = (sepIdx >= 0 ? cleaned.slice(0, sepIdx) : cleaned).trim();
+  const detail = sepIdx >= 0 ? cleaned.slice(sepIdx + 1).trim() : "";
+
+  if (code.startsWith("instErr.") && code in dict) {
+    const base = dict[code as TranslationKey];
+    return detail ? `${base} (${detail})` : base;
+  }
+  return cleaned;
 }

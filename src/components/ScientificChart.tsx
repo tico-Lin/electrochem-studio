@@ -603,6 +603,8 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
         <CvPeakManagerTable
           peaks={peaks}
           datasetNamesById={datasetNamesById}
+          displayUnits={displayUnits}
+          metadata={metadata}
           availableGroups={allGroups}
           hoveredPeakIdx={hoveredPeakIdx}
           selectedPeakIdx={selectedPeakIdx}

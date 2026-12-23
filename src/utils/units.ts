@@ -1,5 +1,5 @@
 import type { DisplayUnitPrefs, PhysicalMetadata } from "../types/electrochem";
-import type { TranslationKey } from "../i18n/locales/en-US";
+import type { TranslationKey } from "../i18n";
 
 export const DEFAULT_DISPLAY_UNITS: DisplayUnitPrefs = {
   current_unit: "mA",

@@ -1019,6 +1019,10 @@ pub struct DrtPeak {
     pub freq_hz: f64,
     pub gamma_ohm: f64,
     pub resistance_ohm: f64,
+    /// True when the peak lies within the outer 10% margins of `[ln_tau_min, ln_tau_max]`
+    /// (typically a Warburg/blocking low-frequency tail or high-frequency truncation artifact).
+    #[serde(default)]
+    pub is_boundary_artifact: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1028,6 +1032,12 @@ pub struct DrtResult {
     pub ln_tau: Vec<f64>,
     pub gamma_ohm: Vec<f64>,
     pub peaks: Vec<DrtPeak>,
+    /// Number of interior physical relaxation peaks (excludes boundary artifacts).
+    #[serde(default)]
+    pub effective_peak_count: usize,
+    /// Number of high-frequency inductive points (`Im(Z) > 0`) filtered prior to DRT inversion.
+    #[serde(default)]
+    pub inductive_points_filtered: usize,
     pub freq_hz: Vec<f64>,
     pub z_recon_re: Vec<f64>,
     pub z_recon_im: Vec<f64>,
@@ -1038,6 +1048,7 @@ pub struct DrtResult {
 
 /// Tikhonov-regularized non-negative DRT inversion separating overlapping semicircles:
 /// `Z(w) = R_inf + ∫ gamma(ln tau) / (1 + j*w*tau) d(ln tau)` with 2nd-order smoothness penalty `lambda ||L2 gamma||^2` and `gamma >= 0`.
+/// Automatically filters inductive points (`Im(Z) > 0`) and flags peaks within the outer 10% `ln(tau)` margins as boundary artifacts.
 pub fn run_drt(
     freq_hz: &[f64],
     z_re: &[f64],
@@ -1053,15 +1064,29 @@ pub fn run_drt(
         });
     }
 
+    let mut inductive_points_filtered = 0usize;
     let mut pts: Vec<(f64, f64, f64)> = (0..n)
         .filter_map(|i| {
             if freq_hz[i] > 0.0 && z_re[i].is_finite() && z_im[i].is_finite() {
-                Some((freq_hz[i], z_re[i], z_im[i]))
+                // Canonical IR stores Im(Z) < 0 for capacitive arcs; Im(Z) > 0 is inductive
+                if z_im[i] > 0.0 {
+                    inductive_points_filtered += 1;
+                    None
+                } else {
+                    Some((freq_hz[i], z_re[i], z_im[i]))
+                }
             } else {
                 None
             }
         })
         .collect();
+    if pts.len() < 6 {
+        return Err(ElectrochemError::Analysis {
+            module: "eis_drt".to_string(),
+            message: "DRT requires at least 6 non-inductive (Im(Z) <= 0) EIS frequency points."
+                .to_string(),
+        });
+    }
     pts.sort_by(|a, b| b.0.total_cmp(&a.0));
     let n_pts = pts.len();
     let m = n_tau.clamp(25, 160);
@@ -1181,9 +1206,29 @@ pub fn run_drt(
     }
     let rms_residual_pct = (sq_rel / (2.0 * n_pts as f64)).sqrt() * 100.0;
 
-    // Identify relaxation peaks in gamma(ln tau)
+    // Identify relaxation peaks in gamma(ln tau), flagging peaks in the outer 10% ln(tau) margins
     let g_max = gamma_ohm.iter().copied().fold(0.0f64, f64::max);
-    let peak_idxs = find_local_peaks(&gamma_ohm, g_max * 0.08, (m / 18).max(2));
+    let mut peak_idxs = find_local_peaks(&gamma_ohm, g_max * 0.08, (m / 18).max(2));
+    // Also detect monotonic boundary edge rises (typical of Warburg low-freq tails) so they are explicitly marked
+    if m >= 3
+        && gamma_ohm[m - 1] > g_max * 0.12
+        && gamma_ohm[m - 1] >= gamma_ohm[m - 2]
+        && !peak_idxs.contains(&(m - 1))
+    {
+        peak_idxs.push(m - 1);
+    }
+    if m >= 3
+        && gamma_ohm[0] > g_max * 0.12
+        && gamma_ohm[0] >= gamma_ohm[1]
+        && !peak_idxs.contains(&0)
+    {
+        peak_idxs.insert(0, 0);
+    }
+
+    let ln_span = (ln_tau_max - ln_tau_min).max(1e-9);
+    let lo_margin = ln_tau_min + 0.10 * ln_span;
+    let hi_margin = ln_tau_max - 0.10 * ln_span;
+
     let mut peaks = Vec::new();
     for idx in peak_idxs {
         // Estimate peak resistance via local integration around peak until half-minimum valley
@@ -1198,22 +1243,49 @@ pub fn run_drt(
         let area: f64 = (lo..hi)
             .map(|k| 0.5 * (gamma_ohm[k] + gamma_ohm[k + 1]) * d_ln_tau)
             .sum();
+        let is_boundary_artifact = ln_tau[idx] <= lo_margin || ln_tau[idx] >= hi_margin;
         peaks.push(DrtPeak {
             tau_s: tau_s[idx],
             freq_hz: 1.0 / (2.0 * PI * tau_s[idx]),
             gamma_ohm: gamma_ohm[idx],
             resistance_ohm: area,
+            is_boundary_artifact,
         });
     }
 
-    let diagnostics = vec![Diagnostic::info_with(
+    let effective_peak_count = peaks.iter().filter(|pk| !pk.is_boundary_artifact).count();
+    let boundary_count = peaks.len().saturating_sub(effective_peak_count);
+
+    let mut diagnostics = vec![Diagnostic::info_with(
         "diag.DRT_PEAKS_DETECTED",
-        format!("DRT inversion resolved {} relaxation time process(es) (RMS residual = {rms_residual_pct:.2}%).", peaks.len()),
+        format!(
+            "DRT inversion resolved {effective_peak_count} physical relaxation process(es) (RMS residual = {rms_residual_pct:.2}%)."
+        ),
         [
-            ("count", serde_json::json!(peaks.len())),
+            ("count", serde_json::json!(effective_peak_count)),
             ("rms_pct", serde_json::json!(rms_residual_pct)),
         ],
     )];
+
+    if inductive_points_filtered > 0 {
+        diagnostics.push(Diagnostic::info_with(
+            "diag.DRT_INDUCTIVE_FILTERED",
+            format!(
+                "Filtered {inductive_points_filtered} high-frequency inductive point(s) (Im(Z) > 0) before DRT inversion."
+            ),
+            [("count", serde_json::json!(inductive_points_filtered))],
+        ));
+    }
+
+    if boundary_count > 0 {
+        diagnostics.push(Diagnostic::warn_with(
+            "diag.DRT_BOUNDARY_ARTIFACTS",
+            format!(
+                "Flagged {boundary_count} peak(s) in the outer 10% ln(τ) margins as boundary artifacts (excluded from R||Q count)."
+            ),
+            [("count", serde_json::json!(boundary_count))],
+        ));
+    }
 
     Ok(DrtResult {
         r_inf_ohm,
@@ -1221,6 +1293,8 @@ pub fn run_drt(
         ln_tau,
         gamma_ohm,
         peaks,
+        effective_peak_count,
+        inductive_points_filtered,
         freq_hz: out_f,
         z_recon_re,
         z_recon_im,

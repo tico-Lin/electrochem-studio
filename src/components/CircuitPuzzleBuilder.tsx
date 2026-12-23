@@ -4,10 +4,10 @@ import {
   ArrowRight,
   GitBranch,
   Lightbulb,
-  Play,
   Plus,
   Sparkles,
   Trash2,
+  Undo2,
   Wand2,
 } from "lucide-react";
 import { useI18n } from "../i18n";
@@ -177,13 +177,13 @@ export const CircuitPuzzleBuilder: React.FC<CircuitPuzzleBuilderProps> = ({
   initialGuess = null,
   onAutoRecommend,
   onAutoGuess,
-  onFitWithGuess,
 }) => {
   const { t, dict } = useI18n();
   const [formulaText, setFormulaText] = useState(circuitExpr);
   const [parseError, setParseError] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<number[]>([]);
   const [inspectedKind, setInspectedKind] = useState<ElementKind>("Q");
+  const [history, setHistory] = useState<string[]>([]);
   const [ast, setAst] = useState<CircuitNode>(() => {
     try {
       return parseCircuitAst(circuitExpr);
@@ -192,7 +192,7 @@ export const CircuitPuzzleBuilder: React.FC<CircuitPuzzleBuilderProps> = ({
     }
   });
 
-  // Sync external formula changes (e.g. Auto-Recommend or preset selection) into AST & text box
+  // Sync external formula changes (e.g. Auto-Recommend or dataset switch) into AST & text box
   useEffect(() => {
     setFormulaText(circuitExpr);
     try {
@@ -205,10 +205,21 @@ export const CircuitPuzzleBuilder: React.FC<CircuitPuzzleBuilderProps> = ({
     }
   }, [circuitExpr]);
 
+  const pushHistory = (prevExpr: string) => {
+    setHistory((h) => {
+      if (h[h.length - 1] === prevExpr) return h;
+      const next = [...h, prevExpr];
+      return next.length > 30 ? next.slice(next.length - 30) : next;
+    });
+  };
+
   const applyAst = (nextAst: CircuitNode, nextSelection?: number[]) => {
+    const expr = formatCircuitAst(nextAst);
+    if (expr !== formulaText) {
+      pushHistory(formulaText);
+    }
     setAst(nextAst);
     setParseError(null);
-    const expr = formatCircuitAst(nextAst);
     setFormulaText(expr);
     onChangeCircuit(expr);
     if (nextSelection) {
@@ -218,10 +229,47 @@ export const CircuitPuzzleBuilder: React.FC<CircuitPuzzleBuilderProps> = ({
     }
   };
 
+  const applyTemplate = (templateExpr: string) => {
+    if (templateExpr !== formulaText) {
+      pushHistory(formulaText);
+    }
+    try {
+      const parsed = parseCircuitAst(templateExpr);
+      setAst(parsed);
+      setParseError(null);
+      setFormulaText(templateExpr);
+      setSelectedPath([]);
+      onChangeCircuit(templateExpr);
+    } catch (err) {
+      setParseError(String(err));
+    }
+  };
+
+  const handleUndo = () => {
+    setHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const target = prev[prev.length - 1];
+      try {
+        const parsed = parseCircuitAst(target);
+        setAst(parsed);
+        setParseError(null);
+        setFormulaText(target);
+        setSelectedPath([]);
+        onChangeCircuit(target);
+      } catch {
+        // ignore invalid snapshot
+      }
+      return prev.slice(0, -1);
+    });
+  };
+
   const handleFormulaInput = (val: string) => {
     setFormulaText(val);
     try {
       const parsed = parseCircuitAst(val);
+      if (val !== circuitExpr) {
+        pushHistory(circuitExpr);
+      }
       setAst(parsed);
       setParseError(null);
       onChangeCircuit(val);
@@ -393,7 +441,7 @@ export const CircuitPuzzleBuilder: React.FC<CircuitPuzzleBuilderProps> = ({
       className="ec-panel-elevated rounded-lg border p-2 space-y-2 text-[11px]"
       style={{ borderColor: "var(--ec-border)" }}
     >
-      {/* Header + Beginner One-Click Assistants */}
+      {/* Header + Undo Button */}
       <div className="flex items-center justify-between gap-1">
         <div className="flex items-center gap-1 font-semibold">
           <span>{t("eisPuzzle.title")}</span>
@@ -403,6 +451,47 @@ export const CircuitPuzzleBuilder: React.FC<CircuitPuzzleBuilderProps> = ({
             physics={t("help.eis.elements.phys")}
             interpret={t("help.eis.elements.interp")}
           />
+        </div>
+        <button
+          type="button"
+          data-testid="puzzle-undo-btn"
+          disabled={history.length === 0}
+          onClick={handleUndo}
+          className="ec-btn !px-2 !py-0.5 !text-[10px] disabled:opacity-40"
+          title={t("eisPuzzle.undo")}
+        >
+          <Undo2 size={11} />
+          <span>{t("eisPuzzle.undo")}</span>
+        </button>
+      </div>
+
+      {/* 3 One-Click Common Equivalent Circuit Templates */}
+      <div className="space-y-1">
+        <div className="text-[10px]" style={{ color: "var(--ec-text-muted)" }}>
+          {t("eisPuzzle.templates")}
+        </div>
+        <div className="grid grid-cols-3 gap-1">
+          {[
+            { id: "randles", label: t("eisPuzzle.tplRandles"), expr: "R0-p(Q1,R1-W1)" },
+            { id: "seict", label: t("eisPuzzle.tplSeiCt"), expr: "R0-p(Q1,R1)-p(Q2,R2-W1)" },
+            { id: "blocking", label: t("eisPuzzle.tplBlocking"), expr: "R0-Q1" },
+          ].map((tpl) => {
+            const active = formulaText === tpl.expr;
+            return (
+              <button
+                key={tpl.id}
+                type="button"
+                data-testid={`puzzle-template-${tpl.id}`}
+                onClick={() => applyTemplate(tpl.expr)}
+                className={`ec-btn !px-1.5 !py-1 !text-[10px] justify-center truncate ${
+                  active ? "ec-btn-primary" : ""
+                }`}
+                title={tpl.expr}
+              >
+                <span className="truncate">{tpl.label}</span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -642,17 +731,6 @@ export const CircuitPuzzleBuilder: React.FC<CircuitPuzzleBuilderProps> = ({
               </div>
             ))}
           </div>
-          {onFitWithGuess && (
-            <button
-              type="button"
-              disabled={busy || !hasDataset || Boolean(parseError)}
-              onClick={() => onFitWithGuess(formulaText, initialGuess.values)}
-              className="ec-btn ec-btn-primary w-full !py-1 !text-[10px] mt-1"
-            >
-              <Play size={11} />
-              {t("eisPuzzle.applyGuessFit")}
-            </button>
-          )}
         </div>
       )}
     </div>

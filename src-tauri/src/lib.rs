@@ -117,6 +117,64 @@ impl WorkspaceState {
         map.insert(unique_id, ds);
         summary
     }
+
+    /// Append a batch of live CV/time-series points directly into an existing dataset in-place
+    /// without cloning the full `ElectrochemDataset` (eliminates O(N^2) live streaming overhead).
+    pub fn append_live_cv_batch(
+        &self,
+        id: &str,
+        time_s: &[f64],
+        e_we_v: &[f64],
+        current_a: &[f64],
+    ) -> Option<DatasetSummary> {
+        let mut map = self.datasets.lock().unwrap();
+        let ds = map.get_mut(id)?;
+        ds.time_s.extend_from_slice(time_s);
+        ds.e_we_v.extend_from_slice(e_we_v);
+        ds.current_a.extend_from_slice(current_a);
+        ds.segments.clear();
+        ds.ensure_segments();
+        Some(ds.summary())
+    }
+
+    /// Append a batch of live EIS impedance points directly into an existing dataset in-place.
+    pub fn append_live_eis_batch(
+        &self,
+        id: &str,
+        time_s: &[f64],
+        freq_hz: &[f64],
+        z_re_ohm: &[f64],
+        z_im_ohm: &[f64],
+    ) -> Option<DatasetSummary> {
+        let mut map = self.datasets.lock().unwrap();
+        let ds = map.get_mut(id)?;
+        ds.time_s.extend_from_slice(time_s);
+        ds.freq_hz
+            .get_or_insert_with(Vec::new)
+            .extend_from_slice(freq_hz);
+        ds.z_re_ohm
+            .get_or_insert_with(Vec::new)
+            .extend_from_slice(z_re_ohm);
+        ds.z_im_ohm
+            .get_or_insert_with(Vec::new)
+            .extend_from_slice(z_im_ohm);
+        ds.segments.clear();
+        ds.ensure_segments();
+        Some(ds.summary())
+    }
+
+    /// Finalize a live-streamed dataset in-place (rebuilds segments & infers any missing params).
+    pub fn finalize_live_dataset(&self, id: &str) -> Option<DatasetSummary> {
+        let mut map = self.datasets.lock().unwrap();
+        let ds = map.get_mut(id)?;
+        if ds.row_count() == 0 {
+            return None;
+        }
+        ds.segments.clear();
+        ds.ensure_segments();
+        crate::ingest::biologic::infer_missing_params_from_signals(ds);
+        Some(ds.summary())
+    }
 }
 
 /// Generate a rich built-in scientific demo workspace (multi-cycle/multi-rate CV, GCD, EIS, LSV, GITT)

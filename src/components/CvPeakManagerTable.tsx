@@ -1,7 +1,12 @@
 import React, { useMemo, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { useI18n } from "../i18n";
-import type { CvPeak } from "../types/electrochem";
+import type { CvPeak, DisplayUnitPrefs, PhysicalMetadata } from "../types/electrochem";
+import {
+  DEFAULT_DISPLAY_UNITS,
+  convertSiValueToDisplay,
+  getColumnUnitSymbol,
+} from "../utils/units";
 import { HelpTooltip } from "./HelpTooltip";
 
 const GROUP_PALETTE = [
@@ -28,6 +33,8 @@ export function getPeakGroupColor(group: string): string {
 interface CvPeakManagerTableProps {
   peaks: CvPeak[];
   datasetNamesById?: Record<string, string>;
+  displayUnits?: DisplayUnitPrefs;
+  metadata?: PhysicalMetadata | null;
   availableGroups: string[];
   hoveredPeakIdx: number | null;
   selectedPeakIdx: number | null;
@@ -42,6 +49,8 @@ interface CvPeakManagerTableProps {
 export const CvPeakManagerTable: React.FC<CvPeakManagerTableProps> = ({
   peaks,
   datasetNamesById = {},
+  displayUnits = DEFAULT_DISPLAY_UNITS,
+  metadata = null,
   availableGroups,
   hoveredPeakIdx,
   selectedPeakIdx,
@@ -55,6 +64,11 @@ export const CvPeakManagerTable: React.FC<CvPeakManagerTableProps> = ({
   const { t } = useI18n();
   const [creatingForIdx, setCreatingForIdx] = useState<number | null>(null);
   const [newGroupDraft, setNewGroupDraft] = useState("");
+
+  const currentUnitSym = getColumnUnitSymbol("current_a", displayUnits);
+  const potentialUnitSym = getColumnUnitSymbol("e_we_v", displayUnits);
+  const currentDecimals = displayUnits.current_unit === "A" ? 5 : 3;
+  const potentialDecimals = displayUnits.potential_unit === "mV" ? 1 : 4;
 
   const allGroups = useMemo(() => {
     const s = new Set<string>(["A", "B", "C", ...availableGroups]);
@@ -139,10 +153,13 @@ export const CvPeakManagerTable: React.FC<CvPeakManagerTableProps> = ({
                   {t("cv.colPolarity")}
                 </th>
                 <th className="text-right px-2 py-1 font-sans font-semibold">
-                  {t("cv.colEp")}
+                  Ep ({potentialUnitSym})
                 </th>
                 <th className="text-right px-2 py-1 font-sans font-semibold">
-                  {t("cv.colIp")}
+                  {t("cv.colIpRaw")} ({currentUnitSym})
+                </th>
+                <th className="text-right px-2 py-1 font-sans font-semibold">
+                  {t("cv.colIpNet")} ({currentUnitSym})
                 </th>
                 <th className="text-left px-2 py-1 font-sans font-semibold">
                   {t("cv.colGroup")}
@@ -158,7 +175,19 @@ export const CvPeakManagerTable: React.FC<CvPeakManagerTableProps> = ({
                 const isSelected = selectedPeakIdx === idx;
                 const grpColor = getPeakGroupColor(p.group);
                 const dsLabel = datasetNamesById[p.curve_id] ?? p.curve_id;
-                const ipMa = p.raw_current_a * 1e3;
+                const epDisp = convertSiValueToDisplay("e_we_v", p.potential_v, displayUnits, metadata);
+                const ipRawDisp = convertSiValueToDisplay(
+                  "current_a",
+                  p.raw_current_a,
+                  displayUnits,
+                  metadata
+                );
+                const ipNetDisp = convertSiValueToDisplay(
+                  "current_a",
+                  p.corrected_current_a,
+                  displayUnits,
+                  metadata
+                );
 
                 return (
                   <tr
@@ -200,8 +229,17 @@ export const CvPeakManagerTable: React.FC<CvPeakManagerTableProps> = ({
                         {p.polarity === "Anodic" ? t("cv.anodic") : t("cv.cathodic")}
                       </span>
                     </td>
-                    <td className="px-2 py-1 text-right">{p.potential_v.toFixed(4)}</td>
-                    <td className="px-2 py-1 text-right">{ipMa.toFixed(3)}</td>
+                    <td className="px-2 py-1 text-right">{epDisp.toFixed(potentialDecimals)}</td>
+                    <td className="px-2 py-1 text-right" data-testid={`cv-peak-raw-${idx}`}>
+                      {ipRawDisp.toFixed(currentDecimals)}
+                    </td>
+                    <td
+                      className="px-2 py-1 text-right font-semibold"
+                      data-testid={`cv-peak-net-${idx}`}
+                      style={{ color: "var(--ec-accent)" }}
+                    >
+                      {ipNetDisp.toFixed(currentDecimals)}
+                    </td>
                     <td
                       className="px-2 py-1"
                       onClick={(e) => e.stopPropagation()}

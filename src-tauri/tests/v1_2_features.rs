@@ -52,9 +52,7 @@ fn biologic_mpr_tier1_native_vmp_set_cv_gcd_peis() {
         Some(&MprTechParams {
             scan_rate_val: Some((25.0, 1)), // unit 1 = mV/s
             potential_bounds_v: Some((-0.2, 0.8)),
-            applied_current_val: None,
-            eis_freq_range: None,
-            eis_amplitude_mv: None,
+            ..Default::default()
         }),
     )
     .unwrap();
@@ -90,11 +88,9 @@ fn biologic_mpr_tier1_native_vmp_set_cv_gcd_peis() {
         &gcd_rows,
         &[],
         Some(&MprTechParams {
-            scan_rate_val: None,
             potential_bounds_v: Some((0.0, 1.0)),
             applied_current_val: Some((5.0, 1)), // unit 1 = mA
-            eis_freq_range: None,
-            eis_amplitude_mv: None,
+            ..Default::default()
         }),
     )
     .unwrap();
@@ -118,11 +114,9 @@ fn biologic_mpr_tier1_native_vmp_set_cv_gcd_peis() {
         &eis_rows,
         &[],
         Some(&MprTechParams {
-            scan_rate_val: None,
-            potential_bounds_v: None,
-            applied_current_val: None,
             eis_freq_range: Some((100.0, 1, 10.0, 3)), // 100 kHz to 10 mHz
             eis_amplitude_mv: Some(10.0),
+            ..Default::default()
         }),
     )
     .unwrap();
@@ -147,10 +141,10 @@ fn biologic_mpr_tier2_companion_mps_explicit_units_never_blind_guess() {
     // Case A: dE/dt = 0.5 with explicit `dE/dt unit = mV/s` -> MUST be 0.0005 V/s (not 0.5 V/s!)
     let mpr_a = dir.path().join("slow_cv_C01.mpr");
     let mps_a = dir.path().join("slow_cv.mps");
-    let dummy_rows: Vec<(u8, Vec<f64>)> = (0..30)
+    let slow_rows: Vec<(u8, Vec<f64>)> = (0..30)
         .map(|i| (0u8, vec![i as f64, 0.1 + 0.0005 * i as f64, 0.2]))
         .collect();
-    write_synthetic_mpr_with_params(&mpr_a, false, 0x06, &[4, 6, 8], &dummy_rows, &[], None)
+    write_synthetic_mpr_with_params(&mpr_a, false, 0x06, &[4, 6, 8], &slow_rows, &[], None)
         .unwrap();
     fs::write(
         &mps_a,
@@ -180,7 +174,13 @@ E2 (V)              0.900\n",
     // Case B: dE/dt = 2.0 with explicit `dE/dt unit = V/s` -> MUST be 2.0 V/s (not 0.002 V/s!)
     let mpr_b = dir.path().join("fast_cv_C01.mpr");
     let mps_b = dir.path().join("fast_cv.mps");
-    write_synthetic_mpr_with_params(&mpr_b, false, 0x06, &[4, 6, 8], &dummy_rows, &[], None)
+    let fast_rows: Vec<(u8, Vec<f64>)> = (0..30)
+        .map(|i| {
+            let t = i as f64 * 0.01;
+            (0u8, vec![t, 0.1 + 2.0 * t, 0.25])
+        })
+        .collect();
+    write_synthetic_mpr_with_params(&mpr_b, false, 0x06, &[4, 6, 8], &fast_rows, &[], None)
         .unwrap();
     fs::write(
         &mps_b,
@@ -773,6 +773,7 @@ fn autolab_bridge_graceful_fallback_and_mock_simulator_streaming() {
     let cfg = LiveMeasurementConfig {
         technique: "EIS".to_string(),
         nox_procedure_path: None,
+        hardware_setup_path: None,
         e_min_v: -0.2,
         e_max_v: 0.6,
         scan_rate_v_s: 0.1,
