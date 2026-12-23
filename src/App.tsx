@@ -179,6 +179,10 @@ export const App: React.FC = () => {
         onOpenThemeStudio={() => setThemeModalOpen(true)}
         onOpenInstrument={() => setInstrumentModalOpen(true)}
         liveInstrumentActive={inst.liveInstrumentActive}
+        halConnected={inst.halConnected}
+        halAnyRunning={inst.halAnyRunning}
+        estopLatched={inst.estopLatched}
+        onTriggerEstop={() => void inst.triggerGlobalEstop()}
         leftOpen={leftOpen}
         rightOpen={rightOpen}
         onToggleLeft={() => setLeftOpen((v) => !v)}
@@ -508,6 +512,12 @@ export const App: React.FC = () => {
         onWatchStatusChange={inst.setWatchStatus}
         sessionStatus={inst.sessionStatus}
         onSessionStatusChange={inst.setSessionStatus}
+        halStatus={inst.halStatus}
+        onHalStatusChange={inst.setHalStatus}
+        onSelectDataset={(datasetId) => {
+          ws.setActiveId(datasetId);
+          setMobileTab("plot");
+        }}
       />
     </div>
   );

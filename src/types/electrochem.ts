@@ -549,12 +549,30 @@ export interface WatchEvent {
   timestamp_iso8601: string;
 }
 
+export interface LiveChannelSnapshot {
+  channel_key: string;
+  channel_label: string;
+  dataset_id: string;
+  dataset_name: string;
+  source_path: string;
+  technique: string;
+  current_e_we_v: number | null;
+  current_i_a: number | null;
+  cycle_count: number;
+  point_count: number;
+  last_updated_iso8601: string;
+  last_updated_epoch_ms: number;
+  incremental_tail_used: boolean;
+  live_diagnostics?: Diagnostic[];
+}
+
 export interface WatchFolderStatus {
   supported: boolean;
   active: boolean;
   folder_path: string | null;
   watched_files_count: number;
   recent_events: WatchEvent[];
+  channels?: LiveChannelSnapshot[];
 }
 
 export type ConnectionMode = "AutolabSdk" | "MockSimulator";
@@ -659,4 +677,160 @@ export interface ProjectLoadResult {
   loaded_datasets: DatasetSummary[];
   missing_files: MissingProjectFile[];
   hash_mismatches: string[];
+}
+
+// =========================================================================
+// v1.5.0 Universal Open Instrument Hub (HAL) Types
+// =========================================================================
+
+export type InstrumentState = "Disconnected" | "Idle" | "Armed" | "Running" | "Fault";
+
+export type DriverKind =
+  | "VirtualPotentiostat"
+  | "BioLogicOleCom"
+  | "BioLogicEcLib"
+  | "MetrohmAutolab"
+  | "ExternalPlugin";
+
+export interface ChannelCapabilities {
+  channel_id: number;
+  label: string;
+  e_min_v: number;
+  e_max_v: number;
+  i_max_a: number;
+  has_eis: boolean;
+  state: InstrumentState;
+  active_dataset_id?: string | null;
+  current_step_index?: number | null;
+  points_streamed?: number;
+  progress_pct?: number;
+}
+
+export interface DeviceCapabilities {
+  driver_id: string;
+  model: string;
+  vendor: string;
+  serial_number: string | null;
+  channels: ChannelCapabilities[];
+  supports_sequence: boolean;
+  supports_pause: boolean;
+}
+
+export type ExperimentStep =
+  | { technique: "OCV"; duration_s: number; sample_interval_s: number }
+  | {
+      technique: "CV";
+      e_start_v: number;
+      e_vertex1_v: number;
+      e_vertex2_v: number;
+      e_end_v: number;
+      scan_rate_v_s: number;
+      cycles: number;
+    }
+  | { technique: "LSV"; e_start_v: number; e_end_v: number; scan_rate_v_s: number }
+  | {
+      technique: "GCD";
+      current_a: number;
+      e_min_v: number;
+      e_max_v: number;
+      cycles: number;
+      rest_s: number;
+    }
+  | {
+      technique: "PEIS";
+      dc_potential_v: number;
+      amplitude_mv: number;
+      f_start_hz: number;
+      f_end_hz: number;
+      points_per_decade: number;
+    }
+  | {
+      technique: "GEIS";
+      dc_current_a: number;
+      amplitude_a: number;
+      f_start_hz: number;
+      f_end_hz: number;
+      points_per_decade: number;
+    };
+
+export interface ExperimentSequence {
+  schema_version: string;
+  name: string;
+  description: string;
+  preset_id?: string | null;
+  steps: ExperimentStep[];
+  created_at_iso8601: string;
+}
+
+export interface SafetyViolation {
+  step_index: number | null;
+  code: string;
+  detail: string;
+}
+
+export interface SafetyCheckReport {
+  ok: boolean;
+  estimated_duration_s: number;
+  violations: SafetyViolation[];
+}
+
+export interface EStopEvent {
+  timestamp_iso8601: string;
+  driver_id: string;
+  stopped_channels: number[];
+  reason: string;
+}
+
+export interface BioLogicProbeResult {
+  platform: string;
+  olecom_supported_platform: boolean;
+  olecom_available: boolean;
+  detected_eclab_exe: string | null;
+  eclib_supported_platform: boolean;
+  eclib_available: boolean;
+  detected_eclib_dll: string | null;
+}
+
+export interface DriverPluginManifest {
+  id: string;
+  name: string;
+  vendor: string;
+  version: string;
+  protocol_version: string;
+  executable: string;
+  args: string[];
+  description?: string | null;
+  manifest_dir?: string | null;
+  manifest_path?: string | null;
+}
+
+export interface HalEnvironmentProbe {
+  biologic: BioLogicProbeResult;
+  autolab: InstrumentBridgeStatus;
+  plugins: DriverPluginManifest[];
+}
+
+export interface HalConnectRequest {
+  driver_kind?: DriverKind;
+  address?: string | null;
+  eclab_path?: string | null;
+  eclib_dll_path?: string | null;
+  autolab_sdk_path?: string | null;
+  plugin_id?: string | null;
+  plugin_dir?: string | null;
+}
+
+export interface HalHubStatus {
+  connected: boolean;
+  driver_kind: DriverKind | null;
+  capabilities: DeviceCapabilities | null;
+  any_running: boolean;
+  estop_latched: boolean;
+  estop_log: EStopEvent[];
+  last_error: string | null;
+}
+
+export interface HalStreamUpdate {
+  status: HalHubStatus;
+  dataset: DatasetSummary | null;
 }

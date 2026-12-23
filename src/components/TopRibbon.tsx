@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  AlertOctagon,
   Contrast,
   Cpu,
   Download,
@@ -14,7 +15,7 @@ import {
   Sliders,
   Sparkles,
 } from "lucide-react";
-import { LOCALES, SUPPORTED_LOCALES, useI18n, type LocaleId } from "../i18n";
+import { LOCALES, useI18n, type LocaleId } from "../i18n";
 import { useTheme, type ThemeMode } from "../theme";
 
 interface TopRibbonProps {
@@ -27,6 +28,10 @@ interface TopRibbonProps {
   onOpenThemeStudio: () => void;
   onOpenInstrument?: () => void;
   liveInstrumentActive?: boolean;
+  halConnected?: boolean;
+  halAnyRunning?: boolean;
+  estopLatched?: boolean;
+  onTriggerEstop?: () => void;
   leftOpen: boolean;
   rightOpen: boolean;
   onToggleLeft: () => void;
@@ -44,14 +49,21 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
   onOpenThemeStudio,
   onOpenInstrument,
   liveInstrumentActive = false,
+  halConnected = false,
+  halAnyRunning = false,
+  estopLatched = false,
+  onTriggerEstop,
   leftOpen,
   rightOpen,
   onToggleLeft,
   onToggleRight,
   hasActiveDataset,
 }) => {
-  const { locale, setLocale, t } = useI18n();
+  const { locale, availableLocales, setLocale, t } = useI18n();
   const { mode, setMode, toggleHybridCanvasInvert } = useTheme();
+  const showGlobalEstop = Boolean(
+    onTriggerEstop && (halConnected || halAnyRunning || estopLatched)
+  );
 
   return (
     <header
@@ -94,7 +106,7 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
         </div>
       </div>
 
-      {/* Center: Primary Actions */}
+      {/* Center: Primary Actions + Persistent Global Red E-STOP when instrument connected */}
       <div className="flex items-center gap-1.5 overflow-x-auto">
         <button
           type="button"
@@ -141,6 +153,7 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
         {onOpenInstrument && (
           <button
             type="button"
+            data-testid="ribbon-instrument-btn"
             onClick={onOpenInstrument}
             className="ec-btn relative"
             title={t("inst.modalTitle")}
@@ -150,6 +163,20 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
             {liveInstrumentActive && (
               <span className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
             )}
+          </button>
+        )}
+        {showGlobalEstop && (
+          <button
+            type="button"
+            data-testid="global-estop-btn"
+            onClick={onTriggerEstop}
+            className={`ec-btn font-bold shrink-0 !border-red-500 !bg-red-600 !text-white hover:!bg-red-700 ${
+              halAnyRunning ? "animate-pulse" : ""
+            }`}
+            title={t("hub.estopTitle")}
+          >
+            <AlertOctagon size={14} />
+            <span>{t("hub.estopBtn")}</span>
           </button>
         )}
         <button
@@ -164,7 +191,7 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
         </button>
       </div>
 
-      {/* Right: Language & 4-Mode Theme Controls */}
+      {/* Right: Extensible Language Selector & 4-Mode Theme Controls */}
       <div className="flex items-center gap-1.5 shrink-0">
         <div className="flex items-center gap-1">
           <Globe size={13} style={{ color: "var(--ec-text-muted)" }} className="hidden sm:block" />
@@ -174,9 +201,9 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
             onChange={(e) => setLocale(e.target.value as LocaleId)}
             className="ec-input !py-1 !text-xs"
           >
-            {SUPPORTED_LOCALES.map((loc) => (
+            {availableLocales.map((loc) => (
               <option key={loc} value={loc}>
-                {LOCALES[loc].label}
+                {LOCALES[loc]?.label ?? loc}
               </option>
             ))}
           </select>

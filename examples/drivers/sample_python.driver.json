@@ -1,0 +1,10 @@
+{
+  "id": "sample-python-driver",
+  "name": "OpenLab-PY100 Sample Driver",
+  "vendor": "Community Python Sidecar",
+  "version": "1.0.0",
+  "protocol_version": "1.0",
+  "executable": "python3",
+  "args": ["sample_python_driver.py"],
+  "description": "Reference ~50-line Python JSON-RPC 2.0 Sidecar template for connecting CHI, Gamry, PalmSens, Ivium, or custom potentiostats."
+}

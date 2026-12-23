@@ -1698,6 +1698,173 @@ impl MprMmapHandle {
         infer_missing_params_from_signals(&mut ds);
         Ok(ds)
     }
+
+    /// Compute a stable FNV-1a layout fingerprint over column schema, `abs_rows_offset`, and `row_size`
+    /// (invariant when EC-Lab appends rows and increments `declared_pts` / module length).
+    pub fn layout_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&mut h, &(self.layout.abs_rows_offset as u64).to_le_bytes());
+        mix(&mut h, &(self.layout.row_size as u64).to_le_bytes());
+        mix(&mut h, &[u8::from(self.layout.has_flags)]);
+        for f in &self.layout.fields {
+            mix(&mut h, f.name.as_bytes());
+            mix(&mut h, &(f.offset as u64).to_le_bytes());
+            mix(&mut h, &[f.dtype.byte_size() as u8]);
+        }
+        h
+    }
+
+    /// Snapshot the current tail cursor `(file_size, last_row_count, layout_fingerprint)` for incremental tail reads.
+    pub fn tail_cursor(&self) -> MprTailCursor {
+        MprTailCursor {
+            file_size: self.mmap.len() as u64,
+            abs_rows_offset: self.layout.abs_rows_offset,
+            row_size: self.layout.row_size,
+            last_row_count: self.layout.n_points,
+            layout_fingerprint: self.layout_fingerprint(),
+        }
+    }
+
+    /// Zero-copy incremental tail read for a growing `.mpr` file.
+    /// Reads ONLY complete rows `[prev.last_row_count .. new_row_count]` via `memmap2`
+    /// while skipping any half-written trailing row bytes and falling back to full reload if
+    /// the file shrank or its column layout changed.
+    pub fn read_incremental_tail(
+        path: &Path,
+        prev: &MprTailCursor,
+    ) -> Result<IncrementalMprUpdate> {
+        let handle = Self::open(path)?;
+        let cur_size = handle.mmap.len() as u64;
+        let row_size = handle.layout.row_size;
+        let base = handle.layout.abs_rows_offset;
+        if row_size == 0
+            || cur_size < prev.file_size
+            || base != prev.abs_rows_offset
+            || row_size != prev.row_size
+            || handle.layout_fingerprint() != prev.layout_fingerprint
+        {
+            return Ok(IncrementalMprUpdate::FullReloadRequired);
+        }
+
+        // Check whether another MODULE (e.g. VMP loop / VMP LOG) follows VMP data.
+        // If VMP data is the trailing module (active live EC-Lab write), count complete
+        // physical rows up to EOF even before EC-Lab flushes the header `n_points` field,
+        // automatically ignoring any incomplete trailing partial row (< row_size bytes).
+        let physical_complete_rows = handle.mmap.len().saturating_sub(base) / row_size;
+        let has_subsequent_module = scan_mpr_modules(&handle.mmap)
+            .map(|mods| mods.values().any(|m| m.data_start > base))
+            .unwrap_or(true);
+        let end_row = if has_subsequent_module {
+            handle.layout.n_points.min(physical_complete_rows)
+        } else {
+            handle.layout.n_points.max(physical_complete_rows).min(physical_complete_rows)
+        };
+
+        if end_row < prev.last_row_count {
+            return Ok(IncrementalMprUpdate::FullReloadRequired);
+        }
+
+        let start_row = prev.last_row_count;
+        let mut next_cursor = handle.tail_cursor();
+        next_cursor.last_row_count = end_row;
+        if end_row == start_row {
+            return Ok(IncrementalMprUpdate::NoNewRows(next_cursor));
+        }
+
+        let slice_start = base.saturating_add(start_row.saturating_mul(row_size));
+        let slice_end = base.saturating_add(end_row.saturating_mul(row_size));
+        if slice_end > handle.mmap.len() || slice_start > slice_end {
+            return Ok(IncrementalMprUpdate::FullReloadRequired);
+        }
+
+        let raw = &handle.mmap[slice_start..slice_end];
+        let delta_n = end_row - start_row;
+        let mut batch = MprTailBatch {
+            rows_added: delta_n,
+            new_cursor: next_cursor,
+            ..Default::default()
+        };
+
+        for f in &handle.layout.fields {
+            let mut vals = Vec::with_capacity(delta_n);
+            for i in 0..delta_n {
+                let off = i * row_size + f.offset;
+                if off + f.dtype.byte_size() <= raw.len() {
+                    vals.push(f.dtype.read_f64(&raw[off..]));
+                }
+            }
+            let lower = f.name.to_lowercase();
+            match lower.as_str() {
+                "time/s" | "t/s" if batch.time_s.is_empty() => batch.time_s = vals,
+                "ewe/v" | "<ewe>/v" if batch.e_we_v.is_empty() => batch.e_we_v = vals,
+                "ece/v" | "<ece>/v" if batch.e_ce_v.is_none() => batch.e_ce_v = Some(vals),
+                "i/ma" | "<i>/ma" if batch.current_a.is_empty() => {
+                    batch.current_a = vals.into_iter().map(|v| v * 1e-3).collect();
+                }
+                "|i|/a" if batch.current_a.is_empty() => batch.current_a = vals,
+                "(q-qo)/ma.h" | "q charge/discharge/ma.h" | "capacity/ma.h"
+                    if batch.charge_c.is_none() =>
+                {
+                    batch.charge_c = Some(vals.into_iter().map(|v| v * 3.6).collect());
+                }
+                "(q-qo)/c" if batch.charge_c.is_none() => batch.charge_c = Some(vals),
+                "freq/hz" if batch.freq_hz.is_none() => batch.freq_hz = Some(vals),
+                "re(z)/ohm" if batch.z_re_ohm.is_none() => batch.z_re_ohm = Some(vals),
+                "-im(z)/ohm" if batch.z_im_ohm.is_none() => {
+                    batch.z_im_ohm = Some(vals.into_iter().map(|v| -v).collect());
+                }
+                "rwe/ohm" | "r/ohm" | "rapp/ohm" if batch.r_we_ohm.is_none() => {
+                    batch.r_we_ohm = Some(vals);
+                }
+                "temp/c" if batch.temp_k.is_none() => {
+                    batch.temp_k = Some(vals.into_iter().map(|v| v + 273.15).collect());
+                }
+                _ => {}
+            }
+        }
+
+        Ok(IncrementalMprUpdate::Appended(Box::new(batch)))
+    }
+}
+
+/// Cursor tracking the exact end of the last complete row read from a growing `.mpr` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MprTailCursor {
+    pub file_size: u64,
+    pub abs_rows_offset: usize,
+    pub row_size: usize,
+    pub last_row_count: usize,
+    pub layout_fingerprint: u64,
+}
+
+/// Newly appended canonical SI columns decoded exclusively from the tail of a growing `.mpr` file.
+#[derive(Debug, Clone, Default)]
+pub struct MprTailBatch {
+    pub rows_added: usize,
+    pub time_s: Vec<f64>,
+    pub e_we_v: Vec<f64>,
+    pub e_ce_v: Option<Vec<f64>>,
+    pub current_a: Vec<f64>,
+    pub charge_c: Option<Vec<f64>>,
+    pub freq_hz: Option<Vec<f64>>,
+    pub z_re_ohm: Option<Vec<f64>>,
+    pub z_im_ohm: Option<Vec<f64>>,
+    pub r_we_ohm: Option<Vec<f64>>,
+    pub temp_k: Option<Vec<f64>>,
+    pub new_cursor: MprTailCursor,
+}
+
+#[derive(Debug, Clone)]
+pub enum IncrementalMprUpdate {
+    Appended(Box<MprTailBatch>),
+    NoNewRows(MprTailCursor),
+    FullReloadRequired,
 }
 
 /// Read BioLogic `.mpr`, `.mps`, `.mpt`, or `.mpl` into canonical `ElectrochemDataset`.

@@ -55,8 +55,10 @@ use crate::ingest::generic_text::{inspect_text_file, CustomImportProfile, TextPr
 use crate::ingest::load_dataset;
 #[cfg(feature = "gui")]
 use crate::instrument::{
-    AutolabBridgeManager, ConnectionMode, InstrumentBridgeStatus, InstrumentSessionStatus,
-    LiveMeasurementConfig, WatchFolderManager, WatchFolderStatus,
+    builtin_recipe_presets, load_recipe_file, save_recipe_file, AutolabBridgeManager,
+    ConnectionMode, ExperimentSequence, HalConnectRequest, HalEnvironmentProbe, HalHubStatus,
+    InstrumentBridgeStatus, InstrumentHubManager, InstrumentSessionStatus, LiveMeasurementConfig,
+    SafetyCheckReport, WatchFolderManager, WatchFolderStatus,
 };
 #[cfg(feature = "gui")]
 use crate::ir::{DownsampledSeries, PhysicalMetadata};
@@ -1052,7 +1054,7 @@ mod tauri_commands {
 
     #[tauri::command]
     pub fn instrument_status_cmd(
-        bridge: State<'_, AutolabBridgeManager>,
+        bridge: State<'_, Arc<AutolabBridgeManager>>,
     ) -> InstrumentSessionStatus {
         bridge.status()
     }
@@ -1061,14 +1063,14 @@ mod tauri_commands {
     pub fn instrument_connect_cmd(
         mode: ConnectionMode,
         custom_sdk_path: Option<String>,
-        bridge: State<'_, AutolabBridgeManager>,
+        bridge: State<'_, Arc<AutolabBridgeManager>>,
     ) -> Result<InstrumentSessionStatus, String> {
         bridge.connect(mode, custom_sdk_path.as_deref())
     }
 
     #[tauri::command]
     pub fn instrument_disconnect_cmd(
-        bridge: State<'_, AutolabBridgeManager>,
+        bridge: State<'_, Arc<AutolabBridgeManager>>,
     ) -> InstrumentSessionStatus {
         bridge.disconnect()
     }
@@ -1078,7 +1080,7 @@ mod tauri_commands {
         config: LiveMeasurementConfig,
         app: AppHandle,
         state: State<'_, Arc<WorkspaceState>>,
-        bridge: State<'_, AutolabBridgeManager>,
+        bridge: State<'_, Arc<AutolabBridgeManager>>,
     ) -> Result<InstrumentSessionStatus, String> {
         let ws = Arc::clone(&state);
         bridge.start_measurement(config, ws, move |update| {
@@ -1088,9 +1090,146 @@ mod tauri_commands {
 
     #[tauri::command]
     pub fn instrument_stop_measurement_cmd(
-        bridge: State<'_, AutolabBridgeManager>,
+        bridge: State<'_, Arc<AutolabBridgeManager>>,
     ) -> InstrumentSessionStatus {
         bridge.stop_measurement()
+    }
+
+    // --- Universal Open Instrument Hub (HAL) Commands ---
+
+    #[tauri::command]
+    pub fn hal_probe_drivers_cmd(
+        eclab_path: Option<String>,
+        eclib_dll_path: Option<String>,
+        autolab_sdk_path: Option<String>,
+        plugin_dir: Option<String>,
+    ) -> HalEnvironmentProbe {
+        InstrumentHubManager::probe_environment(
+            eclab_path.as_deref(),
+            eclib_dll_path.as_deref(),
+            autolab_sdk_path.as_deref(),
+            plugin_dir.as_deref(),
+        )
+    }
+
+    #[tauri::command]
+    pub fn hal_status_cmd(hub: State<'_, InstrumentHubManager>) -> HalHubStatus {
+        hub.status()
+    }
+
+    #[tauri::command]
+    pub fn hal_connect_cmd(
+        request: HalConnectRequest,
+        hub: State<'_, InstrumentHubManager>,
+    ) -> Result<HalHubStatus, String> {
+        hub.connect(&request)
+    }
+
+    #[tauri::command]
+    pub fn hal_disconnect_cmd(hub: State<'_, InstrumentHubManager>) -> HalHubStatus {
+        hub.disconnect()
+    }
+
+    #[tauri::command]
+    pub fn hal_preflight_check_cmd(
+        channel_id: u32,
+        sequence: ExperimentSequence,
+        hub: State<'_, InstrumentHubManager>,
+    ) -> Result<SafetyCheckReport, String> {
+        hub.preflight_check(channel_id, &sequence)
+    }
+
+    #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
+    pub fn hal_start_sequence_cmd(
+        channel_id: u32,
+        sequence: ExperimentSequence,
+        olecom_export_dir: Option<String>,
+        autolab_nox_path: Option<String>,
+        autolab_hw_setup_path: Option<String>,
+        app: AppHandle,
+        state: State<'_, Arc<WorkspaceState>>,
+        watcher: State<'_, WatchFolderManager>,
+        hub: State<'_, InstrumentHubManager>,
+    ) -> Result<HalHubStatus, String> {
+        let export_pb = olecom_export_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+
+        // When BioLogic OLECOM writes into an export directory, automatically attach Scheme A Live View
+        if let Some(ref dir) = export_pb {
+            if dir.is_dir() && !watcher.status().active {
+                let app_w = app.clone();
+                let ws_w = Arc::clone(&state);
+                let _ = watcher.start(dir.clone(), ws_w, 800, move |ev, summary| {
+                    let _ = app_w.emit(
+                        "watch-folder-updated",
+                        serde_json::json!({ "event": ev, "dataset": summary }),
+                    );
+                });
+            }
+        }
+
+        let ws = Arc::clone(&state);
+        let app_stream = app.clone();
+        hub.start_sequence(
+            channel_id,
+            sequence,
+            ws,
+            export_pb,
+            autolab_nox_path,
+            autolab_hw_setup_path,
+            18,
+            move |update| {
+                let _ = app_stream.emit("hal-stream-update", &update);
+            },
+        )
+    }
+
+    #[tauri::command]
+    pub fn hal_stop_channel_cmd(
+        channel_id: u32,
+        hub: State<'_, InstrumentHubManager>,
+    ) -> HalHubStatus {
+        hub.stop_channel(channel_id)
+    }
+
+    #[tauri::command]
+    pub fn hal_estop_cmd(
+        reason: Option<String>,
+        app: AppHandle,
+        hub: State<'_, InstrumentHubManager>,
+    ) -> HalHubStatus {
+        let st = hub.trigger_estop(reason.as_deref().unwrap_or("user_estop"));
+        let _ = app.emit(
+            "hal-stream-update",
+            serde_json::json!({ "status": st, "dataset": null }),
+        );
+        st
+    }
+
+    #[tauri::command]
+    pub fn hal_reset_estop_cmd(hub: State<'_, InstrumentHubManager>) -> HalHubStatus {
+        hub.reset_estop()
+    }
+
+    #[tauri::command]
+    pub fn hal_builtin_recipes_cmd() -> Vec<ExperimentSequence> {
+        builtin_recipe_presets()
+    }
+
+    #[tauri::command]
+    pub fn hal_save_recipe_cmd(
+        target_path: String,
+        sequence: ExperimentSequence,
+    ) -> Result<String, String> {
+        save_recipe_file(&PathBuf::from(&target_path), &sequence).map_err(String::from)
+    }
+
+    #[tauri::command]
+    pub fn hal_load_recipe_cmd(path: String) -> Result<ExperimentSequence, String> {
+        load_recipe_file(&PathBuf::from(&path)).map_err(String::from)
     }
 }
 
@@ -1098,12 +1237,16 @@ mod tauri_commands {
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let autolab = Arc::new(AutolabBridgeManager::default());
+    let hub = InstrumentHubManager::new(Arc::clone(&autolab));
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .manage(Arc::new(WorkspaceState::default()))
         .manage(WatchFolderManager::default())
-        .manage(AutolabBridgeManager::default())
+        .manage(autolab)
+        .manage(hub)
         .invoke_handler(tauri::generate_handler![
             tauri_commands::load_file_cmd,
             tauri_commands::inspect_text_preview_cmd,
@@ -1150,6 +1293,18 @@ pub fn run() {
             tauri_commands::instrument_disconnect_cmd,
             tauri_commands::instrument_start_measurement_cmd,
             tauri_commands::instrument_stop_measurement_cmd,
+            tauri_commands::hal_probe_drivers_cmd,
+            tauri_commands::hal_status_cmd,
+            tauri_commands::hal_connect_cmd,
+            tauri_commands::hal_disconnect_cmd,
+            tauri_commands::hal_preflight_check_cmd,
+            tauri_commands::hal_start_sequence_cmd,
+            tauri_commands::hal_stop_channel_cmd,
+            tauri_commands::hal_estop_cmd,
+            tauri_commands::hal_reset_estop_cmd,
+            tauri_commands::hal_builtin_recipes_cmd,
+            tauri_commands::hal_save_recipe_cmd,
+            tauri_commands::hal_load_recipe_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("Failed to launch ElectroChem Studio Tauri runtime");

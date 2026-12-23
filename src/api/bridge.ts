@@ -16,12 +16,16 @@ import type {
   EisBodeSpectrum,
   EisCircuitRecommendation,
   EisInitialGuessResult,
+  ExperimentSequence,
   ExportFormat,
   GcdAnalysisResult,
   GcdCycleIrProfile,
   GcdCycleMetrics,
   GittResult,
   GroupKineticsResult,
+  HalConnectRequest,
+  HalEnvironmentProbe,
+  HalHubStatus,
   InstrumentBridgeStatus,
   InstrumentSessionStatus,
   LinKkResult,
@@ -33,6 +37,7 @@ import type {
   ProjectLoadResult,
   PublicationPreset,
   RetentionBaseMode,
+  SafetyCheckReport,
   TextPreview,
   TrasattiResult,
   WatchFolderStatus,
@@ -98,6 +103,37 @@ export async function pickProjectSaveNative(defaultName = "workspace.ecproj"): P
     filters: [{ name: "ElectroChem Studio Project", extensions: ["ecproj"] }],
   });
   return chosen ?? null;
+}
+
+export async function pickRecipeOpenNative(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "ElectroChem Recipe", extensions: ["json"] }],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected[0] ?? null : selected;
+}
+
+export async function pickRecipeSaveNative(
+  defaultName = "experiment.ecrecipe.json"
+): Promise<string | null> {
+  if (!isTauriRuntime()) return defaultName;
+  const chosen = await save({
+    defaultPath: defaultName,
+    filters: [{ name: "ElectroChem Recipe", extensions: ["json"] }],
+  });
+  return chosen ?? null;
+}
+
+export async function pickDllFileNative(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "BioLogic EClib64 DLL", extensions: ["dll"] }],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected[0] ?? null : selected;
 }
 
 export async function pickFolderNative(): Promise<string | null> {
@@ -488,4 +524,64 @@ export const backend = {
 
   instrumentStopMeasurement: (): Promise<InstrumentSessionStatus> =>
     invoke("instrument_stop_measurement_cmd"),
+
+  // --- Universal Open Instrument Hub (HAL) ---
+
+  halProbeDrivers: (opts?: {
+    eclabPath?: string | null;
+    eclibDllPath?: string | null;
+    autolabSdkPath?: string | null;
+    pluginDir?: string | null;
+  }): Promise<HalEnvironmentProbe> =>
+    invoke("hal_probe_drivers_cmd", {
+      eclabPath: opts?.eclabPath ?? null,
+      eclibDllPath: opts?.eclibDllPath ?? null,
+      autolabSdkPath: opts?.autolabSdkPath ?? null,
+      pluginDir: opts?.pluginDir ?? null,
+    }),
+
+  halStatus: (): Promise<HalHubStatus> => invoke("hal_status_cmd"),
+
+  halConnect: (request: HalConnectRequest): Promise<HalHubStatus> =>
+    invoke("hal_connect_cmd", { request }),
+
+  halDisconnect: (): Promise<HalHubStatus> => invoke("hal_disconnect_cmd"),
+
+  halPreflightCheck: (
+    channelId: number,
+    sequence: ExperimentSequence
+  ): Promise<SafetyCheckReport> =>
+    invoke("hal_preflight_check_cmd", { channelId, sequence }),
+
+  halStartSequence: (opts: {
+    channelId: number;
+    sequence: ExperimentSequence;
+    olecomExportDir?: string | null;
+    autolabNoxPath?: string | null;
+    autolabHwSetupPath?: string | null;
+  }): Promise<HalHubStatus> =>
+    invoke("hal_start_sequence_cmd", {
+      channelId: opts.channelId,
+      sequence: opts.sequence,
+      olecomExportDir: opts.olecomExportDir ?? null,
+      autolabNoxPath: opts.autolabNoxPath ?? null,
+      autolabHwSetupPath: opts.autolabHwSetupPath ?? null,
+    }),
+
+  halStopChannel: (channelId: number): Promise<HalHubStatus> =>
+    invoke("hal_stop_channel_cmd", { channelId }),
+
+  halEstop: (reason?: string | null): Promise<HalHubStatus> =>
+    invoke("hal_estop_cmd", { reason: reason ?? null }),
+
+  halResetEstop: (): Promise<HalHubStatus> => invoke("hal_reset_estop_cmd"),
+
+  halBuiltinRecipes: (): Promise<ExperimentSequence[]> =>
+    invoke("hal_builtin_recipes_cmd"),
+
+  halSaveRecipe: (targetPath: string, sequence: ExperimentSequence): Promise<string> =>
+    invoke("hal_save_recipe_cmd", { targetPath, sequence }),
+
+  halLoadRecipe: (path: string): Promise<ExperimentSequence> =>
+    invoke("hal_load_recipe_cmd", { path }),
 };
