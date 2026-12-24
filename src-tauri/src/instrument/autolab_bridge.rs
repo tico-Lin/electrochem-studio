@@ -406,6 +406,12 @@ impl AutolabBridgeManager {
 
         match mode {
             ConnectionMode::MockSimulator => {
+                crate::logger::log_info(
+                    crate::logger::LogCategory::Instrument,
+                    None,
+                    "Connected to Autolab Mock Live Simulator",
+                    None,
+                );
                 let mut g = lock_unpoisoned(&self.inner);
                 g.connected = true;
                 g.running = false;
@@ -420,9 +426,27 @@ impl AutolabBridgeManager {
             ConnectionMode::AutolabSdk => {
                 let probe = Self::probe_sdk(custom_sdk_path);
                 if !probe.sdk_supported_platform {
+                    crate::logger::log_warn(
+                        crate::logger::LogCategory::Instrument,
+                        None,
+                        format!(
+                            "Autolab SDK connect rejected on non-Windows host ({})",
+                            probe.platform
+                        ),
+                        Some("Use Live View (Watch Folder) or VirtualPotentiostat on non-Windows.".to_string()),
+                    );
                     return Err("instErr.SDK_WINDOWS_ONLY".to_string());
                 }
                 let Some(dll_path) = probe.detected_sdk_path else {
+                    crate::logger::log_error(
+                        crate::logger::LogCategory::Instrument,
+                        None,
+                        "Autolab SDK DLL (EcoChemie.Autolab.Sdk.dll) not found",
+                        Some(format!(
+                            "custom_path={:?}; checked Program Files\\Metrohm Autolab\\autolabsdk and NOVA 2.1",
+                            custom_sdk_path
+                        )),
+                    );
                     return Err("instErr.SDK_NOT_FOUND".to_string());
                 };
                 let ps_exe = probe
@@ -430,8 +454,26 @@ impl AutolabBridgeManager {
                     .unwrap_or_else(|| "powershell.exe".to_string());
                 #[cfg(target_os = "windows")]
                 {
-                    verify_windows_sdk_dll(&ps_exe, &dll_path)?;
+                    if let Err(err) = verify_windows_sdk_dll(&ps_exe, &dll_path) {
+                        crate::logger::log_error(
+                            crate::logger::LogCategory::Instrument,
+                            None,
+                            format!("Autolab SDK verification failed for '{dll_path}'"),
+                            Some(format!("powershell={ps_exe}; error={err}")),
+                        );
+                        return Err(err);
+                    }
                 }
+                crate::logger::log_info(
+                    crate::logger::LogCategory::Instrument,
+                    None,
+                    format!("Connected to Metrohm Autolab SDK ('{dll_path}')"),
+                    Some(format!(
+                        "powershell={ps_exe}; is_32bit={:?}; setups={}",
+                        probe.sdk_is_32bit,
+                        probe.available_hardware_setups.len()
+                    )),
+                );
                 let mut g = lock_unpoisoned(&self.inner);
                 g.connected = true;
                 g.running = false;

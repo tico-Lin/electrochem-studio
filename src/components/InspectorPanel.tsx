@@ -251,30 +251,71 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </button>
               )}
             </div>
-            <div className="max-h-48 overflow-y-auto">
-              <table className="w-full text-[10px] font-mono">
-                <thead className="sticky top-0 ec-panel-elevated">
-                  <tr style={{ color: "var(--ec-text-muted)" }}>
-                    <th className="text-left">#</th>
-                    <th className="text-right">C_IEC</th>
-                    <th className="text-right">CE%</th>
-                    <th className="text-right">Ret%</th>
-                    <th className="text-right">IR(mV)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {results.gcd.cycles.map((c) => (
-                    <tr key={c.cycle}>
-                      <td>{c.cycle}</td>
-                      <td className="text-right">{c.c_mass_iec_f_g.toFixed(1)}</td>
-                      <td className="text-right">{c.coulombic_efficiency_pct.toFixed(1)}</td>
-                      <td className="text-right">{c.retention_pct.toFixed(1)}</td>
-                      <td className="text-right">{(c.ir_drop_v * 1e3).toFixed(1)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            {(() => {
+              const cycles = results.gcd.cycles;
+              const firstC = cycles[0];
+              const lastC = cycles[cycles.length - 1];
+              const baseC =
+                cycles.find((c) => c.cycle === results.gcd!.retention_base_cycle) ?? firstC;
+              const avgCe =
+                cycles.reduce((acc, c) => acc + c.coulombic_efficiency_pct, 0) /
+                Math.max(1, cycles.length);
+
+              const landmarks: { key: string; label: string; row: typeof firstC }[] = [
+                { key: "first", label: t("gcd.summaryFirst"), row: firstC },
+              ];
+              if (baseC && baseC.cycle !== firstC.cycle) {
+                landmarks.push({ key: "base", label: t("gcd.summaryBase"), row: baseC });
+              }
+              if (lastC && lastC.cycle !== firstC.cycle && lastC.cycle !== baseC.cycle) {
+                landmarks.push({ key: "latest", label: t("gcd.summaryLatest"), row: lastC });
+              }
+
+              return (
+                <div data-testid="inspector-gcd-summary" className="space-y-1.5">
+                  <div className="grid grid-cols-2 gap-1 font-mono text-[10px]">
+                    <div
+                      className="rounded border px-1.5 py-1"
+                      style={{ borderColor: "var(--ec-border)", backgroundColor: "var(--ec-bg)" }}
+                    >
+                      <span style={{ color: "var(--ec-text-muted)" }}>{t("gcd.totalCycles")}: </span>
+                      <strong>{cycles.length}</strong>
+                    </div>
+                    <div
+                      className="rounded border px-1.5 py-1"
+                      style={{ borderColor: "var(--ec-border)", backgroundColor: "var(--ec-bg)" }}
+                    >
+                      <span style={{ color: "var(--ec-text-muted)" }}>{t("gcd.summaryAvgCe")}: </span>
+                      <strong>{avgCe.toFixed(2)}%</strong>
+                    </div>
+                  </div>
+                  <table className="w-full text-[10px] font-mono">
+                    <thead>
+                      <tr style={{ color: "var(--ec-text-muted)" }}>
+                        <th className="text-left">#</th>
+                        <th className="text-right">C_IEC</th>
+                        <th className="text-right">CE%</th>
+                        <th className="text-right">Ret%</th>
+                        <th className="text-right">IR(mV)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {landmarks.map(({ key, label, row }) => (
+                        <tr key={key} data-testid={`inspector-gcd-row-${key}`}>
+                          <td className="whitespace-nowrap">
+                            {label} (#{row.cycle})
+                          </td>
+                          <td className="text-right">{row.c_mass_iec_f_g.toFixed(1)}</td>
+                          <td className="text-right">{row.coulombic_efficiency_pct.toFixed(1)}</td>
+                          <td className="text-right">{row.retention_pct.toFixed(1)}</td>
+                          <td className="text-right">{(row.ir_drop_v * 1e3).toFixed(1)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
             <div className="text-[10px] font-mono flex items-center gap-1 flex-wrap" style={{ color: "var(--ec-text-muted)" }}>
               <span>
                 {t("gcd.retBaseBadge")}: #{results.gcd.retention_base_cycle} · E=

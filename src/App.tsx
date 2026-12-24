@@ -20,6 +20,8 @@ import { ThemeStudioModal } from "./components/ThemeStudioModal";
 import { ExportModal } from "./components/ExportModal";
 import { FormatWizardModal } from "./components/FormatWizardModal";
 import { InstrumentModal } from "./components/InstrumentModal";
+import { LogConsoleDrawer } from "./components/LogConsoleDrawer";
+import { useAppLogs } from "./hooks/useAppLogs";
 import { useInstrumentSession } from "./hooks/useInstrumentSession";
 import {
   EMPTY_RESULTS,
@@ -42,6 +44,7 @@ export const App: React.FC = () => {
   const [rightTab, setRightTab] = useState<RightPanelTab>("analyze");
   const [mobileTab, setMobileTab] = useState<MobileTab>("plot");
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [logsOpen, setLogsOpen] = useState(false);
 
   // Modals
   const [themeModalOpen, setThemeModalOpen] = useState(false);
@@ -51,6 +54,7 @@ export const App: React.FC = () => {
 
   const focusPlot = useCallback(() => setMobileTab("plot"), []);
   const ws = useWorkspaceController(focusPlot);
+  const appLogs = useAppLogs();
 
   const inst = useInstrumentSession({
     onWatchSync: ws.handleWatchSync,
@@ -183,6 +187,9 @@ export const App: React.FC = () => {
         halAnyRunning={inst.halAnyRunning}
         estopLatched={inst.estopLatched}
         onTriggerEstop={() => void inst.triggerGlobalEstop()}
+        logsOpen={logsOpen}
+        logErrorCount={appLogs.errorCount}
+        onToggleLogs={() => setLogsOpen((v) => !v)}
         leftOpen={leftOpen}
         rightOpen={rightOpen}
         onToggleLeft={() => setLeftOpen((v) => !v)}
@@ -379,6 +386,15 @@ export const App: React.FC = () => {
             onPickBox={ws.handlePickBox}
             onOpenExport={() => setExportModalOpen(true)}
             onExportWysiwyg={ws.handleWysiwygExport}
+            liveNowPlaying={inst.liveNowPlaying}
+            autoFollowLive={inst.autoFollowLive}
+            onToggleAutoFollow={() => inst.setAutoFollowLive((v) => !v)}
+            onRelockLiveLatest={() => {
+              inst.setAutoFollowLive(true);
+              if (inst.liveNowPlaying?.datasetId) {
+                ws.setActiveId(inst.liveNowPlaying.datasetId);
+              }
+            }}
           />
         </section>
 
@@ -485,6 +501,15 @@ export const App: React.FC = () => {
           </div>
         </aside>
       </main>
+
+      {/* Collapsible Bottom Diagnostic LOG & Performance Telemetry Drawer (0px footprint when closed) */}
+      <LogConsoleDrawer
+        open={logsOpen}
+        logs={appLogs.logs}
+        onClose={() => setLogsOpen(false)}
+        onClear={() => void appLogs.clearLogs()}
+        onExport={appLogs.exportLogs}
+      />
 
       {/* iOS / Mobile Adaptive Bottom Navigation */}
       <MobileNav activeTab={mobileTab} onChangeTab={setMobileTab} />

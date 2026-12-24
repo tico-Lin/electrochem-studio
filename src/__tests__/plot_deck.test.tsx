@@ -509,8 +509,9 @@ describe("v1.1.0 Multi-View Plot Deck, Units, Theme Sync & Inspector", () => {
     );
     expect(inspHtml).toContain("Applied Current (mA)");
     expect(inspHtml).toContain("Recompute Now");
-    // All 30 cycles present in InspectorPanel GCD table (no 20-row cutoff!)
-    expect(inspHtml).toContain("<td>30</td>");
+    // Compact O(1) landmark summary shows latest cycle #30 without dumping all rows into Inspector DOM
+    expect(inspHtml).toContain('data-testid="inspector-gcd-summary"');
+    expect(inspHtml).toContain("(#30)");
 
     const wbHtml = renderToStaticMarkup(
       <I18nProvider>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { backend, isTauriRuntime } from "../api/bridge";
 import type {
@@ -6,10 +6,13 @@ import type {
   HalHubStatus,
   HalStreamUpdate,
   InstrumentSessionStatus,
+  LiveNowPlayingState,
   LiveStreamUpdate,
   WatchEvent,
   WatchFolderStatus,
 } from "../types/electrochem";
+
+export const STREAM_THROTTLE_MS = 250;
 
 export const INITIAL_WATCH_STATUS: WatchFolderStatus = {
   active: false,
@@ -42,21 +45,86 @@ export const INITIAL_HAL_STATUS: HalHubStatus = {
 };
 
 interface UseInstrumentSessionCallbacks {
-  onWatchSync: (allDatasets: DatasetSummary[], updatedDataset: DatasetSummary | null) => void;
-  onStreamDataset: (dataset: DatasetSummary) => void;
+  onWatchSync: (
+    allDatasets: DatasetSummary[],
+    updatedDataset: DatasetSummary | null,
+    autoFollow: boolean
+  ) => void;
+  onStreamDataset: (dataset: DatasetSummary, autoFollow: boolean) => void;
 }
 
 /**
- * Isolated hook managing Scheme A Watch Folder polling status, legacy Autolab live stream,
- * and v1.5.0 Universal Open Instrument Hub (HAL) live streaming + Global E-STOP events.
+ * Isolated hook managing:
+ * - Scheme A Watch Folder polling status + immediate recent-file pickup
+ * - Scheme B Universal Open Instrument Hub (HAL) & Autolab live streaming
+ * - 250 ms trailing throttle to guarantee smooth >= 60 FPS rendering under high-rate streaming
+ * - Auto-Follow Live toggle & derived "Live Now Playing" banner state
  */
 export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
   const [watchStatus, setWatchStatus] = useState<WatchFolderStatus>(INITIAL_WATCH_STATUS);
   const [sessionStatus, setSessionStatus] =
     useState<InstrumentSessionStatus>(INITIAL_SESSION_STATUS);
   const [halStatus, setHalStatus] = useState<HalHubStatus>(INITIAL_HAL_STATUS);
+  const [autoFollowLive, setAutoFollowLive] = useState<boolean>(true);
+  const [liveStartedAtMs, setLiveStartedAtMs] = useState<number>(() => Date.now());
+  const [lastLiveDataset, setLastLiveDataset] = useState<DatasetSummary | null>(null);
+  const [lastStreamTickMs, setLastStreamTickMs] = useState<number>(() => Date.now());
 
   const { onWatchSync, onStreamDataset } = callbacks;
+
+  const autoFollowRef = useRef(autoFollowLive);
+  useEffect(() => {
+    autoFollowRef.current = autoFollowLive;
+  }, [autoFollowLive]);
+
+  // 250ms trailing throttle for rapid instrument stream updates
+  const lastFlushRef = useRef<number>(0);
+  const pendingDsRef = useRef<DatasetSummary | null>(null);
+  const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const emitThrottledDataset = useCallback(
+    (ds: DatasetSummary, forceImmediate = false) => {
+      const flush = (target: DatasetSummary) => {
+        lastFlushRef.current = Date.now();
+        pendingDsRef.current = null;
+        setLastLiveDataset(target);
+        setLastStreamTickMs(Date.now());
+        onStreamDataset(target, autoFollowRef.current);
+      };
+
+      const elapsed = Date.now() - lastFlushRef.current;
+      if (forceImmediate || elapsed >= STREAM_THROTTLE_MS) {
+        if (throttleTimerRef.current) {
+          clearTimeout(throttleTimerRef.current);
+          throttleTimerRef.current = null;
+        }
+        flush(ds);
+        return;
+      }
+
+      pendingDsRef.current = ds;
+      if (!throttleTimerRef.current) {
+        throttleTimerRef.current = setTimeout(() => {
+          throttleTimerRef.current = null;
+          if (pendingDsRef.current) {
+            flush(pendingDsRef.current);
+          }
+        }, STREAM_THROTTLE_MS - elapsed);
+      }
+    },
+    [onStreamDataset]
+  );
+
+  // Record session start time whenever live acquisition or watching starts
+  const liveActive = watchStatus.active || sessionStatus.running || halStatus.any_running;
+  const prevLiveActiveRef = useRef(false);
+  useEffect(() => {
+    if (liveActive && !prevLiveActiveRef.current) {
+      setLiveStartedAtMs(Date.now());
+      setAutoFollowLive(true);
+    }
+    prevLiveActiveRef.current = liveActive;
+  }, [liveActive]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -89,6 +157,10 @@ export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
       (ev) => {
         if (disposed) return;
         const { dataset } = ev.payload;
+        if (dataset) {
+          setLastLiveDataset(dataset);
+          setLastStreamTickMs(Date.now());
+        }
         backend
           .watchFolderStatus()
           .then((st) => {
@@ -98,7 +170,7 @@ export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
         backend
           .listDatasets()
           .then((all) => {
-            if (!disposed) onWatchSync(all, dataset);
+            if (!disposed) onWatchSync(all, dataset, autoFollowRef.current);
           })
           .catch(() => {});
       }
@@ -114,7 +186,7 @@ export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
       const { status, dataset } = ev.payload;
       setSessionStatus(status);
       if (dataset) {
-        onStreamDataset(dataset);
+        emitThrottledDataset(dataset, !status.running);
       }
     })
       .then((fn) => {
@@ -128,7 +200,7 @@ export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
       const { status, dataset } = ev.payload;
       setHalStatus(status);
       if (dataset) {
-        onStreamDataset(dataset);
+        emitThrottledDataset(dataset, !status.any_running);
       }
     })
       .then((fn) => {
@@ -139,43 +211,151 @@ export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
 
     return () => {
       disposed = true;
+      if (throttleTimerRef.current) {
+        clearTimeout(throttleTimerRef.current);
+        throttleTimerRef.current = null;
+      }
       unlistenWatch?.();
       unlistenStream?.();
       unlistenHal?.();
     };
-  }, [onWatchSync, onStreamDataset]);
+  }, [onWatchSync, emitThrottledDataset]);
 
-  const triggerGlobalEstop = useCallback(async (reason = "User E-STOP from TopRibbon") => {
-    if (!isTauriRuntime()) {
-      setHalStatus((prev) => ({
-        ...prev,
-        any_running: false,
-        estop_latched: true,
-        estop_log: [
-          {
-            timestamp_iso8601: new Date().toISOString(),
-            driver_id: prev.capabilities?.driver_id ?? "none",
-            stopped_channels: [],
-            reason,
-          },
-          ...prev.estop_log,
-        ],
-      }));
-      return;
+  const triggerGlobalEstop = useCallback(
+    async (reason = "User E-STOP from TopRibbon") => {
+      if (!isTauriRuntime()) {
+        setHalStatus((prev) => ({
+          ...prev,
+          any_running: false,
+          estop_latched: true,
+          estop_log: [
+            {
+              timestamp_iso8601: new Date().toISOString(),
+              driver_id: prev.capabilities?.driver_id ?? "none",
+              stopped_channels: [],
+              reason,
+            },
+            ...prev.estop_log,
+          ],
+        }));
+        return;
+      }
+      try {
+        const updated = await backend.halEstop(reason);
+        setHalStatus(updated);
+      } catch {
+        // Fallback: still stop legacy Autolab measurement if active
+      }
+      if (sessionStatus.running) {
+        backend
+          .instrumentStopMeasurement()
+          .then((st) => setSessionStatus(st))
+          .catch(() => {});
+      }
+    },
+    [sessionStatus.running]
+  );
+
+  // Derive unified "Live Now Playing" status bar payload whenever Direct Control OR Watch Folder is active
+  const liveNowPlaying: LiveNowPlayingState | null = useMemo(() => {
+    // Priority 1: Active HAL running channel
+    const runningHalCh = halStatus.capabilities?.channels.find(
+      (c) => c.state === "Running" || c.state === "Armed"
+    );
+    if (halStatus.connected && runningHalCh) {
+      const dsMatch =
+        lastLiveDataset && lastLiveDataset.id === runningHalCh.active_dataset_id
+          ? lastLiveDataset
+          : lastLiveDataset;
+      return {
+        source: "hal",
+        driverName: halStatus.capabilities?.model ?? String(halStatus.driver_kind ?? "HAL"),
+        channelLabel: runningHalCh.label,
+        datasetId: runningHalCh.active_dataset_id ?? dsMatch?.id ?? null,
+        datasetName: dsMatch?.name ?? `${runningHalCh.label} Live`,
+        technique: dsMatch?.metadata.technique ?? "LIVE",
+        running: true,
+        startedAtMs: liveStartedAtMs,
+        lastUpdatedMs: lastStreamTickMs,
+        currentEWeV: null,
+        currentIA: dsMatch?.metadata.applied_current_a ?? null,
+        pointCount: runningHalCh.points_streamed ?? dsMatch?.row_count ?? 0,
+        cycleCount: dsMatch?.cycles.length ?? 0,
+      };
     }
-    try {
-      const updated = await backend.halEstop(reason);
-      setHalStatus(updated);
-    } catch {
-      // Fallback: still attempt stopping legacy Autolab measurement if active
-    }
+
+    // Priority 2: Legacy Autolab SDK / Mock Simulator running
     if (sessionStatus.running) {
-      backend
-        .instrumentStopMeasurement()
-        .then((st) => setSessionStatus(st))
-        .catch(() => {});
+      return {
+        source: "autolab",
+        driverName:
+          sessionStatus.mode === "AutolabSdk"
+            ? "Metrohm Autolab SDK"
+            : "Autolab Live Simulator",
+        channelLabel: "Ch1",
+        datasetId: sessionStatus.active_dataset_id ?? lastLiveDataset?.id ?? null,
+        datasetName: lastLiveDataset?.name ?? "Autolab Live",
+        technique: lastLiveDataset?.metadata.technique ?? "CV",
+        running: true,
+        startedAtMs: liveStartedAtMs,
+        lastUpdatedMs: lastStreamTickMs,
+        currentEWeV: null,
+        currentIA: lastLiveDataset?.metadata.applied_current_a ?? null,
+        pointCount: sessionStatus.points_streamed,
+        cycleCount: lastLiveDataset?.cycles.length ?? 0,
+      };
     }
-  }, [sessionStatus.running]);
+
+    // Priority 3: Scheme A Watch Folder active (shows newest live channel OR monitoring state)
+    if (watchStatus.active) {
+      const channels = watchStatus.channels ?? [];
+      const newestCh =
+        channels.length > 0
+          ? [...channels].sort((a, b) => b.last_updated_epoch_ms - a.last_updated_epoch_ms)[0]
+          : null;
+      if (newestCh) {
+        return {
+          source: "watch",
+          driverName: "Live View (Watch Folder)",
+          channelLabel: newestCh.channel_label,
+          datasetId: newestCh.dataset_id,
+          datasetName: newestCh.dataset_name,
+          technique: newestCh.technique,
+          running: true,
+          startedAtMs: liveStartedAtMs,
+          lastUpdatedMs: newestCh.last_updated_epoch_ms || lastStreamTickMs,
+          currentEWeV: newestCh.current_e_we_v,
+          currentIA: newestCh.current_i_a,
+          pointCount: newestCh.point_count,
+          cycleCount: newestCh.cycle_count,
+        };
+      }
+      return {
+        source: "watch",
+        driverName: "Live View (Watch Folder)",
+        channelLabel: "—",
+        datasetId: null,
+        datasetName: watchStatus.folder_path ?? "",
+        technique: "WATCH",
+        running: false,
+        startedAtMs: liveStartedAtMs,
+        lastUpdatedMs: lastStreamTickMs,
+        currentEWeV: null,
+        currentIA: null,
+        pointCount: 0,
+        cycleCount: 0,
+      };
+    }
+
+    return null;
+  }, [
+    halStatus,
+    sessionStatus,
+    watchStatus,
+    lastLiveDataset,
+    liveStartedAtMs,
+    lastStreamTickMs,
+  ]);
 
   return {
     watchStatus,
@@ -184,11 +364,13 @@ export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
     setSessionStatus,
     halStatus,
     setHalStatus,
+    autoFollowLive,
+    setAutoFollowLive,
+    liveNowPlaying,
     triggerGlobalEstop,
     halConnected: halStatus.connected || sessionStatus.connected,
     halAnyRunning: halStatus.any_running || sessionStatus.running,
     estopLatched: halStatus.estop_latched,
-    liveInstrumentActive:
-      watchStatus.active || sessionStatus.running || halStatus.any_running,
+    liveInstrumentActive: liveActive,
   };
 }

@@ -51,6 +51,10 @@ pub fn probe_biologic_environment(
         eclab_candidates.push(PathBuf::from(r"C:\Program Files (x86)\EC-Lab\EClab.exe"));
         eclab_candidates.push(PathBuf::from(r"C:\Program Files\BioLogic\EC-Lab\EClab.exe"));
     }
+    let eclab_checked: Vec<String> = eclab_candidates
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
     let detected_eclab_exe = eclab_candidates
         .into_iter()
         .find(|p| p.is_file())
@@ -73,12 +77,16 @@ pub fn probe_biologic_environment(
             r"C:\Program Files (x86)\EC-Lab Development Package\EClib64.dll",
         ));
     }
+    let eclib_checked: Vec<String> = eclib_candidates
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
     let detected_eclib_dll = eclib_candidates
         .into_iter()
         .find(|p| p.is_file())
         .map(|p| p.to_string_lossy().to_string());
 
-    BioLogicProbeResult {
+    let res = BioLogicProbeResult {
         platform,
         olecom_supported_platform: is_windows,
         olecom_available: is_windows && detected_eclab_exe.is_some(),
@@ -86,7 +94,23 @@ pub fn probe_biologic_environment(
         eclib_supported_platform: is_windows,
         eclib_available: is_windows && detected_eclib_dll.is_some(),
         detected_eclib_dll,
-    }
+    };
+    crate::logger::log_debug(
+        crate::logger::LogCategory::Instrument,
+        None,
+        format!(
+            "BioLogic probe (os={}): olecom={}, eclib={}",
+            res.platform, res.olecom_available, res.eclib_available
+        ),
+        Some(format!(
+            "eclab_candidates=[{}]\neclib_candidates=[{}]\ndetected_eclab={:?}\ndetected_eclib={:?}",
+            eclab_checked.join(", "),
+            eclib_checked.join(", "),
+            res.detected_eclab_exe,
+            res.detected_eclib_dll
+        )),
+    );
+    res
 }
 
 // =========================================================================
@@ -278,26 +302,58 @@ switch ('{action}') {{
 }}
 "#
     );
+    let t0 = std::time::Instant::now();
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
-        .map_err(|e| format!("instErr.WORKER_SPAWN_FAILED|{e}"))?;
+        .map_err(|e| {
+            crate::logger::log_error(
+                crate::logger::LogCategory::Instrument,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!("BioLogic OLECOM PowerShell spawn failed (action={action}, ch={channel_id})"),
+                Some(format!("mps={mps_str}; error={e}")),
+            );
+            format!("instErr.WORKER_SPAWN_FAILED|{e}")
+        })?;
+    let elapsed = t0.elapsed().as_secs_f64() * 1e3;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        crate::logger::log_error(
+            crate::logger::LogCategory::Instrument,
+            Some(elapsed),
+            format!("BioLogic OLECOM '{action}' failed on Ch{channel_id}"),
+            Some(format!("mps={mps_str}; exit={:?}; stderr={stderr}", out.status.code())),
+        );
         if stderr.contains("instErr.") {
             return Err(stderr);
         }
         return Err(format!("instErr.OLECOM_UNAVAILABLE|{stderr}"));
     }
+    crate::logger::log_info(
+        crate::logger::LogCategory::Instrument,
+        Some(elapsed),
+        format!("BioLogic OLECOM '{action}' dispatched to Ch{channel_id}"),
+        if mps_str.is_empty() {
+            None
+        } else {
+            Some(format!("mps={mps_str}"))
+        },
+    );
     Ok(())
 }
 
 #[cfg(not(target_os = "windows"))]
 pub fn dispatch_biologic_olecom_action(
-    _action: &str,
-    _channel_id: u32,
-    _mps_path: Option<&Path>,
+    action: &str,
+    channel_id: u32,
+    mps_path: Option<&Path>,
 ) -> std::result::Result<(), String> {
+    crate::logger::log_warn(
+        crate::logger::LogCategory::Instrument,
+        None,
+        format!("BioLogic OLECOM '{action}' rejected on non-Windows host (Ch{channel_id})"),
+        mps_path.map(|p| format!("mps={}", p.display())),
+    );
     Err("instErr.OLECOM_WINDOWS_ONLY".to_string())
 }
 

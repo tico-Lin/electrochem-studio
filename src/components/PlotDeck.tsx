@@ -1,10 +1,11 @@
-import React, { useState } from "react";
-import { Camera } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Activity, Camera, Clock, Lock, Pause, Radio, Zap } from "lucide-react";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
   DatasetSummary,
   DisplayUnitPrefs,
   EisBodeSpectrum,
+  LiveNowPlayingState,
   WysiwygFormat,
 } from "../types/electrochem";
 import type { AnalysisResultsBundle, AnalysisTab } from "./AnalysisWorkbench";
@@ -35,6 +36,22 @@ import {
   LsvPolarizationView,
   LsvTafelView,
 } from "./views/EisLsvTransientViews";
+
+function formatLiveElapsed(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function formatLiveCurrent(amps: number | null): string {
+  if (amps === null || !Number.isFinite(amps)) return "—";
+  const abs = Math.abs(amps);
+  if (abs === 0) return "0.00 mA";
+  if (abs < 1e-3) return `${(amps * 1e6).toFixed(1)} µA`;
+  if (abs < 1.0) return `${(amps * 1e3).toFixed(2)} mA`;
+  return `${amps.toFixed(3)} A`;
+}
 
 export interface SubTabSpec {
   id: string;
@@ -129,6 +146,11 @@ interface PlotDeckProps {
   onPickBox: (xmin: number, xmax: number, ymin: number, ymax: number, g: PeakGroupId) => void;
   onOpenExport: () => void;
   onExportWysiwyg?: (fmt: WysiwygFormat) => Promise<string | null>;
+  liveNowPlaying?: LiveNowPlayingState | null;
+  autoFollowLive?: boolean;
+  onToggleAutoFollow?: () => void;
+  onRelockLiveLatest?: () => void;
+  nowMsOverride?: number;
 }
 
 export const PlotDeck: React.FC<PlotDeckProps> = ({
@@ -160,9 +182,23 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
   onPickBox,
   onOpenExport,
   onExportWysiwyg,
+  liveNowPlaying = null,
+  autoFollowLive = true,
+  onToggleAutoFollow,
+  onRelockLiveLatest,
+  nowMsOverride,
 }) => {
   const { t } = useI18n();
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => nowMsOverride ?? Date.now());
+
+  useEffect(() => {
+    if (!liveNowPlaying || nowMsOverride !== undefined) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [liveNowPlaying, nowMsOverride]);
+
+  const effectiveNow = nowMsOverride ?? nowMs;
   const subTabs = getSubTabsForModule(analysisTab, results);
   const resolvedTab = subTabs.some((st) => st.id === activeSubTab)
     ? activeSubTab
@@ -294,6 +330,118 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
 
   return (
     <div className="flex flex-col h-full w-full overflow-hidden">
+      {/* LIVE Now Playing Status Bar (visible only while Watch Folder or Direct Control is active) */}
+      {liveNowPlaying && (
+        <div
+          data-testid="live-now-playing-bar"
+          className="border-b px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0"
+          style={{
+            borderColor: "var(--ec-border)",
+            backgroundColor: liveNowPlaying.running
+              ? "rgba(16, 185, 129, 0.10)"
+              : "rgba(59, 130, 246, 0.10)",
+          }}
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded font-bold text-[10px] shrink-0"
+              style={{
+                backgroundColor: liveNowPlaying.running ? "#DC2626" : "#2563EB",
+                color: "#FFFFFF",
+              }}
+            >
+              <Radio size={11} className={liveNowPlaying.running ? "animate-pulse" : ""} />
+              {liveNowPlaying.running ? t("live.badge") : t("live.watching")}
+            </span>
+
+            <span className="font-semibold truncate max-w-[180px]" title={liveNowPlaying.driverName}>
+              {liveNowPlaying.driverName}
+            </span>
+
+            {liveNowPlaying.datasetId ? (
+              <>
+                <span
+                  className="px-1.5 py-0.5 rounded font-mono font-bold text-[10px] shrink-0"
+                  style={{ backgroundColor: "var(--ec-accent)", color: "var(--ec-accent-fg)" }}
+                >
+                  {liveNowPlaying.channelLabel}
+                </span>
+                <span className="font-mono truncate max-w-[200px]" title={liveNowPlaying.datasetName}>
+                  {liveNowPlaying.datasetName}
+                </span>
+                <span className="px-1.5 py-0.5 rounded border font-mono text-[10px] shrink-0">
+                  {liveNowPlaying.technique}
+                </span>
+              </>
+            ) : (
+              <span className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
+                {t("live.waitingData")}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 font-mono text-[10px]">
+            <span className="inline-flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+              <Clock size={11} />
+              {t("live.elapsed")}:{" "}
+              <strong>{formatLiveElapsed(effectiveNow - liveNowPlaying.startedAtMs)}</strong>
+            </span>
+
+            {liveNowPlaying.currentEWeV !== null && (
+              <span className="inline-flex items-center gap-0.5">
+                <Zap size={10} style={{ color: "var(--ec-accent)" }} />
+                <strong>{liveNowPlaying.currentEWeV.toFixed(4)} V</strong>
+              </span>
+            )}
+            {liveNowPlaying.currentIA !== null && (
+              <span className="inline-flex items-center gap-0.5">
+                <Activity size={10} style={{ color: "var(--ec-accent)" }} />
+                <strong>{formatLiveCurrent(liveNowPlaying.currentIA)}</strong>
+              </span>
+            )}
+
+            {liveNowPlaying.datasetId && (
+              <span>
+                <strong>{liveNowPlaying.pointCount.toLocaleString()}</strong> {t("hub.livePoints")}
+                {liveNowPlaying.cycleCount > 0 && (
+                  <>
+                    {" "}· <strong>{liveNowPlaying.cycleCount}</strong> {t("hub.liveCycles")}
+                  </>
+                )}
+              </span>
+            )}
+
+            <span style={{ color: "var(--ec-text-muted)" }}>
+              {Math.max(0, Math.floor((effectiveNow - liveNowPlaying.lastUpdatedMs) / 1000))}
+              {t("hub.liveUpdatedAgo")}
+            </span>
+
+            {(onToggleAutoFollow || onRelockLiveLatest) && (
+              <button
+                type="button"
+                data-testid="live-autofollow-toggle"
+                onClick={() => {
+                  if (autoFollowLive) {
+                    onToggleAutoFollow?.();
+                  } else {
+                    if (onRelockLiveLatest) onRelockLiveLatest();
+                    else onToggleAutoFollow?.();
+                  }
+                }}
+                className={`ec-btn !py-0.5 !px-2 !text-[10px] font-sans ${
+                  autoFollowLive ? "" : "ec-btn-primary"
+                }`}
+              >
+                {autoFollowLive ? <Pause size={10} /> : <Lock size={10} />}
+                <span>
+                  {autoFollowLive ? t("live.pauseFollow") : t("live.relockLatest")}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Multi-View Plot Deck Sub-Tab Strip */}
       <div
         role="tablist"

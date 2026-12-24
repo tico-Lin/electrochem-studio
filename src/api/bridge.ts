@@ -30,6 +30,7 @@ import type {
   InstrumentSessionStatus,
   LinKkResult,
   LiveMeasurementConfig,
+  LogEntry,
   LsvTafelResult,
   MissingProjectFile,
   PhysicalMetadata,
@@ -584,4 +585,23 @@ export const backend = {
 
   halLoadRecipe: (path: string): Promise<ExperimentSequence> =>
     invoke("hal_load_recipe_cmd", { path }),
+
+  // --- Diagnostic & Performance Telemetry Logger ---
+
+  getAppLogs: (): Promise<LogEntry[]> => invoke("get_app_logs_cmd"),
+
+  clearAppLogs: (): Promise<boolean> => invoke("clear_app_logs_cmd"),
+
+  exportAppLogs: (targetPath: string): Promise<string> =>
+    invoke("export_app_logs_cmd", { targetPath }),
 };
+
+export async function pickLogSaveNative(defaultName = "electrochem-studio-diagnostic.log"): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await save({
+    defaultPath: defaultName,
+    filters: [{ name: "Diagnostic Log", extensions: ["log", "txt"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+

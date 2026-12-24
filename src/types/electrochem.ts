@@ -834,3 +834,45 @@ export interface HalStreamUpdate {
   status: HalHubStatus;
   dataset: DatasetSummary | null;
 }
+
+// =========================================================================
+// v1.5.1 Diagnostic Telemetry Logger & Live Now Playing Types
+// =========================================================================
+
+export type LogLevel = "DEBUG" | "INFO" | "WARN" | "ERROR";
+
+export type LogCategory =
+  | "INGEST"
+  | "GCD"
+  | "CV"
+  | "EIS"
+  | "WATCHER"
+  | "INSTRUMENT"
+  | "IPC";
+
+export interface LogEntry {
+  id: number;
+  timestamp: string;
+  level: LogLevel;
+  category: LogCategory;
+  duration_ms?: number | null;
+  message: string;
+  detail?: string | null;
+}
+
+export interface LiveNowPlayingState {
+  source: "watch" | "hal" | "autolab";
+  driverName: string;
+  channelLabel: string;
+  datasetId: string | null;
+  datasetName: string;
+  technique: string;
+  running: boolean;
+  startedAtMs: number;
+  lastUpdatedMs: number;
+  currentEWeV: number | null;
+  currentIA: number | null;
+  pointCount: number;
+  cycleCount: number;
+}
+

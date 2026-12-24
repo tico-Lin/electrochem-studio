@@ -134,6 +134,7 @@ impl InstrumentHubManager {
     pub fn connect(&self, req: &HalConnectRequest) -> Result<HalHubStatus, String> {
         let kind = req.driver_kind.unwrap_or(DriverKind::VirtualPotentiostat);
         self.disconnect();
+        let t0 = std::time::Instant::now();
 
         let (caps, plugin_client, eclib_path) = match kind {
             DriverKind::VirtualPotentiostat => (virtual_potentiostat_capabilities(), None, None),
@@ -142,9 +143,12 @@ impl InstrumentHubManager {
                 if !probe.olecom_supported_platform {
                     return self.fail_and_err("instErr.OLECOM_WINDOWS_ONLY");
                 }
-                let exe = probe
-                    .detected_eclab_exe
-                    .ok_or_else(|| "instErr.OLECOM_ECLAB_NOT_FOUND".to_string())?;
+                let Some(exe) = probe.detected_eclab_exe else {
+                    return self.fail_and_err(&format!(
+                        "instErr.OLECOM_ECLAB_NOT_FOUND|custom={:?}",
+                        req.eclab_path
+                    ));
+                };
                 (biologic_olecom_capabilities(&exe), None, None)
             }
             DriverKind::BioLogicEcLib => {
@@ -152,12 +156,18 @@ impl InstrumentHubManager {
                 if !probe.eclib_supported_platform {
                     return self.fail_and_err("instErr.ECLIB_WINDOWS_ONLY");
                 }
-                let dll = probe
-                    .detected_eclib_dll
-                    .ok_or_else(|| "instErr.ECLIB_DLL_NOT_FOUND".to_string())?;
+                let Some(dll) = probe.detected_eclib_dll else {
+                    return self.fail_and_err(&format!(
+                        "instErr.ECLIB_DLL_NOT_FOUND|custom={:?}",
+                        req.eclib_dll_path
+                    ));
+                };
                 let addr = req.address.as_deref().unwrap_or("USB0");
                 let dll_pb = PathBuf::from(&dll);
-                let caps = connect_biologic_eclib_probe(&dll_pb, addr)?;
+                let caps = match connect_biologic_eclib_probe(&dll_pb, addr) {
+                    Ok(c) => c,
+                    Err(e) => return self.fail_and_err(&e),
+                };
                 (caps, None, Some(dll_pb))
             }
             DriverKind::MetrohmAutolab => {
@@ -171,8 +181,12 @@ impl InstrumentHubManager {
                         "instErr.SDK_WINDOWS_ONLY"
                     });
                 };
-                self.autolab
-                    .connect(conn_mode, req.autolab_sdk_path.as_deref())?;
+                if let Err(e) = self
+                    .autolab
+                    .connect(conn_mode, req.autolab_sdk_path.as_deref())
+                {
+                    return self.fail_and_err(&e);
+                }
                 let caps = DeviceCapabilities {
                     driver_id: "metrohm_autolab".to_string(),
                     model: "Metrohm Autolab PGSTAT (NOVA SDK)".to_string(),
@@ -197,23 +211,42 @@ impl InstrumentHubManager {
                 (caps, None, None)
             }
             DriverKind::ExternalPlugin => {
-                let target_id = req
+                let Some(target_id) = req
                     .plugin_id
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| "instErr.PLUGIN_NOT_FOUND".to_string())?;
+                else {
+                    return self.fail_and_err("instErr.PLUGIN_NOT_FOUND");
+                };
                 let dirs =
                     default_plugin_search_dirs(req.plugin_dir.as_deref().map(std::path::Path::new));
                 let manifests = discover_driver_plugins(&dirs);
-                let manifest = manifests
-                    .into_iter()
-                    .find(|m| m.id == target_id)
-                    .ok_or_else(|| format!("instErr.PLUGIN_NOT_FOUND|{target_id}"))?;
-                let client = PluginSidecarClient::spawn(&manifest)?;
-                let caps = client.initialize_and_connect(req.address.as_deref())?;
+                let Some(manifest) = manifests.into_iter().find(|m| m.id == target_id) else {
+                    return self.fail_and_err(&format!("instErr.PLUGIN_NOT_FOUND|{target_id}"));
+                };
+                let client = match PluginSidecarClient::spawn(&manifest) {
+                    Ok(c) => c,
+                    Err(e) => return self.fail_and_err(&e),
+                };
+                let caps = match client.initialize_and_connect(req.address.as_deref()) {
+                    Ok(c) => c,
+                    Err(e) => return self.fail_and_err(&e),
+                };
                 (caps, Some(Arc::new(client)), None)
             }
         };
+
+        crate::logger::log_info(
+            crate::logger::LogCategory::Instrument,
+            Some(t0.elapsed().as_secs_f64() * 1e3),
+            format!(
+                "HAL connected: {:?} — {} ({} ch)",
+                kind,
+                caps.model,
+                caps.channels.len()
+            ),
+            req.address.as_ref().map(|a| format!("address={a}")),
+        );
 
         let mut guard = lock_unpoisoned(&self.inner);
         guard.connected = true;
@@ -812,12 +845,20 @@ impl InstrumentHubManager {
             p.send_estop(reason);
         }
         if driver_kind == Some(DriverKind::BioLogicOleCom) {
-            for ch in stopped_channels {
-                let _ = dispatch_biologic_olecom_action("stop", ch, None);
+            for ch in &stopped_channels {
+                let _ = dispatch_biologic_olecom_action("stop", *ch, None);
             }
         } else if driver_kind == Some(DriverKind::MetrohmAutolab) {
             let _ = self.autolab.stop_measurement();
         }
+        crate::logger::log_warn(
+            crate::logger::LogCategory::Instrument,
+            None,
+            format!("Global E-STOP triggered ({reason})"),
+            Some(format!(
+                "driver={driver_kind:?}; stopped_channels={stopped_channels:?}"
+            )),
+        );
         self.status()
     }
 
@@ -838,10 +879,22 @@ impl InstrumentHubManager {
                 }
             }
         }
+        crate::logger::log_info(
+            crate::logger::LogCategory::Instrument,
+            None,
+            "E-STOP latch cleared; channels returned to Idle",
+            None,
+        );
         snapshot_hub(&guard)
     }
 
     fn fail_and_err(&self, code: &str) -> Result<HalHubStatus, String> {
+        crate::logger::log_error(
+            crate::logger::LogCategory::Instrument,
+            None,
+            format!("HAL instrument error: {code}"),
+            None,
+        );
         let mut guard = lock_unpoisoned(&self.inner);
         guard.last_error = Some(code.to_string());
         Err(code.to_string())

@@ -524,11 +524,15 @@ export function useDatasetStore({
   );
 
   const handleWatchSync = useCallback(
-    (all: DatasetSummary[], updatedDataset: DatasetSummary | null) => {
+    (
+      all: DatasetSummary[],
+      updatedDataset: DatasetSummary | null,
+      autoFollow = true
+    ) => {
       setDatasets(all);
       setActiveCycleByDataset((prev) => mergeDefaultCycles(prev, all));
       if (updatedDataset) {
-        if (!activeIdRef.current) {
+        if (autoFollow || !activeIdRef.current) {
           setActiveId(updatedDataset.id);
           setSelectedIds([updatedDataset.id]);
         }
@@ -540,7 +544,7 @@ export function useDatasetStore({
   );
 
   const handleStreamDataset = useCallback(
-    (dataset: DatasetSummary) => {
+    (dataset: DatasetSummary, autoFollow = true) => {
       setDatasets((prev) => {
         const exists = prev.some((d) => d.id === dataset.id);
         const next = exists
@@ -549,7 +553,7 @@ export function useDatasetStore({
         setActiveCycleByDataset((cPrev) => mergeDefaultCycles(cPrev, next));
         return next;
       });
-      if (!activeIdRef.current || activeIdRef.current === dataset.id) {
+      if (autoFollow || !activeIdRef.current || activeIdRef.current === dataset.id) {
         setActiveId(dataset.id);
         setSelectedIds((prev) => (prev.includes(dataset.id) ? prev : [dataset.id]));
       }

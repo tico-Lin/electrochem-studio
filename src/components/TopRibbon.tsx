@@ -12,6 +12,7 @@ import {
   PanelLeft,
   PanelRight,
   Save,
+  ScrollText,
   Sliders,
   Sparkles,
 } from "lucide-react";
@@ -32,6 +33,9 @@ interface TopRibbonProps {
   halAnyRunning?: boolean;
   estopLatched?: boolean;
   onTriggerEstop?: () => void;
+  logsOpen?: boolean;
+  logErrorCount?: number;
+  onToggleLogs?: () => void;
   leftOpen: boolean;
   rightOpen: boolean;
   onToggleLeft: () => void;
@@ -53,6 +57,9 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
   halAnyRunning = false,
   estopLatched = false,
   onTriggerEstop,
+  logsOpen = false,
+  logErrorCount = 0,
+  onToggleLogs,
   leftOpen,
   rightOpen,
   onToggleLeft,
@@ -189,6 +196,27 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
           <Download size={14} />
           <span className="hidden sm:inline">{t("ribbon.export")}</span>
         </button>
+        {onToggleLogs && (
+          <button
+            type="button"
+            data-testid="ribbon-logs-btn"
+            onClick={onToggleLogs}
+            aria-pressed={logsOpen}
+            className={`ec-btn ${logsOpen ? "ec-btn-primary" : ""}`}
+            title={t("logs.title")}
+          >
+            <ScrollText size={14} />
+            <span className="hidden xl:inline">{t("ribbon.logs")}</span>
+            {logErrorCount > 0 && (
+              <span
+                data-testid="ribbon-logs-error-badge"
+                className="px-1 rounded-full text-[9px] font-bold bg-red-600 text-white"
+              >
+                {logErrorCount}
+              </span>
+            )}
+          </button>
+        )}
       </div>
 
       {/* Right: Extensible Language Selector & 4-Mode Theme Controls */}

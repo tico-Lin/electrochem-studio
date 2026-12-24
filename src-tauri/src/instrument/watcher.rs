@@ -774,6 +774,10 @@ impl Default for WatchFolderManager {
     }
 }
 
+/// Any file modified within the last 10 minutes when Watch Folder starts is immediately
+/// loaded as the active "Live Now Playing" candidate so users never face a blank screen.
+pub const RECENT_ACTIVE_WINDOW_MS: u128 = 10 * 60 * 1000;
+
 impl WatchFolderManager {
     pub fn is_supported() -> bool {
         !cfg!(target_os = "ios")
@@ -795,7 +799,8 @@ impl WatchFolderManager {
     }
 
     /// Start watching `folder` in a background thread.
-    /// Calls `on_update` whenever a new or modified electrochemistry file is synced into `workspace`.
+    /// Immediately loads the newest file modified within the last 10 minutes (if any) so the UI
+    /// displays the live channel right away, then streams incremental updates via `on_update`.
     pub fn start<F>(
         &self,
         folder: PathBuf,
@@ -807,15 +812,29 @@ impl WatchFolderManager {
         F: Fn(WatchEvent, Option<DatasetSummary>) + Send + Sync + 'static,
     {
         if !Self::is_supported() {
+            crate::logger::log_warn(
+                crate::logger::LogCategory::Watcher,
+                None,
+                "Watch Folder unsupported on iOS sandbox; staying in offline mode",
+                None,
+            );
             return Ok(self.status());
         }
         if !folder.exists() || !folder.is_dir() {
-            return Err(format!("instErr.WATCH_DIR_INVALID|{}", folder.display()));
+            let msg = format!("instErr.WATCH_DIR_INVALID|{}", folder.display());
+            crate::logger::log_error(
+                crate::logger::LogCategory::Watcher,
+                None,
+                format!("Watch Folder failed to start: invalid directory '{}'", folder.display()),
+                Some("Verify the folder exists and ElectroChem Studio has read permission.".to_string()),
+            );
+            return Err(msg);
         }
 
         // Stop any previously running watcher cleanly
         self.stop();
 
+        let t0 = std::time::Instant::now();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let initial_snapshot = scan_dir_fingerprints(&folder);
         {
@@ -827,13 +846,94 @@ impl WatchFolderManager {
             guard.stop_flag = Some(stop_flag.clone());
         }
 
+        crate::logger::log_info(
+            crate::logger::LogCategory::Watcher,
+            Some(t0.elapsed().as_secs_f64() * 1e3),
+            format!(
+                "Watch Folder started on '{}' ({} tracked files, poll={}ms)",
+                folder.display(),
+                initial_snapshot.len(),
+                poll_interval_ms
+            ),
+            None,
+        );
+
+        let mut reader = IncrementalReader::new();
+
+        // Immediate pickup: if any supported file was modified within the last 10 minutes,
+        // load the newest one right away as the active "Live Now Playing" candidate.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let newest_recent = initial_snapshot
+            .iter()
+            .filter(|(_, (_, mtime_ms))| {
+                *mtime_ms > 0 && now_ms.saturating_sub(*mtime_ms) <= RECENT_ACTIVE_WINDOW_MS
+            })
+            .max_by_key(|(_, (_, mtime_ms))| *mtime_ms)
+            .map(|(p, _)| p.clone());
+
+        if let Some(recent_path) = newest_recent {
+            let sync_t0 = std::time::Instant::now();
+            match reader.sync_file(&recent_path, &workspace) {
+                Ok(outcome) => {
+                    let ms = sync_t0.elapsed().as_secs_f64() * 1e3;
+                    crate::logger::log_info(
+                        crate::logger::LogCategory::Watcher,
+                        Some(ms),
+                        format!(
+                            "Initial live pickup loaded '{}' ({} pts, channel={})",
+                            outcome.summary.name,
+                            outcome.summary.row_count,
+                            outcome.snapshot.channel_label
+                        ),
+                        Some(format!("path={}", recent_path.display())),
+                    );
+                    let ev = WatchEvent {
+                        path: recent_path.to_string_lossy().to_string(),
+                        dataset_id: outcome.summary.id.clone(),
+                        dataset_name: outcome.summary.name.clone(),
+                        action: "created".to_string(),
+                        error: None,
+                        timestamp_iso8601: Utc::now().to_rfc3339(),
+                    };
+                    push_event_and_channel(&self.inner, ev.clone(), Some(outcome.snapshot));
+                    on_update(ev, Some(outcome.summary));
+                }
+                Err(err) => {
+                    crate::logger::log_error(
+                        crate::logger::LogCategory::Watcher,
+                        Some(sync_t0.elapsed().as_secs_f64() * 1e3),
+                        format!(
+                            "Initial live pickup failed for '{}'",
+                            recent_path.display()
+                        ),
+                        Some(err.clone()),
+                    );
+                    let ev = WatchEvent {
+                        path: recent_path.to_string_lossy().to_string(),
+                        dataset_id: String::new(),
+                        dataset_name: recent_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        action: "error".to_string(),
+                        error: Some(err),
+                        timestamp_iso8601: Utc::now().to_rfc3339(),
+                    };
+                    push_event_and_channel(&self.inner, ev.clone(), None);
+                    on_update(ev, None);
+                }
+            }
+        }
+
         let inner_ref = self.inner.clone();
         let stop_ref = stop_flag.clone();
         let interval = Duration::from_millis(poll_interval_ms.clamp(150, 10_000));
 
         thread::spawn(move || {
             let mut known = initial_snapshot;
-            let mut reader = IncrementalReader::new();
 
             while !stop_ref.load(Ordering::Relaxed) {
                 thread::sleep(interval);
@@ -855,8 +955,23 @@ impl WatchFolderManager {
                 }
 
                 for (path, action) in changed {
+                    let sync_t0 = std::time::Instant::now();
                     match reader.sync_file(&path, &workspace) {
                         Ok(outcome) => {
+                            let ms = sync_t0.elapsed().as_secs_f64() * 1e3;
+                            crate::logger::log_info(
+                                crate::logger::LogCategory::Watcher,
+                                Some(ms),
+                                format!(
+                                    "Watch {} '{}' (+{} pts, total={}, mode={})",
+                                    action,
+                                    outcome.summary.name,
+                                    outcome.rows_added,
+                                    outcome.summary.row_count,
+                                    if outcome.used_tail { "tail" } else { "full" }
+                                ),
+                                Some(format!("path={}", path.display())),
+                            );
                             let ev = WatchEvent {
                                 path: path.to_string_lossy().to_string(),
                                 dataset_id: outcome.summary.id.clone(),
@@ -869,6 +984,12 @@ impl WatchFolderManager {
                             on_update(ev, Some(outcome.summary));
                         }
                         Err(err) => {
+                            crate::logger::log_error(
+                                crate::logger::LogCategory::Watcher,
+                                Some(sync_t0.elapsed().as_secs_f64() * 1e3),
+                                format!("Watch sync failed for '{}'", path.display()),
+                                Some(err.clone()),
+                            );
                             let ev = WatchEvent {
                                 path: path.to_string_lossy().to_string(),
                                 dataset_id: String::new(),
@@ -895,17 +1016,30 @@ impl WatchFolderManager {
 
     pub fn stop(&self) -> WatchFolderStatus {
         let mut guard = lock_unpoisoned(&self.inner);
+        let was_active = guard.active;
         if let Some(flag) = guard.stop_flag.take() {
             flag.store(true, Ordering::Relaxed);
         }
         guard.active = false;
+        let folder_str = guard
+            .folder_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
+        if was_active {
+            crate::logger::log_info(
+                crate::logger::LogCategory::Watcher,
+                None,
+                format!(
+                    "Watch Folder stopped ({})",
+                    folder_str.as_deref().unwrap_or("none")
+                ),
+                None,
+            );
+        }
         WatchFolderStatus {
             supported: Self::is_supported(),
             active: false,
-            folder_path: guard
-                .folder_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string()),
+            folder_path: folder_str,
             watched_files_count: guard.watched_files_count,
             recent_events: guard.recent_events.clone(),
             channels: guard.channels.values().cloned().collect(),

@@ -5,6 +5,7 @@ pub mod export;
 pub mod ingest;
 pub mod instrument;
 pub mod ir;
+pub mod logger;
 pub mod project;
 
 use std::collections::BTreeMap;
@@ -474,30 +475,89 @@ pub fn build_demo_datasets() -> Vec<ElectrochemDataset> {
 #[cfg(feature = "gui")]
 mod tauri_commands {
     use super::*;
+    use crate::logger::{
+        global_logger, log_debug, log_error, log_info, LogCategory, LogEntry,
+    };
+    use std::time::Instant;
     use tauri::{AppHandle, State};
 
+    async fn run_blocking<T, F>(f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        tauri::async_runtime::spawn_blocking(f)
+            .await
+            .map_err(|e| format!("Background task error: {e}"))?
+    }
+
     #[tauri::command]
-    pub fn load_file_cmd(
+    pub async fn load_file_cmd(
         path: String,
         profile: Option<CustomImportProfile>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<DatasetSummary, String> {
-        let ds = load_dataset(&PathBuf::from(&path), profile.as_ref()).map_err(String::from)?;
-        Ok(state.insert(ds))
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let pb = PathBuf::from(&path);
+            let file_bytes = std::fs::metadata(&pb).map(|m| m.len()).unwrap_or(0);
+            match load_dataset(&pb, profile.as_ref()) {
+                Ok(ds) => {
+                    let summary = ws.insert(ds);
+                    let ms = t0.elapsed().as_secs_f64() * 1e3;
+                    log_info(
+                        LogCategory::Ingest,
+                        Some(ms),
+                        format!(
+                            "Loaded '{}' ({:.1} KB, {} pts, {:?})",
+                            summary.name,
+                            file_bytes as f64 / 1024.0,
+                            summary.row_count,
+                            summary.metadata.technique
+                        ),
+                        Some(format!("path={path}")),
+                    );
+                    Ok(summary)
+                }
+                Err(err) => {
+                    let msg = String::from(err);
+                    log_error(
+                        LogCategory::Ingest,
+                        Some(t0.elapsed().as_secs_f64() * 1e3),
+                        format!("Failed to load '{path}'"),
+                        Some(msg.clone()),
+                    );
+                    Err(msg)
+                }
+            }
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn inspect_text_preview_cmd(path: String) -> Result<TextPreview, String> {
-        inspect_text_file(&PathBuf::from(&path)).map_err(String::from)
+    pub async fn inspect_text_preview_cmd(path: String) -> Result<TextPreview, String> {
+        run_blocking(move || inspect_text_file(&PathBuf::from(&path)).map_err(String::from)).await
     }
 
     #[tauri::command]
-    pub fn load_demo_workspace_cmd(
+    pub async fn load_demo_workspace_cmd(
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<Vec<DatasetSummary>, String> {
-        let demos = build_demo_datasets();
-        let summaries = demos.into_iter().map(|d| state.insert(d)).collect();
-        Ok(summaries)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let demos = build_demo_datasets();
+            let summaries: Vec<DatasetSummary> = demos.into_iter().map(|d| ws.insert(d)).collect();
+            log_info(
+                LogCategory::Ingest,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!("Loaded {} built-in demo datasets", summaries.len()),
+                None,
+            );
+            Ok(summaries)
+        })
+        .await
     }
 
     #[tauri::command]
@@ -527,7 +587,7 @@ mod tauri_commands {
     }
 
     #[tauri::command]
-    pub fn get_plot_series_cmd(
+    pub async fn get_plot_series_cmd(
         id: String,
         x_col: String,
         y_col: String,
@@ -535,12 +595,31 @@ mod tauri_commands {
         target_points: Option<usize>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<DownsampledSeries, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&id)
-            .ok_or_else(|| format!("Dataset '{id}' not found"))?;
-        ds.preview_series(&x_col, &y_col, cycle_id, target_points.unwrap_or(4000))
-            .ok_or_else(|| format!("Columns ({x_col}, {y_col}) unavailable for '{id}'"))
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let map = crate::error::lock_unpoisoned(&ws.datasets);
+            let ds = map
+                .get(&id)
+                .ok_or_else(|| format!("Dataset '{id}' not found"))?;
+            let series = ds
+                .preview_series(&x_col, &y_col, cycle_id, target_points.unwrap_or(4000))
+                .ok_or_else(|| format!("Columns ({x_col}, {y_col}) unavailable for '{id}'"))?;
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if ms >= 25.0 {
+                log_debug(
+                    LogCategory::Ipc,
+                    Some(ms),
+                    format!(
+                        "Plot preview '{id}' ({x_col} vs {y_col}): {} -> {} pts ({})",
+                        series.original_count, series.rendered_count, series.strategy
+                    ),
+                    None,
+                );
+            }
+            Ok(series)
+        })
+        .await
     }
 
     fn collect_cv_curves(
@@ -586,19 +665,31 @@ mod tauri_commands {
     }
 
     #[tauri::command]
-    pub fn cv_auto_peaks_cmd(
+    pub async fn cv_auto_peaks_cmd(
         dataset_ids: Vec<String>,
         cycle_id: Option<u32>,
         cycle_by_dataset: Option<BTreeMap<String, u32>>,
         prominence_frac: f64,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<Vec<CvPeak>, String> {
-        let curves = collect_cv_curves(&dataset_ids, cycle_id, cycle_by_dataset.as_ref(), &state)?;
-        Ok(auto_pick_peaks(&curves, prominence_frac))
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let curves = collect_cv_curves(&dataset_ids, cycle_id, cycle_by_dataset.as_ref(), &ws)?;
+            let peaks = auto_pick_peaks(&curves, prominence_frac);
+            log_info(
+                LogCategory::Cv,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!("CV auto-peaks found {} peaks across {} curves", peaks.len(), curves.len()),
+                None,
+            );
+            Ok(peaks)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn cv_pick_point_cmd(
+    pub async fn cv_pick_point_cmd(
         dataset_id: String,
         target_v: f64,
         target_i: f64,
@@ -606,15 +697,19 @@ mod tauri_commands {
         cycle_id: Option<u32>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<Option<CvPeak>, String> {
-        let curves = collect_cv_curves(&[dataset_id], cycle_id, None, &state)?;
-        Ok(curves
-            .first()
-            .and_then(|c| pick_peak_by_point(c, target_v, target_i, &group)))
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let curves = collect_cv_curves(&[dataset_id], cycle_id, None, &ws)?;
+            Ok(curves
+                .first()
+                .and_then(|c| pick_peak_by_point(c, target_v, target_i, &group)))
+        })
+        .await
     }
 
     #[tauri::command]
     #[allow(clippy::too_many_arguments)]
-    pub fn cv_pick_line_cmd(
+    pub async fn cv_pick_line_cmd(
         dataset_ids: Vec<String>,
         x1: f64,
         y1: f64,
@@ -624,13 +719,17 @@ mod tauri_commands {
         cycle_by_dataset: Option<BTreeMap<String, u32>>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<Vec<CvPeak>, String> {
-        let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &state)?;
-        Ok(pick_peaks_by_line(&curves, x1, y1, x2, y2, &group))
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &ws)?;
+            Ok(pick_peaks_by_line(&curves, x1, y1, x2, y2, &group))
+        })
+        .await
     }
 
     #[tauri::command]
     #[allow(clippy::too_many_arguments)]
-    pub fn cv_pick_box_cmd(
+    pub async fn cv_pick_box_cmd(
         dataset_ids: Vec<String>,
         xmin: f64,
         xmax: f64,
@@ -640,42 +739,85 @@ mod tauri_commands {
         cycle_by_dataset: Option<BTreeMap<String, u32>>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<Vec<CvPeak>, String> {
-        let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &state)?;
-        Ok(pick_peaks_by_box(&curves, xmin, xmax, ymin, ymax, &group))
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &ws)?;
+            Ok(pick_peaks_by_box(&curves, xmin, xmax, ymin, ymax, &group))
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn cv_run_dunn_cmd(
+    pub async fn cv_run_dunn_cmd(
         dataset_ids: Vec<String>,
         grid_points: usize,
         smooth_window: usize,
         cycle_by_dataset: Option<BTreeMap<String, u32>>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<DunnResult, String> {
-        let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &state)?;
-        run_dunns_method(&curves, grid_points, smooth_window).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &ws)?;
+            let res = run_dunns_method(&curves, grid_points, smooth_window).map_err(String::from)?;
+            log_info(
+                LogCategory::Cv,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!(
+                    "Dunn's method completed across {} scan rates ({} anodic grid pts)",
+                    curves.len(),
+                    res.v_grid_anodic.len()
+                ),
+                None,
+            );
+            Ok(res)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn cv_run_kinetics_cmd(
+    pub async fn cv_run_kinetics_cmd(
         peaks: Vec<CvPeak>,
         params: KineticsParams,
     ) -> Result<Vec<GroupKineticsResult>, String> {
-        run_kinetics_analysis(&peaks, &params).map_err(String::from)
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let res = run_kinetics_analysis(&peaks, &params).map_err(String::from)?;
+            log_info(
+                LogCategory::Cv,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!("CV kinetics fitted {} peak groups", res.len()),
+                None,
+            );
+            Ok(res)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn cv_run_trasatti_cmd(
+    pub async fn cv_run_trasatti_cmd(
         dataset_ids: Vec<String>,
         cycle_by_dataset: Option<BTreeMap<String, u32>>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<TrasattiResult, String> {
-        let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &state)?;
-        run_trasatti(&curves).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &ws)?;
+            let res = run_trasatti(&curves).map_err(String::from)?;
+            log_info(
+                LogCategory::Cv,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!("Trasatti analysis completed ({} scan rates)", curves.len()),
+                None,
+            );
+            Ok(res)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn cv_run_ecsa_cmd(
+    pub async fn cv_run_ecsa_cmd(
         dataset_ids: Vec<String>,
         eval_potential_v: Option<f64>,
         geometric_area_cm2: f64,
@@ -683,40 +825,91 @@ mod tauri_commands {
         cycle_by_dataset: Option<BTreeMap<String, u32>>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<EcsaResult, String> {
-        let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &state)?;
-        run_ecsa(
-            &curves,
-            eval_potential_v,
-            geometric_area_cm2,
-            specific_capacitance_f_cm2,
-        )
-        .map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &ws)?;
+            let res = run_ecsa(
+                &curves,
+                eval_potential_v,
+                geometric_area_cm2,
+                specific_capacitance_f_cm2,
+            )
+            .map_err(String::from)?;
+            log_info(
+                LogCategory::Cv,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!("ECSA completed: Cdl={:.3e} F, RF={:.2}", res.c_dl_f, res.roughness_factor),
+                None,
+            );
+            Ok(res)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn gcd_analyze_cmd(
+    pub async fn gcd_analyze_cmd(
         dataset_id: String,
         params: GcdParams,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<GcdAnalysisResult, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        analyze_gcd(ds, &params).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let ds = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                map.get(&dataset_id)
+                    .cloned()
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?
+            };
+            let rows = ds.row_count();
+            match analyze_gcd(&ds, &params) {
+                Ok(res) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1e3;
+                    log_info(
+                        LogCategory::Gcd,
+                        Some(ms),
+                        format!(
+                            "GCD analyzed '{}' ({} pts -> {} cycles, {} plateau/dQdV reps)",
+                            ds.name,
+                            rows,
+                            res.cycles.len(),
+                            res.plateau_curves.len()
+                        ),
+                        None,
+                    );
+                    Ok(res)
+                }
+                Err(err) => {
+                    let msg = String::from(err);
+                    log_error(
+                        LogCategory::Gcd,
+                        Some(t0.elapsed().as_secs_f64() * 1e3),
+                        format!("GCD analysis failed for '{}'", ds.name),
+                        Some(msg.clone()),
+                    );
+                    Err(msg)
+                }
+            }
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn get_gcd_cycle_ir_profile_cmd(
+    pub async fn get_gcd_cycle_ir_profile_cmd(
         dataset_id: String,
         cycle_metrics: GcdCycleMetrics,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<GcdCycleIrProfile, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        extract_gcd_cycle_ir_profile(ds, &cycle_metrics).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let map = crate::error::lock_unpoisoned(&ws.datasets);
+            let ds = map
+                .get(&dataset_id)
+                .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+            extract_gcd_cycle_ir_profile(ds, &cycle_metrics).map_err(String::from)
+        })
+        .await
     }
 
     #[derive(serde::Serialize)]
@@ -729,74 +922,119 @@ mod tauri_commands {
     }
 
     #[tauri::command]
-    pub fn get_eis_bode_cmd(
+    pub async fn get_eis_bode_cmd(
         dataset_id: String,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<EisBodeSpectrum, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        let f = ds.freq_hz.as_deref().ok_or("Missing freq_hz")?;
-        let zr = ds.z_re_ohm.as_deref().ok_or("Missing z_re_ohm")?;
-        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
-        let n = f.len().min(zr.len()).min(zi.len());
-        let mut freq_hz = Vec::with_capacity(n);
-        let mut z_re_ohm = Vec::with_capacity(n);
-        let mut z_im_ohm = Vec::with_capacity(n);
-        let mut z_mag_ohm = Vec::with_capacity(n);
-        let mut phase_deg = Vec::with_capacity(n);
-        for k in 0..n {
-            if f[k].is_finite() && f[k] > 0.0 && zr[k].is_finite() && zi[k].is_finite() {
-                freq_hz.push(f[k]);
-                z_re_ohm.push(zr[k]);
-                z_im_ohm.push(zi[k]);
-                z_mag_ohm.push(zr[k].hypot(zi[k]));
-                phase_deg.push(zi[k].atan2(zr[k]).to_degrees());
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let map = crate::error::lock_unpoisoned(&ws.datasets);
+            let ds = map
+                .get(&dataset_id)
+                .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+            let f = ds.freq_hz.as_deref().ok_or("Missing freq_hz")?;
+            let zr = ds.z_re_ohm.as_deref().ok_or("Missing z_re_ohm")?;
+            let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
+            let n = f.len().min(zr.len()).min(zi.len());
+            let mut freq_hz = Vec::with_capacity(n);
+            let mut z_re_ohm = Vec::with_capacity(n);
+            let mut z_im_ohm = Vec::with_capacity(n);
+            let mut z_mag_ohm = Vec::with_capacity(n);
+            let mut phase_deg = Vec::with_capacity(n);
+            for k in 0..n {
+                if f[k].is_finite() && f[k] > 0.0 && zr[k].is_finite() && zi[k].is_finite() {
+                    freq_hz.push(f[k]);
+                    z_re_ohm.push(zr[k]);
+                    z_im_ohm.push(zi[k]);
+                    z_mag_ohm.push(zr[k].hypot(zi[k]));
+                    phase_deg.push(zi[k].atan2(zr[k]).to_degrees());
+                }
             }
-        }
-        Ok(EisBodeSpectrum {
-            freq_hz,
-            z_re_ohm,
-            z_im_ohm,
-            z_mag_ohm,
-            phase_deg,
+            Ok(EisBodeSpectrum {
+                freq_hz,
+                z_re_ohm,
+                z_im_ohm,
+                z_mag_ohm,
+                phase_deg,
+            })
         })
+        .await
     }
 
     #[tauri::command]
-    pub fn eis_lin_kk_cmd(
+    pub async fn eis_lin_kk_cmd(
         dataset_id: String,
         n_voigt: Option<usize>,
         lambda: f64,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<LinKkResult, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        let f = ds.freq_hz.as_deref().ok_or("Missing freq_hz")?;
-        let zr = ds.z_re_ohm.as_deref().ok_or("Missing z_re_ohm")?;
-        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
-        run_lin_kk(f, zr, zi, n_voigt, lambda).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let (f, zr, zi) = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                let ds = map
+                    .get(&dataset_id)
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+                (
+                    ds.freq_hz.clone().ok_or("Missing freq_hz")?,
+                    ds.z_re_ohm.clone().ok_or("Missing z_re_ohm")?,
+                    ds.z_im_ohm.clone().ok_or("Missing z_im_ohm")?,
+                )
+            };
+            let res = run_lin_kk(&f, &zr, &zi, n_voigt, lambda).map_err(String::from)?;
+            log_info(
+                LogCategory::Eis,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!(
+                    "EIS Lin-KK ({} pts): valid={}, RMS Re={:.2}%, Im={:.2}%",
+                    f.len(),
+                    res.is_valid,
+                    res.rms_re_pct,
+                    res.rms_im_pct
+                ),
+                None,
+            );
+            Ok(res)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn eis_fit_circuit_cmd(
+    pub async fn eis_fit_circuit_cmd(
         dataset_id: String,
         circuit_expr: String,
         initial_guess: Option<Vec<f64>>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<CircuitFitResult, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        let f = ds.freq_hz.as_deref().ok_or("Missing freq_hz")?;
-        let zr = ds.z_re_ohm.as_deref().ok_or("Missing z_re_ohm")?;
-        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
-        fit_equivalent_circuit(&circuit_expr, f, zr, zi, initial_guess.as_deref())
-            .map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let (f, zr, zi) = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                let ds = map
+                    .get(&dataset_id)
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+                (
+                    ds.freq_hz.clone().ok_or("Missing freq_hz")?,
+                    ds.z_re_ohm.clone().ok_or("Missing z_re_ohm")?,
+                    ds.z_im_ohm.clone().ok_or("Missing z_im_ohm")?,
+                )
+            };
+            let res = fit_equivalent_circuit(&circuit_expr, &f, &zr, &zi, initial_guess.as_deref())
+                .map_err(String::from)?;
+            log_info(
+                LogCategory::Eis,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!(
+                    "EIS CNLS fit '{}' converged (RMS={:.2}%)",
+                    res.circuit, res.rms_rel_error_pct
+                ),
+                None,
+            );
+            Ok(res)
+        })
+        .await
     }
 
     #[derive(serde::Serialize)]
@@ -826,230 +1064,403 @@ mod tauri_commands {
     }
 
     #[tauri::command]
-    pub fn eis_recommend_circuit_cmd(
+    pub async fn eis_recommend_circuit_cmd(
         dataset_id: String,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<EisCircuitRecommendation, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        let f = ds.freq_hz.as_deref().ok_or("Missing freq_hz")?;
-        let zr = ds.z_re_ohm.as_deref().ok_or("Missing z_re_ohm")?;
-        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
-        recommend_eis_circuit(f, zr, zi).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let (f, zr, zi) = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                let ds = map
+                    .get(&dataset_id)
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+                (
+                    ds.freq_hz.clone().ok_or("Missing freq_hz")?,
+                    ds.z_re_ohm.clone().ok_or("Missing z_re_ohm")?,
+                    ds.z_im_ohm.clone().ok_or("Missing z_im_ohm")?,
+                )
+            };
+            recommend_eis_circuit(&f, &zr, &zi).map_err(String::from)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn eis_estimate_guess_cmd(
+    pub async fn eis_estimate_guess_cmd(
         dataset_id: String,
         circuit_expr: String,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<EisInitialGuessResult, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        let f = ds.freq_hz.as_deref().ok_or("Missing freq_hz")?;
-        let zr = ds.z_re_ohm.as_deref().ok_or("Missing z_re_ohm")?;
-        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
-        estimate_circuit_initial_guess(&circuit_expr, f, zr, zi).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let (f, zr, zi) = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                let ds = map
+                    .get(&dataset_id)
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+                (
+                    ds.freq_hz.clone().ok_or("Missing freq_hz")?,
+                    ds.z_re_ohm.clone().ok_or("Missing z_re_ohm")?,
+                    ds.z_im_ohm.clone().ok_or("Missing z_im_ohm")?,
+                )
+            };
+            estimate_circuit_initial_guess(&circuit_expr, &f, &zr, &zi).map_err(String::from)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn eis_drt_cmd(
+    pub async fn eis_drt_cmd(
         dataset_id: String,
         n_tau: usize,
         lambda: f64,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<DrtResult, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        let f = ds.freq_hz.as_deref().ok_or("Missing freq_hz")?;
-        let zr = ds.z_re_ohm.as_deref().ok_or("Missing z_re_ohm")?;
-        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
-        run_drt(f, zr, zi, n_tau, lambda).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let (f, zr, zi) = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                let ds = map
+                    .get(&dataset_id)
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+                (
+                    ds.freq_hz.clone().ok_or("Missing freq_hz")?,
+                    ds.z_re_ohm.clone().ok_or("Missing z_re_ohm")?,
+                    ds.z_im_ohm.clone().ok_or("Missing z_im_ohm")?,
+                )
+            };
+            let res = run_drt(&f, &zr, &zi, n_tau, lambda).map_err(String::from)?;
+            log_info(
+                LogCategory::Eis,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!(
+                    "EIS DRT completed ({} tau grid, {} peaks)",
+                    n_tau,
+                    res.peaks.len()
+                ),
+                None,
+            );
+            Ok(res)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn eis_mott_schottky_cmd(
+    pub async fn eis_mott_schottky_cmd(
         dataset_id: String,
         params: MottSchottkyParams,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<MottSchottkyResult, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        let zi = ds.z_im_ohm.as_deref().ok_or("Missing z_im_ohm")?;
-        run_mott_schottky(&ds.e_we_v, zi, &params).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let (e_we, zi) = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                let ds = map
+                    .get(&dataset_id)
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
+                (
+                    ds.e_we_v.clone(),
+                    ds.z_im_ohm.clone().ok_or("Missing z_im_ohm")?,
+                )
+            };
+            run_mott_schottky(&e_we, &zi, &params).map_err(String::from)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn lsv_tafel_cmd(
+    pub async fn lsv_tafel_cmd(
         dataset_id: String,
         params: LsvTafelParams,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<LsvTafelResult, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        analyze_lsv_tafel(ds, &params).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let ds = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                map.get(&dataset_id)
+                    .cloned()
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?
+            };
+            let res = analyze_lsv_tafel(&ds, &params).map_err(String::from)?;
+            log_info(
+                LogCategory::Ipc,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!(
+                    "LSV/Tafel analyzed '{}': slope={:.1} mV/dec",
+                    ds.name, res.tafel_slope_mv_dec
+                ),
+                None,
+            );
+            Ok(res)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn transient_gitt_cmd(
+    pub async fn transient_gitt_cmd(
         dataset_id: String,
         params: GittParams,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<GittResult, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        analyze_gitt(ds, &params).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let ds = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                map.get(&dataset_id)
+                    .cloned()
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?
+            };
+            let res = analyze_gitt(&ds, &params).map_err(String::from)?;
+            log_info(
+                LogCategory::Ipc,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!("GITT analyzed '{}': {} pulses", ds.name, res.pulses.len()),
+                None,
+            );
+            Ok(res)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn transient_pitt_cmd(
+    pub async fn transient_pitt_cmd(
         dataset_id: String,
         diffusion_length_cm: f64,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<PittResult, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        analyze_pitt(ds, diffusion_length_cm).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let ds = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                map.get(&dataset_id)
+                    .cloned()
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?
+            };
+            analyze_pitt(&ds, diffusion_length_cm).map_err(String::from)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn transient_ca_ocv_cmd(
+    pub async fn transient_ca_ocv_cmd(
         dataset_id: String,
         params: CottrellParams,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<TransientCaOcvResult, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        analyze_ca_cp_ocv(ds, &params).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let ds = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                map.get(&dataset_id)
+                    .cloned()
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?
+            };
+            analyze_ca_cp_ocv(&ds, &params).map_err(String::from)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn export_dataset_cmd(
+    pub async fn export_dataset_cmd(
         dataset_id: String,
         target_path: String,
         options: ExportOptions,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<String, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let ds = map
-            .get(&dataset_id)
-            .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?;
-        export_dataset(ds, &PathBuf::from(&target_path), &options).map_err(String::from)?;
-        Ok(target_path)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let ds = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                map.get(&dataset_id)
+                    .cloned()
+                    .ok_or_else(|| format!("Dataset '{dataset_id}' not found"))?
+            };
+            export_dataset(&ds, &PathBuf::from(&target_path), &options).map_err(String::from)?;
+            log_info(
+                LogCategory::Ipc,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!("Exported '{}' ({:?})", ds.name, options.format),
+                Some(format!("target={target_path}")),
+            );
+            Ok(target_path)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn export_batch_cmd(
+    pub async fn export_batch_cmd(
         dataset_ids: Vec<String>,
         output_dir: String,
         options: ExportOptions,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<BatchExportReport, String> {
-        let map = crate::error::lock_unpoisoned(&state.datasets);
-        let selected: Vec<&ElectrochemDataset> = dataset_ids
-            .iter()
-            .filter_map(|id| map.get(id))
-            .collect();
-        if selected.is_empty() {
-            return Err("No matching datasets found for batch export".to_string());
-        }
-        export_batch_datasets(&selected, &PathBuf::from(&output_dir), &options)
-            .map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let owned: Vec<ElectrochemDataset> = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                dataset_ids
+                    .iter()
+                    .filter_map(|id| map.get(id).cloned())
+                    .collect()
+            };
+            if owned.is_empty() {
+                return Err("No matching datasets found for batch export".to_string());
+            }
+            let refs: Vec<&ElectrochemDataset> = owned.iter().collect();
+            let report = export_batch_datasets(&refs, &PathBuf::from(&output_dir), &options)
+                .map_err(String::from)?;
+            log_info(
+                LogCategory::Ipc,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!(
+                    "Batch export finished: {}/{} succeeded ({:?})",
+                    report.succeeded, report.total, options.format
+                ),
+                Some(format!("output_dir={output_dir}")),
+            );
+            Ok(report)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn save_wysiwyg_export_cmd(
+    pub async fn save_wysiwyg_export_cmd(
         target_path: String,
         format: WysiwygFormat,
         svg_markup: Option<String>,
         png_base64: Option<String>,
         title: Option<String>,
     ) -> Result<String, String> {
-        save_wysiwyg_export(
-            &PathBuf::from(&target_path),
-            format,
-            svg_markup.as_deref(),
-            png_base64.as_deref(),
-            title.as_deref(),
-        )
-        .map_err(String::from)
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let res = save_wysiwyg_export(
+                &PathBuf::from(&target_path),
+                format,
+                svg_markup.as_deref(),
+                png_base64.as_deref(),
+                title.as_deref(),
+            )
+            .map_err(String::from)?;
+            log_info(
+                LogCategory::Ipc,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!("Saved WYSIWYG figure ({format:?})"),
+                Some(format!("target={res}")),
+            );
+            Ok(res)
+        })
+        .await
     }
 
     // --- Workspace Project File (.ecproj) Commands ---
 
     #[tauri::command]
-    pub fn save_project_cmd(
+    pub async fn save_project_cmd(
         target_path: String,
         project: ProjectFile,
     ) -> Result<String, String> {
-        save_project_file(&PathBuf::from(&target_path), &project).map_err(String::from)
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let saved = save_project_file(&PathBuf::from(&target_path), &project)
+                .map_err(String::from)?;
+            log_info(
+                LogCategory::Ingest,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!("Saved project ({} datasets)", project.datasets.len()),
+                Some(format!("target={saved}")),
+            );
+            Ok(saved)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn load_project_cmd(
+    pub async fn load_project_cmd(
         path: String,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<ProjectLoadResult, String> {
-        load_project_file(&PathBuf::from(&path), &state).map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let res = load_project_file(&PathBuf::from(&path), &ws).map_err(String::from)?;
+            log_info(
+                LogCategory::Ingest,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!(
+                    "Loaded project: {} datasets restored ({} missing)",
+                    res.loaded_datasets.len(),
+                    res.missing_files.len()
+                ),
+                Some(format!("path={path}")),
+            );
+            Ok(res)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn relocate_project_file_cmd(
+    pub async fn relocate_project_file_cmd(
         missing: MissingProjectFile,
         new_path: String,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<DatasetSummary, String> {
-        relocate_project_dataset(&missing, &PathBuf::from(&new_path), &state)
-            .map_err(String::from)
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            relocate_project_dataset(&missing, &PathBuf::from(&new_path), &ws)
+                .map_err(String::from)
+        })
+        .await
     }
 
     // --- Watch Folder & Metrohm Autolab SDK / Mock Simulator Commands ---
 
     #[tauri::command]
-    pub fn watch_folder_status_cmd(watcher: State<'_, WatchFolderManager>) -> WatchFolderStatus {
+    pub fn watch_folder_status_cmd(
+        watcher: State<'_, Arc<WatchFolderManager>>,
+    ) -> WatchFolderStatus {
         watcher.status()
     }
 
     #[tauri::command]
-    pub fn watch_folder_start_cmd(
+    pub async fn watch_folder_start_cmd(
         folder_path: String,
         app: AppHandle,
         state: State<'_, Arc<WorkspaceState>>,
-        watcher: State<'_, WatchFolderManager>,
+        watcher: State<'_, Arc<WatchFolderManager>>,
     ) -> Result<WatchFolderStatus, String> {
         let ws = Arc::clone(&state);
-        watcher.start(PathBuf::from(folder_path), ws, 800, move |ev, summary| {
-            let _ = app.emit(
-                "watch-folder-updated",
-                serde_json::json!({ "event": ev, "dataset": summary }),
-            );
+        let w = Arc::clone(&watcher);
+        run_blocking(move || {
+            w.start(PathBuf::from(folder_path), ws, 800, move |ev, summary| {
+                let _ = app.emit(
+                    "watch-folder-updated",
+                    serde_json::json!({ "event": ev, "dataset": summary }),
+                );
+            })
         })
+        .await
     }
 
     #[tauri::command]
-    pub fn watch_folder_stop_cmd(watcher: State<'_, WatchFolderManager>) -> WatchFolderStatus {
-        watcher.stop()
+    pub async fn watch_folder_stop_cmd(
+        watcher: State<'_, Arc<WatchFolderManager>>,
+    ) -> Result<WatchFolderStatus, String> {
+        let w = Arc::clone(&watcher);
+        run_blocking(move || Ok(w.stop())).await
     }
 
     #[tauri::command]
-    pub fn instrument_probe_sdk_cmd(custom_path: Option<String>) -> InstrumentBridgeStatus {
-        AutolabBridgeManager::probe_sdk(custom_path.as_deref())
+    pub async fn instrument_probe_sdk_cmd(
+        custom_path: Option<String>,
+    ) -> Result<InstrumentBridgeStatus, String> {
+        run_blocking(move || Ok(AutolabBridgeManager::probe_sdk(custom_path.as_deref()))).await
     }
 
     #[tauri::command]
@@ -1060,88 +1471,102 @@ mod tauri_commands {
     }
 
     #[tauri::command]
-    pub fn instrument_connect_cmd(
+    pub async fn instrument_connect_cmd(
         mode: ConnectionMode,
         custom_sdk_path: Option<String>,
         bridge: State<'_, Arc<AutolabBridgeManager>>,
     ) -> Result<InstrumentSessionStatus, String> {
-        bridge.connect(mode, custom_sdk_path.as_deref())
+        let b = Arc::clone(&bridge);
+        run_blocking(move || b.connect(mode, custom_sdk_path.as_deref())).await
     }
 
     #[tauri::command]
-    pub fn instrument_disconnect_cmd(
+    pub async fn instrument_disconnect_cmd(
         bridge: State<'_, Arc<AutolabBridgeManager>>,
-    ) -> InstrumentSessionStatus {
-        bridge.disconnect()
+    ) -> Result<InstrumentSessionStatus, String> {
+        let b = Arc::clone(&bridge);
+        run_blocking(move || Ok(b.disconnect())).await
     }
 
     #[tauri::command]
-    pub fn instrument_start_measurement_cmd(
+    pub async fn instrument_start_measurement_cmd(
         config: LiveMeasurementConfig,
         app: AppHandle,
         state: State<'_, Arc<WorkspaceState>>,
         bridge: State<'_, Arc<AutolabBridgeManager>>,
     ) -> Result<InstrumentSessionStatus, String> {
         let ws = Arc::clone(&state);
-        bridge.start_measurement(config, ws, move |update| {
-            let _ = app.emit("instrument-stream-update", &update);
+        let b = Arc::clone(&bridge);
+        run_blocking(move || {
+            b.start_measurement(config, ws, move |update| {
+                let _ = app.emit("instrument-stream-update", &update);
+            })
         })
+        .await
     }
 
     #[tauri::command]
-    pub fn instrument_stop_measurement_cmd(
+    pub async fn instrument_stop_measurement_cmd(
         bridge: State<'_, Arc<AutolabBridgeManager>>,
-    ) -> InstrumentSessionStatus {
-        bridge.stop_measurement()
+    ) -> Result<InstrumentSessionStatus, String> {
+        let b = Arc::clone(&bridge);
+        run_blocking(move || Ok(b.stop_measurement())).await
     }
 
     // --- Universal Open Instrument Hub (HAL) Commands ---
 
     #[tauri::command]
-    pub fn hal_probe_drivers_cmd(
+    pub async fn hal_probe_drivers_cmd(
         eclab_path: Option<String>,
         eclib_dll_path: Option<String>,
         autolab_sdk_path: Option<String>,
         plugin_dir: Option<String>,
-    ) -> HalEnvironmentProbe {
-        InstrumentHubManager::probe_environment(
-            eclab_path.as_deref(),
-            eclib_dll_path.as_deref(),
-            autolab_sdk_path.as_deref(),
-            plugin_dir.as_deref(),
-        )
+    ) -> Result<HalEnvironmentProbe, String> {
+        run_blocking(move || {
+            Ok(InstrumentHubManager::probe_environment(
+                eclab_path.as_deref(),
+                eclib_dll_path.as_deref(),
+                autolab_sdk_path.as_deref(),
+                plugin_dir.as_deref(),
+            ))
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn hal_status_cmd(hub: State<'_, InstrumentHubManager>) -> HalHubStatus {
+    pub fn hal_status_cmd(hub: State<'_, Arc<InstrumentHubManager>>) -> HalHubStatus {
         hub.status()
     }
 
     #[tauri::command]
-    pub fn hal_connect_cmd(
+    pub async fn hal_connect_cmd(
         request: HalConnectRequest,
-        hub: State<'_, InstrumentHubManager>,
+        hub: State<'_, Arc<InstrumentHubManager>>,
     ) -> Result<HalHubStatus, String> {
-        hub.connect(&request)
+        let h = Arc::clone(&hub);
+        run_blocking(move || h.connect(&request)).await
     }
 
     #[tauri::command]
-    pub fn hal_disconnect_cmd(hub: State<'_, InstrumentHubManager>) -> HalHubStatus {
-        hub.disconnect()
+    pub async fn hal_disconnect_cmd(
+        hub: State<'_, Arc<InstrumentHubManager>>,
+    ) -> Result<HalHubStatus, String> {
+        let h = Arc::clone(&hub);
+        run_blocking(move || Ok(h.disconnect())).await
     }
 
     #[tauri::command]
     pub fn hal_preflight_check_cmd(
         channel_id: u32,
         sequence: ExperimentSequence,
-        hub: State<'_, InstrumentHubManager>,
+        hub: State<'_, Arc<InstrumentHubManager>>,
     ) -> Result<SafetyCheckReport, String> {
         hub.preflight_check(channel_id, &sequence)
     }
 
     #[tauri::command]
     #[allow(clippy::too_many_arguments)]
-    pub fn hal_start_sequence_cmd(
+    pub async fn hal_start_sequence_cmd(
         channel_id: u32,
         sequence: ExperimentSequence,
         olecom_export_dir: Option<String>,
@@ -1149,69 +1574,82 @@ mod tauri_commands {
         autolab_hw_setup_path: Option<String>,
         app: AppHandle,
         state: State<'_, Arc<WorkspaceState>>,
-        watcher: State<'_, WatchFolderManager>,
-        hub: State<'_, InstrumentHubManager>,
+        watcher: State<'_, Arc<WatchFolderManager>>,
+        hub: State<'_, Arc<InstrumentHubManager>>,
     ) -> Result<HalHubStatus, String> {
-        let export_pb = olecom_export_dir
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
-
-        // When BioLogic OLECOM writes into an export directory, automatically attach Scheme A Live View
-        if let Some(ref dir) = export_pb {
-            if dir.is_dir() && !watcher.status().active {
-                let app_w = app.clone();
-                let ws_w = Arc::clone(&state);
-                let _ = watcher.start(dir.clone(), ws_w, 800, move |ev, summary| {
-                    let _ = app_w.emit(
-                        "watch-folder-updated",
-                        serde_json::json!({ "event": ev, "dataset": summary }),
-                    );
-                });
-            }
-        }
-
         let ws = Arc::clone(&state);
-        let app_stream = app.clone();
-        hub.start_sequence(
-            channel_id,
-            sequence,
-            ws,
-            export_pb,
-            autolab_nox_path,
-            autolab_hw_setup_path,
-            18,
-            move |update| {
-                let _ = app_stream.emit("hal-stream-update", &update);
-            },
-        )
+        let w = Arc::clone(&watcher);
+        let h = Arc::clone(&hub);
+        run_blocking(move || {
+            let export_pb = olecom_export_dir
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from);
+
+            // When BioLogic OLECOM writes into an export directory, automatically attach Scheme A Live View
+            if let Some(ref dir) = export_pb {
+                if dir.is_dir() && !w.status().active {
+                    let app_w = app.clone();
+                    let ws_w = Arc::clone(&ws);
+                    let _ = w.start(dir.clone(), ws_w, 800, move |ev, summary| {
+                        let _ = app_w.emit(
+                            "watch-folder-updated",
+                            serde_json::json!({ "event": ev, "dataset": summary }),
+                        );
+                    });
+                }
+            }
+
+            let app_stream = app.clone();
+            h.start_sequence(
+                channel_id,
+                sequence,
+                ws,
+                export_pb,
+                autolab_nox_path,
+                autolab_hw_setup_path,
+                18,
+                move |update| {
+                    let _ = app_stream.emit("hal-stream-update", &update);
+                },
+            )
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn hal_stop_channel_cmd(
+    pub async fn hal_stop_channel_cmd(
         channel_id: u32,
-        hub: State<'_, InstrumentHubManager>,
-    ) -> HalHubStatus {
-        hub.stop_channel(channel_id)
+        hub: State<'_, Arc<InstrumentHubManager>>,
+    ) -> Result<HalHubStatus, String> {
+        let h = Arc::clone(&hub);
+        run_blocking(move || Ok(h.stop_channel(channel_id))).await
     }
 
     #[tauri::command]
-    pub fn hal_estop_cmd(
+    pub async fn hal_estop_cmd(
         reason: Option<String>,
         app: AppHandle,
-        hub: State<'_, InstrumentHubManager>,
-    ) -> HalHubStatus {
-        let st = hub.trigger_estop(reason.as_deref().unwrap_or("user_estop"));
-        let _ = app.emit(
-            "hal-stream-update",
-            serde_json::json!({ "status": st, "dataset": null }),
-        );
-        st
+        hub: State<'_, Arc<InstrumentHubManager>>,
+    ) -> Result<HalHubStatus, String> {
+        let h = Arc::clone(&hub);
+        run_blocking(move || {
+            let st = h.trigger_estop(reason.as_deref().unwrap_or("user_estop"));
+            let _ = app.emit(
+                "hal-stream-update",
+                serde_json::json!({ "status": st, "dataset": null }),
+            );
+            Ok(st)
+        })
+        .await
     }
 
     #[tauri::command]
-    pub fn hal_reset_estop_cmd(hub: State<'_, InstrumentHubManager>) -> HalHubStatus {
-        hub.reset_estop()
+    pub async fn hal_reset_estop_cmd(
+        hub: State<'_, Arc<InstrumentHubManager>>,
+    ) -> Result<HalHubStatus, String> {
+        let h = Arc::clone(&hub);
+        run_blocking(move || Ok(h.reset_estop())).await
     }
 
     #[tauri::command]
@@ -1220,16 +1658,38 @@ mod tauri_commands {
     }
 
     #[tauri::command]
-    pub fn hal_save_recipe_cmd(
+    pub async fn hal_save_recipe_cmd(
         target_path: String,
         sequence: ExperimentSequence,
     ) -> Result<String, String> {
-        save_recipe_file(&PathBuf::from(&target_path), &sequence).map_err(String::from)
+        run_blocking(move || save_recipe_file(&PathBuf::from(&target_path), &sequence).map_err(String::from)).await
     }
 
     #[tauri::command]
-    pub fn hal_load_recipe_cmd(path: String) -> Result<ExperimentSequence, String> {
-        load_recipe_file(&PathBuf::from(&path)).map_err(String::from)
+    pub async fn hal_load_recipe_cmd(path: String) -> Result<ExperimentSequence, String> {
+        run_blocking(move || load_recipe_file(&PathBuf::from(&path)).map_err(String::from)).await
+    }
+
+    // --- Diagnostic & Performance Telemetry Logger Commands ---
+
+    #[tauri::command]
+    pub fn get_app_logs_cmd() -> Vec<LogEntry> {
+        global_logger().snapshot()
+    }
+
+    #[tauri::command]
+    pub fn clear_app_logs_cmd() -> bool {
+        global_logger().clear();
+        true
+    }
+
+    #[tauri::command]
+    pub async fn export_app_logs_cmd(target_path: String) -> Result<String, String> {
+        run_blocking(move || {
+            let version = env!("CARGO_PKG_VERSION");
+            global_logger().export_to_file(&PathBuf::from(&target_path), version)
+        })
+        .await
     }
 }
 
@@ -1238,13 +1698,32 @@ mod tauri_commands {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let autolab = Arc::new(AutolabBridgeManager::default());
-    let hub = InstrumentHubManager::new(Arc::clone(&autolab));
+    let hub = Arc::new(InstrumentHubManager::new(Arc::clone(&autolab)));
+    let watcher = Arc::new(WatchFolderManager::default());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            crate::logger::global_logger().set_sink(move |entry| {
+                let _ = handle.emit("app-log-entry", entry);
+            });
+            crate::logger::log_info(
+                crate::logger::LogCategory::Ipc,
+                None,
+                format!(
+                    "ElectroChem Studio v{} started ({}/{})",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+                None,
+            );
+            Ok(())
+        })
         .manage(Arc::new(WorkspaceState::default()))
-        .manage(WatchFolderManager::default())
+        .manage(watcher)
         .manage(autolab)
         .manage(hub)
         .invoke_handler(tauri::generate_handler![
@@ -1305,6 +1784,9 @@ pub fn run() {
             tauri_commands::hal_builtin_recipes_cmd,
             tauri_commands::hal_save_recipe_cmd,
             tauri_commands::hal_load_recipe_cmd,
+            tauri_commands::get_app_logs_cmd,
+            tauri_commands::clear_app_logs_cmd,
+            tauri_commands::export_app_logs_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("Failed to launch ElectroChem Studio Tauri runtime");

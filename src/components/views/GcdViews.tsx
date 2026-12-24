@@ -731,6 +731,9 @@ export const GcdFullTableView: React.FC<{
   const [sortKey, setSortKey] = useState<SortKey>("cycle");
   const [sortAsc, setSortAsc] = useState(true);
   const [filterText, setFilterText] = useState("");
+  const [pageSize, setPageSize] = useState<number>(50);
+  const [page, setPage] = useState<number>(1);
+  const [jumpInput, setJumpInput] = useState<string>("");
 
   const rows = useMemo(() => {
     if (!gcd) return [];
@@ -743,6 +746,27 @@ export const GcdFullTableView: React.FC<{
       return sortAsc ? diff : -diff;
     });
   }, [gcd, sortKey, sortAsc, filterText]);
+
+  const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const pageStart = (safePage - 1) * pageSize;
+  const visibleRows = useMemo(
+    () => rows.slice(pageStart, pageStart + pageSize),
+    [rows, pageStart, pageSize]
+  );
+
+  useEffect(() => {
+    setPage(1);
+  }, [filterText, pageSize, gcd?.cycles.length]);
+
+  const handleJumpCycle = () => {
+    const target = Number(jumpInput.trim());
+    if (!Number.isFinite(target) || target <= 0) return;
+    const idx = rows.findIndex((r) => r.cycle === target);
+    if (idx >= 0) {
+      setPage(Math.floor(idx / pageSize) + 1);
+    }
+  };
 
   const toggleSort = (k: SortKey) => {
     if (sortKey === k) setSortAsc((v) => !v);
@@ -813,12 +837,12 @@ export const GcdFullTableView: React.FC<{
   ];
 
   return (
-    <div className="flex flex-col h-full w-full overflow-hidden text-xs">
+    <div data-testid="gcd-full-table-view" className="flex flex-col h-full w-full overflow-hidden text-xs">
       <div
         className="ec-panel border-b px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0"
         style={{ borderColor: "var(--ec-border)" }}
       >
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="font-semibold">
             {t("gcd.totalCycles")}: {rows.length} / {gcd.cycles.length}
           </span>
@@ -827,10 +851,40 @@ export const GcdFullTableView: React.FC<{
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
             placeholder={t("gcd.searchCycle")}
-            className="ec-input w-28 !py-0.5 !text-[11px]"
+            className="ec-input w-24 !py-0.5 !text-[11px]"
           />
+          <div className="flex items-center gap-1">
+            <input
+              type="number"
+              min={1}
+              value={jumpInput}
+              onChange={(e) => setJumpInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleJumpCycle();
+              }}
+              placeholder={t("gcd.jumpToCycle")}
+              className="ec-input w-20 !py-0.5 !text-[11px] font-mono"
+            />
+            <button
+              type="button"
+              onClick={handleJumpCycle}
+              className="ec-btn !py-0.5 !px-1.5 !text-[10px]"
+            >
+              Go
+            </button>
+          </div>
         </div>
         <div className="flex items-center gap-1.5">
+          <select
+            aria-label={t("gcd.rowsPerPage")}
+            value={pageSize}
+            onChange={(e) => setPageSize(Number(e.target.value))}
+            className="ec-input !py-0.5 !text-[10px]"
+          >
+            <option value={50}>50 / pg</option>
+            <option value={100}>100 / pg</option>
+            <option value={200}>200 / pg</option>
+          </select>
           <button type="button" onClick={downloadCsv} className="ec-btn !py-1 !text-[11px]">
             <Download size={12} />
             {t("gcd.exportCsv")}
@@ -868,9 +922,10 @@ export const GcdFullTableView: React.FC<{
             </tr>
           </thead>
           <tbody>
-            {rows.map((c) => (
+            {visibleRows.map((c) => (
               <tr
                 key={c.cycle}
+                data-testid={`gcd-cycle-row-${c.cycle}`}
                 className="border-b hover:opacity-90"
                 style={{ borderColor: "var(--ec-border)" }}
               >
@@ -889,6 +944,52 @@ export const GcdFullTableView: React.FC<{
             ))}
           </tbody>
         </table>
+      </div>
+
+      {/* Pagination Bar (keeps DOM strictly bounded to <= pageSize rows even on 10,000 cycles) */}
+      <div
+        data-testid="gcd-table-pagination"
+        className="ec-panel border-t px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] shrink-0"
+        style={{ borderColor: "var(--ec-border)" }}
+      >
+        <span className="font-mono" style={{ color: "var(--ec-text-muted)" }}>
+          {rows.length > 0 ? `${pageStart + 1}–${Math.min(pageStart + pageSize, rows.length)}` : 0} /{" "}
+          {rows.length} ({t("gcd.pageInfo")} {safePage}/{totalPages})
+        </span>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            disabled={safePage <= 1}
+            onClick={() => setPage(1)}
+            className="ec-btn !py-0.5 !px-1.5 !text-[10px] disabled:opacity-40"
+          >
+            «
+          </button>
+          <button
+            type="button"
+            disabled={safePage <= 1}
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+            className="ec-btn !py-0.5 !px-2 !text-[10px] disabled:opacity-40"
+          >
+            {t("gcd.prevPage")}
+          </button>
+          <button
+            type="button"
+            disabled={safePage >= totalPages}
+            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            className="ec-btn !py-0.5 !px-2 !text-[10px] disabled:opacity-40"
+          >
+            {t("gcd.nextPage")}
+          </button>
+          <button
+            type="button"
+            disabled={safePage >= totalPages}
+            onClick={() => setPage(totalPages)}
+            className="ec-btn !py-0.5 !px-1.5 !text-[10px] disabled:opacity-40"
+          >
+            »
+          </button>
+        </div>
       </div>
     </div>
   );

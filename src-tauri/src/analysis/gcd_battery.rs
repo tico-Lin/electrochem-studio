@@ -857,6 +857,19 @@ fn select_representative_cycles(total: usize, max_curves: usize) -> Vec<usize> {
     out
 }
 
+/// Maximum number of rendered points per branch in `plateau_curves` and `dqdv_curves`
+/// to keep JSON IPC payloads tiny and WebView2 plotting at >=60 FPS even on massive GCD files.
+pub const MAX_GCD_CURVE_POINTS: usize = 600;
+
+fn cap_curve_branch(x: Vec<f64>, y: Vec<f64>, max_points: usize) -> (Vec<f64>, Vec<f64>) {
+    let n = x.len().min(y.len());
+    if n <= max_points {
+        return (x, y);
+    }
+    let ds = crate::ir::downsample::downsample_lttb_minmax(&x[..n], &y[..n], max_points);
+    (ds.x, ds.y)
+}
+
 fn compute_plateau_curve(
     cyc: &GcdCycleMetrics,
     t: &[f64],
@@ -869,24 +882,21 @@ fn compute_plateau_curve(
             return (Vec::new(), Vec::new());
         }
         let len = end - start + 1;
-        let stride = (len / 240).max(1);
-        let mut q_out = Vec::with_capacity((len / stride) + 2);
-        let mut v_out = Vec::with_capacity((len / stride) + 2);
+        let mut q_full = Vec::with_capacity(len);
+        let mut v_full = Vec::with_capacity(len);
         let mut cum_q = 0.0;
-        q_out.push(0.0);
-        v_out.push(v[start]);
+        q_full.push(0.0);
+        v_full.push(v[start]);
         for k in 1..len {
             let dt = (t[start + k] - t[start + k - 1]).max(0.0);
             let i_a = i_slice
                 .map(|arr| 0.5 * (arr[start + k].abs() + arr[start + k - 1].abs()))
                 .unwrap_or(cyc.applied_current_a);
             cum_q += (i_a * dt) / (3.6 * mass_g);
-            if k % stride == 0 || k == len - 1 {
-                q_out.push(cum_q);
-                v_out.push(v[start + k]);
-            }
+            q_full.push(cum_q);
+            v_full.push(v[start + k]);
         }
-        (q_out, v_out)
+        cap_curve_branch(q_full, v_full, MAX_GCD_CURVE_POINTS)
     };
 
     let (charge_q_mah_g, charge_v) = build_branch(cyc.start_idx, cyc.peak_idx);
@@ -1003,31 +1013,36 @@ fn compute_dq_dv(
         (out_v, out_dqdv)
     };
 
-    let (chg_v, chg_dqdv) = branch_dqdv(cyc.start_idx, cyc.peak_idx, 1.0);
-    let (dis_v, dis_dqdv) = branch_dqdv(cyc.peak_idx + 1, cyc.valley_idx, -1.0);
+    let (chg_v_full, chg_dqdv_full) = branch_dqdv(cyc.start_idx, cyc.peak_idx, 1.0);
+    let (dis_v_full, dis_dqdv_full) = branch_dqdv(cyc.peak_idx + 1, cyc.valley_idx, -1.0);
 
+    // Detect plateau peaks strictly on 100% full-resolution dQ/dV arrays first
     let mut plateaus = Vec::new();
-    if chg_dqdv.len() >= 5 {
-        let max_c = chg_dqdv.iter().copied().fold(0.0f64, f64::max);
-        for idx in find_local_peaks(&chg_dqdv, max_c * 0.2, (chg_dqdv.len() / 10).max(3)) {
+    if chg_dqdv_full.len() >= 5 {
+        let max_c = chg_dqdv_full.iter().copied().fold(0.0f64, f64::max);
+        for idx in find_local_peaks(&chg_dqdv_full, max_c * 0.2, (chg_dqdv_full.len() / 10).max(3)) {
             plateaus.push(DqDvPlateau {
-                potential_v: chg_v[idx],
-                dq_dv_mah_g_v: chg_dqdv[idx],
+                potential_v: chg_v_full[idx],
+                dq_dv_mah_g_v: chg_dqdv_full[idx],
                 phase: "charge".to_string(),
             });
         }
     }
-    if dis_dqdv.len() >= 5 {
-        let abs_d: Vec<f64> = dis_dqdv.iter().map(|x| x.abs()).collect();
+    if dis_dqdv_full.len() >= 5 {
+        let abs_d: Vec<f64> = dis_dqdv_full.iter().map(|x| x.abs()).collect();
         let max_d = abs_d.iter().copied().fold(0.0f64, f64::max);
         for idx in find_local_peaks(&abs_d, max_d * 0.2, (abs_d.len() / 10).max(3)) {
             plateaus.push(DqDvPlateau {
-                potential_v: dis_v[idx],
-                dq_dv_mah_g_v: dis_dqdv[idx],
+                potential_v: dis_v_full[idx],
+                dq_dv_mah_g_v: dis_dqdv_full[idx],
                 phase: "discharge".to_string(),
             });
         }
     }
+
+    // Cap IPC output curves to <= 600 points per branch via LTTB
+    let (chg_v, chg_dqdv) = cap_curve_branch(chg_v_full, chg_dqdv_full, MAX_GCD_CURVE_POINTS);
+    let (dis_v, dis_dqdv) = cap_curve_branch(dis_v_full, dis_dqdv_full, MAX_GCD_CURVE_POINTS);
 
     DqDvCurve {
         cycle: cyc.cycle,
