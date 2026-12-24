@@ -11,6 +11,16 @@ on:
         required: false
         default: ""
         type: string
+      ios_runner:
+        description: "macOS runner label for iOS verification (default: macos-15-intel)"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-15
+          - macos-latest
 
 permissions:
   contents: write
@@ -127,7 +137,7 @@ jobs:
   verify-ios:
     name: Verify iOS Build (aarch64-apple-ios, no-signing)
     needs: quality-checks
-    runs-on: macos-latest
+    runs-on: ${{ inputs.ios_runner || 'macos-15-intel' }}
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
