@@ -607,8 +607,8 @@ export const backend = {
 
   // --- BioLogic .mps Experiment Chain & Coherent Analysis ---
 
-  loadMpsChain: (path: string): Promise<ChainLoadResult> =>
-    invoke("load_mps_chain_cmd", { path }),
+  loadMpsChain: (mpsPath: string): Promise<ChainLoadResult> =>
+    invoke("load_mps_chain_cmd", { mpsPath }),
 
   listExperimentChains: (): Promise<ExperimentChain[]> =>
     invoke("list_experiment_chains_cmd"),
