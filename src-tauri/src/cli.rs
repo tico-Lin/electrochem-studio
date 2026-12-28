@@ -211,6 +211,7 @@ pub fn execute_cli_command(cmd: Commands) -> Result<()> {
                                 .metadata
                                 .scan_rate_v_s
                                 .unwrap_or(0.01 * (i as f64 + 1.0)),
+                            cycle_number: None,
                             potential_v: d.e_we_v.clone(),
                             current_a: d.current_a.clone(),
                         })

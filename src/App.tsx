@@ -21,7 +21,9 @@ import { ExportModal } from "./components/ExportModal";
 import { FormatWizardModal } from "./components/FormatWizardModal";
 import { InstrumentModal } from "./components/InstrumentModal";
 import { LogConsoleDrawer } from "./components/LogConsoleDrawer";
+import { UpdaterModal } from "./components/UpdaterModal";
 import { useAppLogs } from "./hooks/useAppLogs";
+import { useAutoUpdater } from "./hooks/useAutoUpdater";
 import { useInstrumentSession } from "./hooks/useInstrumentSession";
 import {
   EMPTY_RESULTS,
@@ -51,10 +53,12 @@ export const App: React.FC = () => {
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [wizardModalOpen, setWizardModalOpen] = useState(false);
   const [instrumentModalOpen, setInstrumentModalOpen] = useState(false);
+  const [updaterModalOpen, setUpdaterModalOpen] = useState(false);
 
   const focusPlot = useCallback(() => setMobileTab("plot"), []);
   const ws = useWorkspaceController(focusPlot);
   const appLogs = useAppLogs();
+  const updater = useAutoUpdater();
 
   const inst = useInstrumentSession({
     onWatchSync: ws.handleWatchSync,
@@ -190,6 +194,9 @@ export const App: React.FC = () => {
         logsOpen={logsOpen}
         logErrorCount={appLogs.errorCount}
         onToggleLogs={() => setLogsOpen((v) => !v)}
+        updateAvailable={Boolean(updater.checkResult?.update_available)}
+        latestVersion={updater.checkResult?.latest_version ?? null}
+        onOpenUpdater={() => setUpdaterModalOpen(true)}
         leftOpen={leftOpen}
         rightOpen={rightOpen}
         onToggleLeft={() => setLeftOpen((v) => !v)}
@@ -330,12 +337,19 @@ export const App: React.FC = () => {
         >
           <ProjectExplorer
             datasets={ws.datasets}
+            chains={ws.chains}
+            activeChainId={ws.activeChainId}
             activeId={ws.activeId}
             selectedIds={ws.selectedIds}
             activeCycleByDataset={ws.activeCycleByDataset}
             isDragging={isDraggingFiles}
             onSelectActive={(id) => {
+              ws.setActiveChainId(null);
               ws.setActiveId(id);
+              setMobileTab("plot");
+            }}
+            onSelectChain={(cid) => {
+              ws.setActiveChainId(cid);
               setMobileTab("plot");
             }}
             onToggleMultiSelect={ws.handleToggleMultiSelect}
@@ -357,11 +371,25 @@ export const App: React.FC = () => {
             activeSubTab={ws.activeSubTab}
             onChangeSubTab={ws.setActiveSubTab}
             activeDataset={ws.activeDataset}
+            activeChain={ws.activeChain}
+            activeChainAnalysis={ws.activeChainAnalysis}
+            chainBusy={ws.busy}
+            onRunChainAnalysis={(cid, runCnls) => void ws.handleAnalyzeChain(cid, runCnls)}
+            onApplyChainRs={(cid, tid, rs) => void ws.handleApplyChainRs(cid, tid, rs)}
+            onSelectChainDataset={(did) => {
+              ws.setActiveChainId(null);
+              ws.setActiveId(did);
+            }}
+            gcdNormBasis={ws.gcdNormBasis}
             activeCycleValue={ws.activeCycleVal}
             onChangeActiveCycle={(cyc) => {
               if (ws.activeId) ws.handleSelectDatasetCycle(ws.activeId, cyc);
             }}
             datasetNamesById={ws.datasetNamesById}
+            cvDatasets={ws.cvDatasets}
+            highlightedCurveId={ws.highlightedCurveId}
+            onHighlightCurve={ws.setHighlightedCurveId}
+            onLockAllCvCycle={ws.handleLockAllCvCycle}
             results={ws.results}
             bodeSpectrum={ws.activeBode}
             traces={ws.traces}
@@ -379,6 +407,10 @@ export const App: React.FC = () => {
             onChangePeakGroup={ws.setPeakGroup}
             onChangePeakRowGroup={ws.handleChangePeakRowGroup}
             onCreatePeakGroup={ws.handleCreatePeakGroup}
+            onRenamePeakGroup={ws.handleRenamePeakGroup}
+            onClearPeakGroup={ws.handleClearPeakGroup}
+            onBatchMovePeaks={ws.handleBatchMovePeaks}
+            onBatchDeletePeaks={ws.handleBatchDeletePeaks}
             onClearPeaks={ws.handleClearPeaks}
             onDeletePeak={ws.handleDeletePeak}
             onPickPoint={ws.handlePickPoint}
@@ -392,6 +424,7 @@ export const App: React.FC = () => {
             onRelockLiveLatest={() => {
               inst.setAutoFollowLive(true);
               if (inst.liveNowPlaying?.datasetId) {
+                ws.setActiveChainId(null);
                 ws.setActiveId(inst.liveNowPlaying.datasetId);
               }
             }}
@@ -460,11 +493,16 @@ export const App: React.FC = () => {
             {effectiveRightTab === "analyze" ? (
               <AnalysisWorkbench
                 activeTab={ws.analysisTab}
-                onChangeTab={ws.handleChangeAnalysisTab}
+                onChangeTab={(tab) => {
+                  ws.setActiveChainId(null);
+                  ws.handleChangeAnalysisTab(tab);
+                }}
                 activeDataset={ws.activeDataset}
                 selectedCvCount={ws.cvTargetIds.length}
                 busy={ws.busy}
                 results={ws.results}
+                gcdNormBasis={ws.gcdNormBasis}
+                onChangeGcdNormBasis={ws.setGcdNormBasis}
                 recomputeSignal={ws.recomputeSignal}
                 eisUndoSignal={ws.eisUndoSignal}
                 eisCircuitExpr={ws.activeEisCircuit}
@@ -488,10 +526,12 @@ export const App: React.FC = () => {
               <InspectorPanel
                 dataset={ws.activeDataset}
                 results={ws.results}
+                gcdNormBasis={ws.gcdNormBasis}
                 paramsDirty={ws.activeParamsDirty}
                 onUpdateMetadata={(m) => void ws.handleUpdateMetadata(m)}
                 onRecompute={ws.triggerRecompute}
                 onJumpToGcdTable={() => {
+                  ws.setActiveChainId(null);
                   ws.setAnalysisTab("gcd");
                   ws.setActiveSubTab("table");
                   setMobileTab("plot");
@@ -540,9 +580,26 @@ export const App: React.FC = () => {
         halStatus={inst.halStatus}
         onHalStatusChange={inst.setHalStatus}
         onSelectDataset={(datasetId) => {
+          ws.setActiveChainId(null);
           ws.setActiveId(datasetId);
           setMobileTab("plot");
         }}
+      />
+      <UpdaterModal
+        open={updaterModalOpen}
+        onClose={() => setUpdaterModalOpen(false)}
+        settings={updater.settings}
+        checkResult={updater.checkResult}
+        checking={updater.checking}
+        downloading={updater.downloading}
+        progress={updater.progress}
+        savedPath={updater.savedPath}
+        error={updater.error}
+        onCheckNow={() => void updater.checkNow()}
+        onSaveSettings={(tok, clear, auto) => void updater.saveSettings(tok, clear, auto)}
+        onDownloadInstaller={() => void updater.downloadInstaller()}
+        onInstallInPlace={() => void updater.installInPlace()}
+        onOpenReleasePage={() => void updater.openReleasePage()}
       />
     </div>
   );

@@ -12,11 +12,13 @@ import type { PlotTrace } from "../components/ScientificChart";
 import { useI18n } from "../i18n";
 import { DEFAULT_DISPLAY_UNITS } from "../utils/units";
 import type {
+  ChainAnalysisResult,
   CircuitFitResult,
   CustomImportProfile,
   DatasetSummary,
   DisplayUnitPrefs,
   EisBodeSpectrum,
+  ExperimentChain,
   MissingProjectFile,
   PhysicalMetadata,
   ProjectFile,
@@ -132,6 +134,9 @@ export function useDatasetStore({
   const [pendingRecovery, setPendingRecovery] = useState<AutosaveSnapshot | null>(() =>
     readAutosaveSnapshot()
   );
+  const [chains, setChains] = useState<ExperimentChain[]>([]);
+  const [activeChainId, setActiveChainId] = useState<string | null>(null);
+  const [chainAnalysisById, setChainAnalysisById] = useState<Record<string, ChainAnalysisResult>>({});
 
   const activeIdRef = useRef<string | null>(null);
   activeIdRef.current = activeId;
@@ -139,6 +144,16 @@ export function useDatasetStore({
   const activeDataset = useMemo(
     () => datasets.find((d) => d.id === activeId) ?? null,
     [datasets, activeId]
+  );
+
+  const activeChain = useMemo(
+    () => chains.find((c) => c.id === activeChainId) ?? null,
+    [chains, activeChainId]
+  );
+
+  const activeChainAnalysis = useMemo(
+    () => (activeChainId ? chainAnalysisById[activeChainId] ?? null : null),
+    [activeChainId, chainAnalysisById]
   );
 
   const activeBode: EisBodeSpectrum | null = useMemo(
@@ -304,11 +319,36 @@ export function useDatasetStore({
       }
       await runSafe(async () => {
         const loaded: DatasetSummary[] = [];
-        for (const p of paths) loaded.push(await backend.loadFile(p));
+        let lastChainId: string | null = null;
+        for (const p of paths) {
+          if (p.toLowerCase().endsWith(".mps")) {
+            const res = await backend.loadMpsChain(p);
+            setChains((prev) => {
+              const filtered = prev.filter((c) => c.id !== res.chain.id);
+              return [...filtered, res.chain];
+            });
+            lastChainId = res.chain.id;
+            loaded.push(...res.loaded_datasets);
+            backend
+              .analyzeExperimentChain(res.chain.id, true)
+              .then((analysis) =>
+                setChainAnalysisById((prev) => ({ ...prev, [res.chain.id]: analysis }))
+              )
+              .catch(() => {});
+          } else {
+            loaded.push(await backend.loadFile(p));
+          }
+        }
         const all = await backend.listDatasets();
         setDatasets(all);
         setActiveCycleByDataset((prev) => mergeDefaultCycles(prev, all));
         setPendingRecovery(null);
+        loaded.forEach(preloadBodeIfEis);
+        if (lastChainId) {
+          setActiveChainId(lastChainId);
+        } else {
+          setActiveChainId(null);
+        }
         if (loaded.length > 0) {
           setActiveId(loaded[0].id);
           setSelectedIds(loaded.map((d) => d.id));
@@ -466,6 +506,9 @@ export function useDatasetStore({
       }
     }
     setDatasets([]);
+    setChains([]);
+    setActiveChainId(null);
+    setChainAnalysisById({});
     setActiveId(null);
     setSelectedIds([]);
     setActiveCycleByDataset({});
@@ -506,6 +549,42 @@ export function useDatasetStore({
   const handleSelectDatasetCycle = useCallback((datasetId: string, cycle: number | "all") => {
     setActiveCycleByDataset((prev) => ({ ...prev, [datasetId]: cycle }));
   }, []);
+
+  const handleBatchSelectDatasetCycles = useCallback((updates: Record<string, number | "all">) => {
+    setActiveCycleByDataset((prev) => ({ ...prev, ...updates }));
+  }, []);
+
+  const handleAnalyzeChain = useCallback(
+    async (chainId: string, runCnls = true) => {
+      if (!isTauriRuntime()) return;
+      await runSafe(async () => {
+        const analysis = await backend.analyzeExperimentChain(chainId, runCnls);
+        setChainAnalysisById((prev) => ({ ...prev, [chainId]: analysis }));
+      });
+    },
+    [runSafe]
+  );
+
+  const handleApplyChainRs = useCallback(
+    async (chainId: string, targetDatasetId: string | null, rsOhm: number) => {
+      if (!isTauriRuntime()) return;
+      await runSafe(async () => {
+        const updated = await backend.applyChainRs(chainId, targetDatasetId, rsOhm);
+        if (updated.length > 0) {
+          setDatasets((prev) =>
+            prev.map((d) => updated.find((u) => u.id === d.id) ?? d)
+          );
+          for (const u of updated) {
+            onMetadataUpdated?.(u.id);
+          }
+          setProjectStatusMessage(
+            `${t("chain.rsApplied")} (${updated.length}, Rs=${rsOhm.toFixed(3)} Ω)`
+          );
+        }
+      });
+    },
+    [onMetadataUpdated, runSafe, t]
+  );
 
   const handleUpdateMetadata = useCallback(
     async (meta: PhysicalMetadata) => {
@@ -565,6 +644,11 @@ export function useDatasetStore({
 
   return {
     datasets,
+    chains,
+    activeChainId,
+    setActiveChainId,
+    activeChain,
+    activeChainAnalysis,
     activeId,
     setActiveId,
     selectedIds,
@@ -602,6 +686,9 @@ export function useDatasetStore({
     handleRemoveDataset,
     handleToggleMultiSelect,
     handleSelectDatasetCycle,
+    handleBatchSelectDatasetCycles,
+    handleAnalyzeChain,
+    handleApplyChainRs,
     handleUpdateMetadata,
     handleWatchSync,
     handleStreamDataset,

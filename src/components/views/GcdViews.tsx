@@ -9,6 +9,7 @@ import type {
   GcdAnalysisResult,
   GcdCycleIrProfile,
   GcdCycleMetrics,
+  GcdNormBasis,
 } from "../../types/electrochem";
 import { EChartCanvas } from "../EChartCanvas";
 
@@ -24,12 +25,17 @@ function EmptyAnalysisPrompt() {
   );
 }
 
-/** 1. GCD Cycle Life: Dual Y-axis (C_IEC/C_linear or Q or Retention vs CE%) + Stride */
-export const GcdCyclingView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }) => {
+/** 1. GCD Cycle Life: Dual Y-axis (C_IEC/C_linear or Q or Retention vs CE%) + Stride + Mass/Area toggle */
+export const GcdCyclingView: React.FC<{
+  gcd: GcdAnalysisResult | null;
+  normBasis?: GcdNormBasis;
+  onChangeNormBasis?: (b: GcdNormBasis) => void;
+}> = ({ gcd, normBasis = "mass", onChangeNormBasis }) => {
   const { t } = useI18n();
   const { tokens } = useTheme();
   const [leftMetric, setLeftMetric] = useState<"cap" | "capacity" | "retention">("cap");
   const [stride, setStride] = useState<number>(1);
+  const isArea = normBasis === "area";
 
   const sampledCycles = useMemo(() => {
     if (!gcd) return [];
@@ -41,40 +47,53 @@ export const GcdCyclingView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
     const xData = sampledCycles.map((c) => c.cycle);
     const leftName =
       leftMetric === "cap"
-        ? t("gcd.metricCap")
+        ? isArea
+          ? t("gcd.metricCapArea")
+          : t("gcd.metricCap")
         : leftMetric === "capacity"
-        ? t("gcd.metricCapacity")
+        ? isArea
+          ? t("gcd.metricCapacityArea")
+          : t("gcd.metricCapacity")
         : t("gcd.metricRetention");
 
     const series: NonNullable<EChartsOption["series"]> = [];
     if (leftMetric === "cap") {
       series.push(
         {
-          name: t("gcd.cIec"),
+          name: isArea ? `${t("gcd.cIec")} (mF/cm²)` : t("gcd.cIec"),
           type: "line",
           yAxisIndex: 0,
           symbolSize: sampledCycles.length > 60 ? 3 : 6,
-          data: sampledCycles.map((c) => [c.cycle, Number(c.c_mass_iec_f_g.toFixed(3))]),
+          data: sampledCycles.map((c) => [
+            c.cycle,
+            Number((isArea ? c.c_area_iec_f_cm2 * 1000 : c.c_mass_iec_f_g).toFixed(3)),
+          ]),
           lineStyle: { width: 2, color: tokens.palette[0] },
           itemStyle: { color: tokens.palette[0] },
         },
         {
-          name: t("gcd.cLinear"),
+          name: isArea ? `${t("gcd.cLinear")} (mF/cm²)` : t("gcd.cLinear"),
           type: "line",
           yAxisIndex: 0,
           symbolSize: sampledCycles.length > 60 ? 3 : 5,
-          data: sampledCycles.map((c) => [c.cycle, Number(c.c_mass_linear_f_g.toFixed(3))]),
+          data: sampledCycles.map((c) => [
+            c.cycle,
+            Number((isArea ? c.c_area_linear_f_cm2 * 1000 : c.c_mass_linear_f_g).toFixed(3)),
+          ]),
           lineStyle: { width: 1.6, type: "dashed", color: tokens.palette[2] },
           itemStyle: { color: tokens.palette[2] },
         }
       );
     } else if (leftMetric === "capacity") {
       series.push({
-        name: t("gcd.capacity"),
+        name: isArea ? t("gcd.metricCapacityArea") : t("gcd.capacity"),
         type: "line",
         yAxisIndex: 0,
         symbolSize: sampledCycles.length > 60 ? 3 : 6,
-        data: sampledCycles.map((c) => [c.cycle, Number(c.q_discharge_mah_g.toFixed(4))]),
+        data: sampledCycles.map((c) => [
+          c.cycle,
+          Number((isArea ? c.q_discharge_mah_cm2 : c.q_discharge_mah_g).toFixed(5)),
+        ]),
         lineStyle: { width: 2, color: tokens.palette[0] },
         itemStyle: { color: tokens.palette[0] },
       });
@@ -101,7 +120,7 @@ export const GcdCyclingView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
     });
 
     return {
-      grid: { left: 72, right: 72, top: 42, bottom: 48 },
+      grid: { left: 76, right: 72, top: 42, bottom: 48 },
       xAxis: {
         type: "value",
         name: t("axis.cycle"),
@@ -116,7 +135,7 @@ export const GcdCyclingView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
           type: "value",
           name: leftName,
           nameLocation: "middle",
-          nameGap: 50,
+          nameGap: 54,
           scale: true,
         },
         {
@@ -130,7 +149,7 @@ export const GcdCyclingView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
       ],
       series,
     };
-  }, [sampledCycles, leftMetric, tokens, t]);
+  }, [sampledCycles, leftMetric, isArea, tokens, t]);
 
   if (!gcd || gcd.cycles.length === 0) return <EmptyAnalysisPrompt />;
 
@@ -141,13 +160,35 @@ export const GcdCyclingView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
         style={{ borderColor: "var(--ec-border)" }}
       >
         <div className="flex items-center gap-2 flex-wrap">
+          {onChangeNormBasis && (
+            <div className="flex items-center gap-0.5 mr-1">
+              <button
+                type="button"
+                onClick={() => onChangeNormBasis("mass")}
+                className={`ec-btn !px-1.5 !py-0.5 !text-[10px] ${
+                  !isArea ? "ec-btn-primary" : ""
+                }`}
+              >
+                g
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeNormBasis("area")}
+                className={`ec-btn !px-1.5 !py-0.5 !text-[10px] ${
+                  isArea ? "ec-btn-primary" : ""
+                }`}
+              >
+                cm²
+              </button>
+            </div>
+          )}
           <span className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
             {t("gcd.leftMetric")}:
           </span>
           {(
             [
-              ["cap", t("gcd.metricCap")],
-              ["capacity", t("gcd.metricCapacity")],
+              ["cap", isArea ? t("gcd.metricCapArea") : t("gcd.metricCap")],
+              ["capacity", isArea ? t("gcd.metricCapacityArea") : t("gcd.metricCapacity")],
               ["retention", t("gcd.metricRetention")],
             ] as const
           ).map(([id, label]) => (
@@ -170,7 +211,10 @@ export const GcdCyclingView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
             style={{ backgroundColor: "var(--ec-bg)", color: "var(--ec-accent)" }}
           >
             {t("gcd.retBaseBadge")}: #{gcd.retention_base_cycle} (
-            {gcd.retention_base_q_mah_g.toFixed(2)} mAh/g)
+            {isArea
+              ? `${(gcd.retention_base_q_mah_cm2 ?? 0).toFixed(4)} mAh/cm²`
+              : `${gcd.retention_base_q_mah_g.toFixed(2)} mAh/g`}
+            )
           </span>
           <label className="flex items-center gap-1.5">
             <span style={{ color: "var(--ec-text-muted)" }}>{t("gcd.stride")}:</span>
@@ -209,8 +253,12 @@ export const GcdCyclingView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
                 <th className="text-left py-1 pr-2">{t("gcd.rateCycles")}</th>
                 <th className="text-right py-1 px-2">{t("gcd.rateCurrentAg")}</th>
                 <th className="text-right py-1 px-2">{t("gcd.rateCurrentArea")}</th>
-                <th className="text-right py-1 px-2">{t("gcd.rateMeanCap")}</th>
-                <th className="text-right py-1 px-2">{t("gcd.rateMeanQ")}</th>
+                <th className="text-right py-1 px-2">
+                  {isArea ? "C_IEC (mF/cm²)" : t("gcd.rateMeanCap")}
+                </th>
+                <th className="text-right py-1 px-2">
+                  {isArea ? "Q (mAh/cm²)" : t("gcd.rateMeanQ")}
+                </th>
                 <th className="text-right py-1 px-2">{t("gcd.rateMeanCe")}</th>
                 <th className="text-right py-1 pl-2">{t("gcd.rateRecovery")}</th>
               </tr>
@@ -224,8 +272,16 @@ export const GcdCyclingView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
                   </td>
                   <td className="text-right py-1 px-2">{s.rate_a_g.toFixed(2)}</td>
                   <td className="text-right py-1 px-2">{s.rate_ma_cm2.toFixed(2)}</td>
-                  <td className="text-right py-1 px-2">{s.mean_c_iec_f_g.toFixed(1)}</td>
-                  <td className="text-right py-1 px-2">{s.mean_q_discharge_mah_g.toFixed(2)}</td>
+                  <td className="text-right py-1 px-2">
+                    {isArea
+                      ? ((s.mean_c_iec_f_cm2 ?? 0) * 1000).toFixed(2)
+                      : s.mean_c_iec_f_g.toFixed(1)}
+                  </td>
+                  <td className="text-right py-1 px-2">
+                    {isArea
+                      ? (s.mean_q_discharge_mah_cm2 ?? 0).toFixed(4)
+                      : s.mean_q_discharge_mah_g.toFixed(2)}
+                  </td>
                   <td className="text-right py-1 px-2">{s.mean_ce_pct.toFixed(1)}%</td>
                   <td
                     className="text-right py-1 pl-2 font-semibold"
@@ -441,8 +497,12 @@ export const GcdIrDropView: React.FC<{
 };
 
 /** 3. Voltage Plateau Evolution (Multi-cycle Gradient V vs Capacity) */
-export const GcdPlateauView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }) => {
+export const GcdPlateauView: React.FC<{
+  gcd: GcdAnalysisResult | null;
+  normBasis?: GcdNormBasis;
+}> = ({ gcd, normBasis = "mass" }) => {
   const { t } = useI18n();
+  const isArea = normBasis === "area";
 
   const option: EChartsOption = useMemo(() => {
     if (!gcd || !gcd.plateau_curves || gcd.plateau_curves.length === 0) return {};
@@ -450,7 +510,6 @@ export const GcdPlateauView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
     const n = curves.length;
     const gradientColor = (i: number) => {
       const frac = n <= 1 ? 0 : i / (n - 1);
-      // Smooth scientific evolution gradient: blue (215°) -> teal (170°) -> amber (35°) -> red (5°)
       const hue = Math.round(215 - frac * 210);
       return `hsl(${hue}, 78%, 48%)`;
     };
@@ -459,11 +518,14 @@ export const GcdPlateauView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
     curves.forEach((c, idx) => {
       const color = gradientColor(idx);
       const label = `${t("axis.cycle")} #${c.cycle}`;
+      const chgQ = isArea && c.charge_q_mah_cm2?.length ? c.charge_q_mah_cm2 : c.charge_q_mah_g;
+      const disQ =
+        isArea && c.discharge_q_mah_cm2?.length ? c.discharge_q_mah_cm2 : c.discharge_q_mah_g;
       series.push({
         name: `${label} (${t("gcd.chargeBranch")})`,
         type: "line",
         showSymbol: false,
-        data: c.charge_q_mah_g.map((q, k) => [q, c.charge_v[k]]),
+        data: chgQ.map((q, k) => [q, c.charge_v[k]]),
         lineStyle: { width: 1.6, type: "dashed", color },
         itemStyle: { color },
       });
@@ -471,7 +533,7 @@ export const GcdPlateauView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
         name: `${label} (${t("gcd.dischargeBranch")})`,
         type: "line",
         showSymbol: false,
-        data: c.discharge_q_mah_g.map((q, k) => [q, c.discharge_v[k]]),
+        data: disQ.map((q, k) => [q, c.discharge_v[k]]),
         lineStyle: { width: 2, color },
         itemStyle: { color },
       });
@@ -481,7 +543,7 @@ export const GcdPlateauView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
       grid: { left: 72, right: 24, top: 44, bottom: 48 },
       xAxis: {
         type: "value",
-        name: `${t("axis.capacity")} (mAh/g)`,
+        name: `${t("axis.capacity")} (${isArea ? "mAh/cm²" : "mAh/g"})`,
         nameLocation: "middle",
         nameGap: 28,
         scale: true,
@@ -495,7 +557,7 @@ export const GcdPlateauView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
       },
       series,
     };
-  }, [gcd, t]);
+  }, [gcd, isArea, t]);
 
   if (!gcd || !gcd.plateau_curves?.length) return <EmptyAnalysisPrompt />;
 
@@ -507,10 +569,14 @@ export const GcdPlateauView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gc
 };
 
 /** 4. Differential Capacity dQ/dV with Plateau Peak Annotations */
-export const GcdDqDvView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }) => {
+export const GcdDqDvView: React.FC<{
+  gcd: GcdAnalysisResult | null;
+  normBasis?: GcdNormBasis;
+}> = ({ gcd, normBasis = "mass" }) => {
   const { t } = useI18n();
   const { tokens } = useTheme();
   const [selectedIdx, setSelectedIdx] = useState<number>(-1); // -1 = overlay all representative cycles
+  const isArea = normBasis === "area";
 
   const option: EChartsOption = useMemo(() => {
     if (!gcd || gcd.dqdv_curves.length === 0) return {};
@@ -522,18 +588,26 @@ export const GcdDqDvView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }
     const series: NonNullable<EChartsOption["series"]> = [];
     targetCurves.forEach((curve, idx) => {
       const color = tokens.palette[idx % tokens.palette.length];
+      const chgY =
+        isArea && curve.charge_dq_dv_mah_cm2_v?.length
+          ? curve.charge_dq_dv_mah_cm2_v
+          : curve.charge_dq_dv;
+      const disY =
+        isArea && curve.discharge_dq_dv_mah_cm2_v?.length
+          ? curve.discharge_dq_dv_mah_cm2_v
+          : curve.discharge_dq_dv;
       const chargePeaks = curve.plateaus
         .filter((p) => p.phase === "charge")
         .map((p) => ({
           name: `${p.potential_v.toFixed(2)}V`,
-          coord: [p.potential_v, p.dq_dv_mah_g_v],
+          coord: [p.potential_v, isArea ? p.dq_dv_mah_cm2_v ?? p.dq_dv_mah_g_v : p.dq_dv_mah_g_v],
           value: `${p.potential_v.toFixed(2)}V`,
         }));
       const dischargePeaks = curve.plateaus
         .filter((p) => p.phase === "discharge")
         .map((p) => ({
           name: `${p.potential_v.toFixed(2)}V`,
-          coord: [p.potential_v, p.dq_dv_mah_g_v],
+          coord: [p.potential_v, isArea ? p.dq_dv_mah_cm2_v ?? p.dq_dv_mah_g_v : p.dq_dv_mah_g_v],
           value: `${p.potential_v.toFixed(2)}V`,
         }));
 
@@ -541,7 +615,7 @@ export const GcdDqDvView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }
         name: `#${curve.cycle} ${t("gcd.chargeBranch")}`,
         type: "line",
         showSymbol: false,
-        data: curve.charge_v.map((v, k) => [v, curve.charge_dq_dv[k]]),
+        data: curve.charge_v.map((v, k) => [v, chgY[k]]),
         lineStyle: { width: 1.8, color },
         itemStyle: { color },
         markPoint:
@@ -553,7 +627,7 @@ export const GcdDqDvView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }
         name: `#${curve.cycle} ${t("gcd.dischargeBranch")}`,
         type: "line",
         showSymbol: false,
-        data: curve.discharge_v.map((v, k) => [v, curve.discharge_dq_dv[k]]),
+        data: curve.discharge_v.map((v, k) => [v, disY[k]]),
         lineStyle: { width: 1.8, type: "dashed", color },
         itemStyle: { color },
         markPoint:
@@ -564,7 +638,7 @@ export const GcdDqDvView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }
     });
 
     return {
-      grid: { left: 74, right: 24, top: 42, bottom: 48 },
+      grid: { left: 78, right: 24, top: 42, bottom: 48 },
       xAxis: {
         type: "value",
         name: `${t("axis.potential")} (V)`,
@@ -574,14 +648,14 @@ export const GcdDqDvView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }
       },
       yAxis: {
         type: "value",
-        name: "dQ/dV (mAh·g⁻¹·V⁻¹)",
+        name: isArea ? "dQ/dV (mAh·cm⁻²·V⁻¹)" : "dQ/dV (mAh·g⁻¹·V⁻¹)",
         nameLocation: "middle",
-        nameGap: 54,
+        nameGap: 56,
         scale: true,
       },
       series,
     };
-  }, [gcd, selectedIdx, tokens, t]);
+  }, [gcd, selectedIdx, isArea, tokens, t]);
 
   if (!gcd || gcd.dqdv_curves.length === 0) return <EmptyAnalysisPrompt />;
 
@@ -615,42 +689,48 @@ export const GcdDqDvView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }
 };
 
 /** 5. Ragone Plot & Dynamic ESR / R_we Impedance Degradation */
-export const GcdRagoneRweView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ gcd }) => {
+export const GcdRagoneRweView: React.FC<{
+  gcd: GcdAnalysisResult | null;
+  normBasis?: GcdNormBasis;
+}> = ({ gcd, normBasis = "mass" }) => {
   const { t } = useI18n();
   const { tokens } = useTheme();
+  const isArea = normBasis === "area";
 
   const ragoneOption: EChartsOption = useMemo(() => {
     if (!gcd) return {};
+    const pName = isArea ? t("gcd.ragonePowerArea") : t("gcd.ragonePower");
+    const eName = isArea ? t("gcd.ragoneEnergyArea") : t("gcd.ragoneEnergy");
     return {
-      grid: { left: 72, right: 24, top: 36, bottom: 46 },
+      grid: { left: 76, right: 24, top: 36, bottom: 46 },
       xAxis: {
         type: "value",
-        name: t("gcd.ragonePower"),
+        name: pName,
         nameLocation: "middle",
         nameGap: 26,
         scale: true,
       },
       yAxis: {
         type: "value",
-        name: t("gcd.ragoneEnergy"),
+        name: eName,
         nameLocation: "middle",
-        nameGap: 50,
+        nameGap: 54,
         scale: true,
       },
       series: [
         {
-          name: `${t("gcd.ragoneEnergy")} vs ${t("gcd.ragonePower")}`,
+          name: `${eName} vs ${pName}`,
           type: "scatter",
           symbolSize: 8,
           data: gcd.cycles.map((c) => [
-            Number(c.power_w_kg.toFixed(2)),
-            Number(c.energy_wh_kg.toFixed(3)),
+            Number((isArea ? c.power_mw_cm2 ?? 0 : c.power_w_kg).toFixed(3)),
+            Number((isArea ? c.energy_uwh_cm2 ?? 0 : c.energy_wh_kg).toFixed(3)),
           ]),
           itemStyle: { color: tokens.palette[0] },
         },
       ],
     };
-  }, [gcd, tokens, t]);
+  }, [gcd, isArea, tokens, t]);
 
   const rweOption: EChartsOption = useMemo(() => {
     if (!gcd) return {};
@@ -710,24 +790,32 @@ export const GcdRagoneRweView: React.FC<{ gcd: GcdAnalysisResult | null }> = ({ 
 };
 
 /** 6. Full Sortable / Scrollable GCD Cycle Data Table (Zero 20-Row Truncation) */
+/** 6. Full Sortable / Paginated GCD Cycle Data Table (with Mass/Area basis switching) */
 type SortKey =
   | "cycle"
   | "c_mass_iec_f_g"
   | "c_mass_linear_f_g"
+  | "c_area_iec_f_cm2"
+  | "c_area_linear_f_cm2"
   | "q_discharge_mah_g"
+  | "q_discharge_mah_cm2"
   | "coulombic_efficiency_pct"
   | "energy_efficiency_pct"
   | "retention_pct"
   | "ir_drop_v"
   | "esr_ohm"
   | "energy_wh_kg"
-  | "power_w_kg";
+  | "power_w_kg"
+  | "energy_uwh_cm2"
+  | "power_mw_cm2";
 
 export const GcdFullTableView: React.FC<{
   gcd: GcdAnalysisResult | null;
+  normBasis?: GcdNormBasis;
   onOpenExport: () => void;
-}> = ({ gcd, onOpenExport }) => {
+}> = ({ gcd, normBasis = "mass", onOpenExport }) => {
   const { t } = useI18n();
+  const isArea = normBasis === "area";
   const [sortKey, setSortKey] = useState<SortKey>("cycle");
   const [sortAsc, setSortAsc] = useState(true);
   const [filterText, setFilterText] = useState("");
@@ -742,7 +830,9 @@ export const GcdFullTableView: React.FC<{
       ? gcd.cycles.filter((c) => String(c.cycle).includes(q))
       : gcd.cycles;
     return [...filtered].sort((a, b) => {
-      const diff = a[sortKey] - b[sortKey];
+      const av = Number(a[sortKey] ?? 0);
+      const bv = Number(b[sortKey] ?? 0);
+      const diff = av - bv;
       return sortAsc ? diff : -diff;
     });
   }, [gcd, sortKey, sortAsc, filterText]);
@@ -778,36 +868,51 @@ export const GcdFullTableView: React.FC<{
 
   const downloadCsv = () => {
     if (!gcd) return;
-    const headers = [
-      "Cycle",
-      "C_IEC (F/g)",
-      "C_linear (F/g)",
-      "Q_discharge (mAh/g)",
-      "CE (%)",
-      "EE (%)",
-      "Retention (%)",
-      "IR_Drop (V)",
-      "IR_R2",
-      "ESR (Ohm)",
-      "Energy (Wh/kg)",
-      "Power (W/kg)",
-    ];
+    const headers = isArea
+      ? [
+          "Cycle",
+          "C_IEC (mF/cm2)",
+          "C_linear (mF/cm2)",
+          "Q_discharge (mAh/cm2)",
+          "CE (%)",
+          "EE (%)",
+          "Retention (%)",
+          "IR_Drop (V)",
+          "IR_R2",
+          "ESR (Ohm)",
+          "Energy (uWh/cm2)",
+          "Power (mW/cm2)",
+        ]
+      : [
+          "Cycle",
+          "C_IEC (F/g)",
+          "C_linear (F/g)",
+          "Q_discharge (mAh/g)",
+          "CE (%)",
+          "EE (%)",
+          "Retention (%)",
+          "IR_Drop (V)",
+          "IR_R2",
+          "ESR (Ohm)",
+          "Energy (Wh/kg)",
+          "Power (W/kg)",
+        ];
     const lines = [
       headers.join(","),
       ...rows.map((c) =>
         [
           c.cycle,
-          c.c_mass_iec_f_g.toFixed(4),
-          c.c_mass_linear_f_g.toFixed(4),
-          c.q_discharge_mah_g.toFixed(4),
+          (isArea ? c.c_area_iec_f_cm2 * 1000 : c.c_mass_iec_f_g).toFixed(4),
+          (isArea ? c.c_area_linear_f_cm2 * 1000 : c.c_mass_linear_f_g).toFixed(4),
+          (isArea ? c.q_discharge_mah_cm2 : c.q_discharge_mah_g).toFixed(5),
           c.coulombic_efficiency_pct.toFixed(3),
           c.energy_efficiency_pct.toFixed(3),
           c.retention_pct.toFixed(3),
           c.ir_drop_v.toFixed(6),
           c.ir_fit_r2.toFixed(5),
           c.esr_ohm.toFixed(4),
-          c.energy_wh_kg.toFixed(4),
-          c.power_w_kg.toFixed(3),
+          (isArea ? c.energy_uwh_cm2 ?? 0 : c.energy_wh_kg).toFixed(4),
+          (isArea ? c.power_mw_cm2 ?? 0 : c.power_w_kg).toFixed(3),
         ].join(",")
       ),
     ];
@@ -815,26 +920,40 @@ export const GcdFullTableView: React.FC<{
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "gcd_full_cycle_metrics.csv";
+    a.download = isArea ? "gcd_full_cycle_metrics_area.csv" : "gcd_full_cycle_metrics.csv";
     a.click();
     URL.revokeObjectURL(url);
   };
 
   if (!gcd || gcd.cycles.length === 0) return <EmptyAnalysisPrompt />;
 
-  const cols: { key: SortKey; label: string }[] = [
-    { key: "cycle", label: "#" },
-    { key: "c_mass_iec_f_g", label: "C_IEC (F/g)" },
-    { key: "c_mass_linear_f_g", label: "C_lin (F/g)" },
-    { key: "q_discharge_mah_g", label: "Q (mAh/g)" },
-    { key: "coulombic_efficiency_pct", label: "CE (%)" },
-    { key: "energy_efficiency_pct", label: "EE (%)" },
-    { key: "retention_pct", label: "Ret (%)" },
-    { key: "ir_drop_v", label: "IR (mV)" },
-    { key: "esr_ohm", label: "ESR (Ω)" },
-    { key: "energy_wh_kg", label: "E (Wh/kg)" },
-    { key: "power_w_kg", label: "P (W/kg)" },
-  ];
+  const cols: { key: SortKey; label: string }[] = isArea
+    ? [
+        { key: "cycle", label: "#" },
+        { key: "c_area_iec_f_cm2", label: "C_IEC (mF/cm²)" },
+        { key: "c_area_linear_f_cm2", label: "C_lin (mF/cm²)" },
+        { key: "q_discharge_mah_cm2", label: "Q (mAh/cm²)" },
+        { key: "coulombic_efficiency_pct", label: "CE (%)" },
+        { key: "energy_efficiency_pct", label: "EE (%)" },
+        { key: "retention_pct", label: "Ret (%)" },
+        { key: "ir_drop_v", label: "IR (mV)" },
+        { key: "esr_ohm", label: "ESR (Ω)" },
+        { key: "energy_uwh_cm2", label: "E (µWh/cm²)" },
+        { key: "power_mw_cm2", label: "P (mW/cm²)" },
+      ]
+    : [
+        { key: "cycle", label: "#" },
+        { key: "c_mass_iec_f_g", label: "C_IEC (F/g)" },
+        { key: "c_mass_linear_f_g", label: "C_lin (F/g)" },
+        { key: "q_discharge_mah_g", label: "Q (mAh/g)" },
+        { key: "coulombic_efficiency_pct", label: "CE (%)" },
+        { key: "energy_efficiency_pct", label: "EE (%)" },
+        { key: "retention_pct", label: "Ret (%)" },
+        { key: "ir_drop_v", label: "IR (mV)" },
+        { key: "esr_ohm", label: "ESR (Ω)" },
+        { key: "energy_wh_kg", label: "E (Wh/kg)" },
+        { key: "power_w_kg", label: "P (W/kg)" },
+      ];
 
   return (
     <div data-testid="gcd-full-table-view" className="flex flex-col h-full w-full overflow-hidden text-xs">
@@ -930,16 +1049,26 @@ export const GcdFullTableView: React.FC<{
                 style={{ borderColor: "var(--ec-border)" }}
               >
                 <td className="px-2 py-1 text-left font-semibold">{c.cycle}</td>
-                <td className="px-2 py-1 text-right">{c.c_mass_iec_f_g.toFixed(2)}</td>
-                <td className="px-2 py-1 text-right">{c.c_mass_linear_f_g.toFixed(2)}</td>
-                <td className="px-2 py-1 text-right">{c.q_discharge_mah_g.toFixed(3)}</td>
+                <td className="px-2 py-1 text-right">
+                  {(isArea ? c.c_area_iec_f_cm2 * 1000 : c.c_mass_iec_f_g).toFixed(2)}
+                </td>
+                <td className="px-2 py-1 text-right">
+                  {(isArea ? c.c_area_linear_f_cm2 * 1000 : c.c_mass_linear_f_g).toFixed(2)}
+                </td>
+                <td className="px-2 py-1 text-right">
+                  {(isArea ? c.q_discharge_mah_cm2 : c.q_discharge_mah_g).toFixed(isArea ? 4 : 3)}
+                </td>
                 <td className="px-2 py-1 text-right">{c.coulombic_efficiency_pct.toFixed(2)}</td>
                 <td className="px-2 py-1 text-right">{c.energy_efficiency_pct.toFixed(2)}</td>
                 <td className="px-2 py-1 text-right">{c.retention_pct.toFixed(2)}</td>
                 <td className="px-2 py-1 text-right">{(c.ir_drop_v * 1e3).toFixed(2)}</td>
                 <td className="px-2 py-1 text-right">{c.esr_ohm.toFixed(2)}</td>
-                <td className="px-2 py-1 text-right">{c.energy_wh_kg.toFixed(2)}</td>
-                <td className="px-2 py-1 text-right">{c.power_w_kg.toFixed(1)}</td>
+                <td className="px-2 py-1 text-right">
+                  {(isArea ? c.energy_uwh_cm2 ?? 0 : c.energy_wh_kg).toFixed(2)}
+                </td>
+                <td className="px-2 py-1 text-right">
+                  {(isArea ? c.power_mw_cm2 ?? 0 : c.power_w_kg).toFixed(isArea ? 2 : 1)}
+                </td>
               </tr>
             ))}
           </tbody>

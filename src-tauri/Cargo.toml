@@ -1,6 +1,6 @@
 [package]
 name = "electrochem-studio"
-version = "1.5.1"
+version = "1.6.0"
 description = "Universal high-performance electrochemistry desktop & mobile application"
 authors = ["ElectroChem Studio Engineering"]
 edition = "2021"
@@ -57,13 +57,20 @@ quick-xml = "0.37"
 png = "0.17"
 tiff = "0.9"
 
+# Lightweight pure-Rust HTTPS client for cross-platform GitHub Release update checking & download
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+# Desktop-only Tauri v2 in-place updater (zero iOS/Android dependency)
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = { version = "2", optional = true }
+
 # Windows-only runtime dynamic loading for BYO-DLL BioLogic EClib64.dll (zero iOS/Linux dependency)
 [target.'cfg(target_os = "windows")'.dependencies]
 libloading = "0.8"
 
 [features]
 default = ["gui"]
-gui = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-fs"]
+gui = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-fs", "dep:tauri-plugin-updater"]
 custom-protocol = ["tauri?/custom-protocol"]
 
 [dev-dependencies]

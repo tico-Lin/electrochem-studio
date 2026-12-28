@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AnalysisTab } from "../components/AnalysisWorkbench";
-import type { ProjectFile, ProjectLoadResult } from "../types/electrochem";
+import {
+  defaultGcdNormBasis,
+  type AnalysisTab,
+} from "../components/AnalysisWorkbench";
+import type {
+  GcdNormBasis,
+  ProjectFile,
+  ProjectLoadResult,
+} from "../types/electrochem";
 import {
   collectDiagnostics,
   EMPTY_RESULTS,
@@ -39,13 +46,16 @@ export function shouldIgnoreGlobalShortcut(target: EventTarget | null): boolean 
 
 /**
  * Slim workspace facade composing 3 cohesive hooks:
- * - `useDatasetStore`: dataset CRUD, `.ecproj` save/load/relocate, autosave recovery, plot traces
+ * - `useDatasetStore`: dataset CRUD, `.mps` chain loading, `.ecproj` save/load/relocate, autosave recovery, plot traces
  * - `useAnalysisRunner`: per-dataset isolated analysis execution + single/batch/WYSIWYG exports
- * - `useCvPeakManager`: CV peak picking, custom groups, and live kinetics auto-recomputation
+ * - `useCvPeakManager`: CV single-cycle locked peak picking, grouped peak cards, and live kinetics auto-recomputation
  */
 export function useWorkspaceController(onFocusPlot?: () => void) {
   const [busy, setBusy] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [gcdNormBasisByDataset, setGcdNormBasisByDataset] = useState<
+    Record<string, GcdNormBasis>
+  >({});
 
   const runSafe = useCallback(async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -66,7 +76,7 @@ export function useWorkspaceController(onFocusPlot?: () => void) {
     null
   );
   const buildProjectRef = useRef<() => ProjectFile>(() => ({
-    schema_version: "1.4.0",
+    schema_version: "1.6.0",
     saved_at_iso8601: new Date().toISOString(),
     active_dataset_id: null,
     active_module: "cv",
@@ -96,6 +106,22 @@ export function useWorkspaceController(onFocusPlot?: () => void) {
     buildProjectPayload: () => buildProjectRef.current(),
   });
 
+  const gcdNormBasis: GcdNormBasis = useMemo(() => {
+    if (!store.activeId) return "mass";
+    return (
+      gcdNormBasisByDataset[store.activeId] ??
+      defaultGcdNormBasis(store.activeDataset?.metadata)
+    );
+  }, [store.activeId, store.activeDataset?.metadata, gcdNormBasisByDataset]);
+
+  const setGcdNormBasis = useCallback(
+    (basis: GcdNormBasis) => {
+      if (!store.activeId) return;
+      setGcdNormBasisByDataset((prev) => ({ ...prev, [store.activeId as string]: basis }));
+    },
+    [store.activeId]
+  );
+
   const cvTargetIds = useMemo(() => {
     const cvSel = store.selectedIds.filter(
       (id) => store.datasets.find((d) => d.id === id)?.metadata.technique === "CV"
@@ -104,6 +130,14 @@ export function useWorkspaceController(onFocusPlot?: () => void) {
     if (store.selectedIds.length > 0) return store.selectedIds;
     return store.activeId ? [store.activeId] : [];
   }, [store.selectedIds, store.datasets, store.activeId]);
+
+  const cvDatasets = useMemo(
+    () =>
+      store.datasets.filter(
+        (d) => d.metadata.technique === "CV" && cvTargetIds.includes(d.id)
+      ),
+    [store.datasets, cvTargetIds]
+  );
 
   const cvCycleMap = useMemo(() => {
     const map: Record<string, number> = {};
@@ -131,6 +165,7 @@ export function useWorkspaceController(onFocusPlot?: () => void) {
   });
 
   const peaksMgr = useCvPeakManager({
+    datasets: store.datasets,
     activeDataset: store.activeDataset,
     activeId: store.activeId,
     cvTargetIds,
@@ -140,6 +175,7 @@ export function useWorkspaceController(onFocusPlot?: () => void) {
     runSafe,
     updateResultsForIds: runner.updateResultsForIds,
     setActiveSubTab: runner.setActiveSubTab,
+    onBatchSetCycles: store.handleBatchSelectDatasetCycles,
   });
 
   // Wire bridge refs on each render (zero extra re-renders)
@@ -153,8 +189,10 @@ export function useWorkspaceController(onFocusPlot?: () => void) {
   onMetaUpdatedRef.current = runner.markParamsDirtyIfComputed;
   onResetRef.current = () => {
     runner.resetAllAnalysis();
+    setGcdNormBasisByDataset({});
     peaksMgr.setCustomPeakGroups(["A", "B", "C"]);
     peaksMgr.setPeakGroup("A");
+    peaksMgr.setHighlightedCurveId(null);
   };
   onProjectRestoredRef.current = (res) => {
     if (res.project.cv_custom_groups?.length) {
@@ -172,7 +210,7 @@ export function useWorkspaceController(onFocusPlot?: () => void) {
   };
 
   buildProjectRef.current = (): ProjectFile => ({
-    schema_version: "1.4.0",
+    schema_version: "1.6.0",
     saved_at_iso8601: new Date().toISOString(),
     active_dataset_id: store.activeId,
     active_module: runner.analysisTab,
@@ -224,6 +262,9 @@ export function useWorkspaceController(onFocusPlot?: () => void) {
     ...runner,
     ...peaksMgr,
     cvTargetIds,
+    cvDatasets,
+    gcdNormBasis,
+    setGcdNormBasis,
     busy,
     errorBanner,
     setErrorBanner,

@@ -83,12 +83,20 @@ pub struct GcdCycleMetrics {
     pub q_discharge_mah_g: f64,
     pub q_discharge_mah_cm2: f64,
     pub q_charge_mah_g: f64,
+    #[serde(default)]
+    pub q_charge_mah_cm2: f64,
     pub coulombic_efficiency_pct: f64,
     pub energy_efficiency_pct: f64,
     /// Ragone specific energy E = I * ∫V(t)dt / (3.6 * m) [Wh/kg]
     pub energy_wh_kg: f64,
     /// Ragone specific power P = 3600 * E / dt [W/kg]
     pub power_w_kg: f64,
+    /// Area-normalized discharge energy E_a = I * ∫V(t)dt / (3.6 * A) * 1000 [µWh/cm²]
+    #[serde(default)]
+    pub energy_uwh_cm2: f64,
+    /// Area-normalized discharge power P_a = I * ∫V(t)dt / (dt * A) * 1000 [mW/cm²]
+    #[serde(default)]
+    pub power_mw_cm2: f64,
     pub retention_pct: f64,
 }
 
@@ -96,6 +104,8 @@ pub struct GcdCycleMetrics {
 pub struct DqDvPlateau {
     pub potential_v: f64,
     pub dq_dv_mah_g_v: f64,
+    #[serde(default)]
+    pub dq_dv_mah_cm2_v: f64,
     pub phase: String,
 }
 
@@ -106,6 +116,10 @@ pub struct DqDvCurve {
     pub charge_dq_dv: Vec<f64>,
     pub discharge_v: Vec<f64>,
     pub discharge_dq_dv: Vec<f64>,
+    #[serde(default)]
+    pub charge_dq_dv_mah_cm2_v: Vec<f64>,
+    #[serde(default)]
+    pub discharge_dq_dv_mah_cm2_v: Vec<f64>,
     pub plateaus: Vec<DqDvPlateau>,
 }
 
@@ -116,6 +130,10 @@ pub struct GcdPlateauCurve {
     pub charge_v: Vec<f64>,
     pub discharge_q_mah_g: Vec<f64>,
     pub discharge_v: Vec<f64>,
+    #[serde(default)]
+    pub charge_q_mah_cm2: Vec<f64>,
+    #[serde(default)]
+    pub discharge_q_mah_cm2: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,7 +166,13 @@ pub struct RateCapabilityStep {
     pub rate_ma_cm2: f64,
     pub mean_c_linear_f_g: f64,
     pub mean_c_iec_f_g: f64,
+    #[serde(default)]
+    pub mean_c_linear_f_cm2: f64,
+    #[serde(default)]
+    pub mean_c_iec_f_cm2: f64,
     pub mean_q_discharge_mah_g: f64,
+    #[serde(default)]
+    pub mean_q_discharge_mah_cm2: f64,
     pub mean_ce_pct: f64,
     /// When a later stage returns within ±10% of step 1's current density,
     /// recovery % = (mean_q_discharge / step1.mean_q_discharge) * 100.
@@ -161,6 +185,12 @@ pub struct GcdAnalysisResult {
     pub retention_base_mode: RetentionBaseMode,
     pub retention_base_cycle: u32,
     pub retention_base_q_mah_g: f64,
+    #[serde(default)]
+    pub retention_base_q_mah_cm2: f64,
+    #[serde(default)]
+    pub active_mass_g: f64,
+    #[serde(default)]
+    pub electrode_area_cm2: f64,
     pub cycles: Vec<GcdCycleMetrics>,
     pub dqdv_curves: Vec<DqDvCurve>,
     pub plateau_curves: Vec<GcdPlateauCurve>,
@@ -259,29 +289,28 @@ pub fn analyze_gcd(dataset: &ElectrochemDataset, params: &GcdParams) -> Result<G
     cycles.sort_by_key(|c| c.cycle);
 
     // Compute capacity retention relative to selected reference mode
-    let (retention_base_cycle, retention_base_q_mah_g) = match params.retention_base_mode {
-        RetentionBaseMode::Cycle1 => cycles
-            .first()
-            .map(|c| (c.cycle, c.q_discharge_mah_g))
-            .unwrap_or((1, 0.0)),
-        RetentionBaseMode::MaxFirst5 => cycles
-            .iter()
-            .take(5)
-            .max_by(|a, b| a.q_discharge_mah_g.total_cmp(&b.q_discharge_mah_g))
-            .map(|c| (c.cycle, c.q_discharge_mah_g))
-            .unwrap_or((1, 0.0)),
-        RetentionBaseMode::CustomCycle => {
-            let target = params.retention_custom_cycle.unwrap_or(1);
-            cycles
+    let (retention_base_cycle, retention_base_q_mah_g, retention_base_q_mah_cm2) =
+        match params.retention_base_mode {
+            RetentionBaseMode::Cycle1 => cycles
+                .first()
+                .map(|c| (c.cycle, c.q_discharge_mah_g, c.q_discharge_mah_cm2))
+                .unwrap_or((1, 0.0, 0.0)),
+            RetentionBaseMode::MaxFirst5 => cycles
                 .iter()
-                .find(|c| c.cycle == target)
-                .or_else(|| {
-                    cycles.iter().min_by_key(|c| c.cycle.abs_diff(target))
-                })
-                .map(|c| (c.cycle, c.q_discharge_mah_g))
-                .unwrap_or((1, 0.0))
-        }
-    };
+                .take(5)
+                .max_by(|a, b| a.q_discharge_mah_g.total_cmp(&b.q_discharge_mah_g))
+                .map(|c| (c.cycle, c.q_discharge_mah_g, c.q_discharge_mah_cm2))
+                .unwrap_or((1, 0.0, 0.0)),
+            RetentionBaseMode::CustomCycle => {
+                let target = params.retention_custom_cycle.unwrap_or(1);
+                cycles
+                    .iter()
+                    .find(|c| c.cycle == target)
+                    .or_else(|| cycles.iter().min_by_key(|c| c.cycle.abs_diff(target)))
+                    .map(|c| (c.cycle, c.q_discharge_mah_g, c.q_discharge_mah_cm2))
+                    .unwrap_or((1, 0.0, 0.0))
+            }
+        };
     for c in &mut cycles {
         c.retention_pct = if retention_base_q_mah_g > 1e-12 {
             (c.q_discharge_mah_g / retention_base_q_mah_g) * 100.0
@@ -303,6 +332,7 @@ pub fn analyze_gcd(dataset: &ElectrochemDataset, params: &GcdParams) -> Result<G
                 v,
                 i_slice,
                 mass_g,
+                area_cm2,
                 params.dqdv_smooth_window,
                 params.dqdv_poly_order,
             )
@@ -311,7 +341,7 @@ pub fn analyze_gcd(dataset: &ElectrochemDataset, params: &GcdParams) -> Result<G
 
     let plateau_curves: Vec<GcdPlateauCurve> = rep_indices
         .par_iter()
-        .map(|&ci| compute_plateau_curve(&cycles[ci], t, v, i_slice, mass_g))
+        .map(|&ci| compute_plateau_curve(&cycles[ci], t, v, i_slice, mass_g, area_cm2))
         .collect();
 
     // Physical validity diagnostic checks
@@ -354,6 +384,9 @@ pub fn analyze_gcd(dataset: &ElectrochemDataset, params: &GcdParams) -> Result<G
         retention_base_mode: params.retention_base_mode,
         retention_base_cycle,
         retention_base_q_mah_g,
+        retention_base_q_mah_cm2,
+        active_mass_g: mass_g,
+        electrode_area_cm2: area_cm2,
         cycles,
         rate_steps,
         dqdv_curves,
@@ -459,8 +492,14 @@ fn compute_rate_capability_steps(
                 g.members.iter().map(|c| c.c_mass_iec_f_g).sum::<f64>() / count as f64;
             let mean_c_lin =
                 g.members.iter().map(|c| c.c_mass_linear_f_g).sum::<f64>() / count as f64;
+            let mean_c_iec_area =
+                g.members.iter().map(|c| c.c_area_iec_f_cm2).sum::<f64>() / count as f64;
+            let mean_c_lin_area =
+                g.members.iter().map(|c| c.c_area_linear_f_cm2).sum::<f64>() / count as f64;
             let mean_q =
                 g.members.iter().map(|c| c.q_discharge_mah_g).sum::<f64>() / count as f64;
+            let mean_q_area =
+                g.members.iter().map(|c| c.q_discharge_mah_cm2).sum::<f64>() / count as f64;
             let mean_ce =
                 g.members.iter().map(|c| c.coulombic_efficiency_pct).sum::<f64>() / count as f64;
 
@@ -489,7 +528,10 @@ fn compute_rate_capability_steps(
                 rate_ma_cm2: (mean_i * 1000.0) / area_cm2.max(1e-12),
                 mean_c_linear_f_g: mean_c_lin,
                 mean_c_iec_f_g: mean_c_iec,
+                mean_c_linear_f_cm2: mean_c_lin_area,
+                mean_c_iec_f_cm2: mean_c_iec_area,
                 mean_q_discharge_mah_g: mean_q,
+                mean_q_discharge_mah_cm2: mean_q_area,
                 mean_ce_pct: mean_ce,
                 recovery_pct,
             })
@@ -774,10 +816,11 @@ fn compute_single_cycle(
     let c_mass_iec_f_g = (2.0 * i_dis_a * int_v_rel_dt) / (mass_g * dv_eff * dv_eff);
     let c_area_iec_f_cm2 = (2.0 * i_dis_a * int_v_rel_dt) / (area_cm2 * dv_eff * dv_eff);
 
-    // Capacity [mAh/g] = (I[A] * dt[s]) / (3.6 * m[g])
+    // Capacity [mAh/g] = (I[A] * dt[s]) / (3.6 * m[g]); [mAh/cm²] = (I[A] * dt[s]) / (3.6 * A[cm²])
     let q_discharge_mah_g = (i_dis_a * dt_discharge) / (3.6 * mass_g);
     let q_discharge_mah_cm2 = (i_dis_a * dt_discharge) / (3.6 * area_cm2);
     let q_charge_mah_g = (i_chg_a * dt_charge) / (3.6 * mass_g);
+    let q_charge_mah_cm2 = (i_chg_a * dt_charge) / (3.6 * area_cm2);
 
     let ce_pct = if q_charge_mah_g > 1e-12 {
         (q_discharge_mah_g / q_charge_mah_g) * 100.0
@@ -795,9 +838,12 @@ fn compute_single_cycle(
         0.0
     };
 
-    // Ragone: E [Wh/kg] = I * ∫V(t)dt / (3.6 * m[g]), P [W/kg] = 3600 * E / dt
+    // Ragone (Mass): E [Wh/kg] = I * ∫V(t)dt / (3.6 * m[g]), P [W/kg] = 3600 * E / dt
     let energy_wh_kg = e_dis_j / (3.6 * mass_g);
     let power_w_kg = (3600.0 * energy_wh_kg) / dt_discharge;
+    // Ragone (Area): E [µWh/cm²] = (e_dis_j / 3.6) * 1000 / A[cm²], P [mW/cm²] = (e_dis_j / dt) * 1000 / A[cm²]
+    let energy_uwh_cm2 = (e_dis_j * 1000.0) / (3.6 * area_cm2);
+    let power_mw_cm2 = (e_dis_j * 1000.0) / (dt_discharge * area_cm2);
 
     let mean_r_we_ohm = r_slice.map(|r| {
         let slice = &r[p_idx..=v_idx];
@@ -836,10 +882,13 @@ fn compute_single_cycle(
         q_discharge_mah_g,
         q_discharge_mah_cm2,
         q_charge_mah_g,
+        q_charge_mah_cm2,
         coulombic_efficiency_pct: ce_pct,
         energy_efficiency_pct: ee_pct,
         energy_wh_kg,
         power_w_kg,
+        energy_uwh_cm2,
+        power_mw_cm2,
         retention_pct: 100.0,
     })
 }
@@ -876,10 +925,12 @@ fn compute_plateau_curve(
     v: &[f64],
     i_slice: Option<&[f64]>,
     mass_g: f64,
+    area_cm2: f64,
 ) -> GcdPlateauCurve {
-    let build_branch = |start: usize, end: usize| -> (Vec<f64>, Vec<f64>) {
+    let mass_to_area = mass_g / area_cm2.max(1e-12);
+    let build_branch = |start: usize, end: usize| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
         if end <= start {
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new());
         }
         let len = end - start + 1;
         let mut q_full = Vec::with_capacity(len);
@@ -896,17 +947,22 @@ fn compute_plateau_curve(
             q_full.push(cum_q);
             v_full.push(v[start + k]);
         }
-        cap_curve_branch(q_full, v_full, MAX_GCD_CURVE_POINTS)
+        let (q_cap, v_cap) = cap_curve_branch(q_full, v_full, MAX_GCD_CURVE_POINTS);
+        let q_area: Vec<f64> = q_cap.iter().map(|&qg| qg * mass_to_area).collect();
+        (q_cap, v_cap, q_area)
     };
 
-    let (charge_q_mah_g, charge_v) = build_branch(cyc.start_idx, cyc.peak_idx);
-    let (discharge_q_mah_g, discharge_v) = build_branch(cyc.peak_idx, cyc.valley_idx);
+    let (charge_q_mah_g, charge_v, charge_q_mah_cm2) = build_branch(cyc.start_idx, cyc.peak_idx);
+    let (discharge_q_mah_g, discharge_v, discharge_q_mah_cm2) =
+        build_branch(cyc.peak_idx, cyc.valley_idx);
     GcdPlateauCurve {
         cycle: cyc.cycle,
         charge_q_mah_g,
         charge_v,
         discharge_q_mah_g,
         discharge_v,
+        charge_q_mah_cm2,
+        discharge_q_mah_cm2,
     }
 }
 
@@ -966,15 +1022,18 @@ pub fn extract_gcd_cycle_ir_profile(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_dq_dv(
     cyc: &GcdCycleMetrics,
     t: &[f64],
     v: &[f64],
     i_slice: Option<&[f64]>,
     mass_g: f64,
+    area_cm2: f64,
     smooth_window: usize,
     poly_order: usize,
 ) -> DqDvCurve {
+    let mass_to_area = mass_g / area_cm2.max(1e-12);
     let branch_dqdv = |start: usize, end: usize, sign: f64| -> (Vec<f64>, Vec<f64>) {
         if end <= start + 3 {
             return (Vec::new(), Vec::new());
@@ -1021,9 +1080,11 @@ fn compute_dq_dv(
     if chg_dqdv_full.len() >= 5 {
         let max_c = chg_dqdv_full.iter().copied().fold(0.0f64, f64::max);
         for idx in find_local_peaks(&chg_dqdv_full, max_c * 0.2, (chg_dqdv_full.len() / 10).max(3)) {
+            let val_g = chg_dqdv_full[idx];
             plateaus.push(DqDvPlateau {
                 potential_v: chg_v_full[idx],
-                dq_dv_mah_g_v: chg_dqdv_full[idx],
+                dq_dv_mah_g_v: val_g,
+                dq_dv_mah_cm2_v: val_g * mass_to_area,
                 phase: "charge".to_string(),
             });
         }
@@ -1032,9 +1093,11 @@ fn compute_dq_dv(
         let abs_d: Vec<f64> = dis_dqdv_full.iter().map(|x| x.abs()).collect();
         let max_d = abs_d.iter().copied().fold(0.0f64, f64::max);
         for idx in find_local_peaks(&abs_d, max_d * 0.2, (abs_d.len() / 10).max(3)) {
+            let val_g = dis_dqdv_full[idx];
             plateaus.push(DqDvPlateau {
                 potential_v: dis_v_full[idx],
-                dq_dv_mah_g_v: dis_dqdv_full[idx],
+                dq_dv_mah_g_v: val_g,
+                dq_dv_mah_cm2_v: val_g * mass_to_area,
                 phase: "discharge".to_string(),
             });
         }
@@ -1043,6 +1106,8 @@ fn compute_dq_dv(
     // Cap IPC output curves to <= 600 points per branch via LTTB
     let (chg_v, chg_dqdv) = cap_curve_branch(chg_v_full, chg_dqdv_full, MAX_GCD_CURVE_POINTS);
     let (dis_v, dis_dqdv) = cap_curve_branch(dis_v_full, dis_dqdv_full, MAX_GCD_CURVE_POINTS);
+    let chg_dqdv_area: Vec<f64> = chg_dqdv.iter().map(|&y| y * mass_to_area).collect();
+    let dis_dqdv_area: Vec<f64> = dis_dqdv.iter().map(|&y| y * mass_to_area).collect();
 
     DqDvCurve {
         cycle: cyc.cycle,
@@ -1050,6 +1115,8 @@ fn compute_dq_dv(
         charge_dq_dv: chg_dqdv,
         discharge_v: dis_v,
         discharge_dq_dv: dis_dqdv,
+        charge_dq_dv_mah_cm2_v: chg_dqdv_area,
+        discharge_dq_dv_mah_cm2_v: dis_dqdv_area,
         plateaus,
     }
 }

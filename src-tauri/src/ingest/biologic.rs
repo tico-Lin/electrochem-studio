@@ -215,6 +215,7 @@ pub fn lookup_technique(tech_id: u8) -> Option<(Technique, &'static str)> {
         0x19 => Some((Technique::CP, "Chronopotentiometry")),
         0x1D | 0x1F | 0x32 => Some((Technique::PEIS, "Potentio Electrochemical Impedance Spectroscopy")),
         0x1E | 0x33 => Some((Technique::GEIS, "Galvano Electrochemical Impedance Spectroscopy")),
+        0x22 | 0x6E => Some((Technique::ZIR, "ZIR IR Determination")),
         0x24 => Some((Technique::GITT, "Galvanostatic Intermittent Titration Technique")),
         0x25 => Some((Technique::PITT, "Potentiostatic Intermittent Titration Technique")),
         0x6C => Some((Technique::LSV, "Linear Sweep Voltammetry")),
@@ -938,75 +939,98 @@ fn split_mps_row(line: &str) -> Option<(String, Vec<String>)> {
     None
 }
 
-/// Tier 2: Unit-aware `.mps` companion metadata parser.
-/// Synchronously parses parameter values and their corresponding explicit unit rows
-/// (`dE/dt` + `dE/dt unit`, `Is` / `ctrl1_val` + `unit Is` / `ctrl1_val_unit`, `E1`/`E2`/`EM`/`EL`,
-/// `fi`/`ff` + `unit fi`/`unit ff`, `Va`), NEVER blind-guessing units from numeric magnitude.
-pub fn parse_mps_metadata(mps_path: &Path, target_tech_index: Option<usize>, meta: &mut PhysicalMetadata) {
-    let Ok(bytes) = std::fs::read(mps_path) else {
-        return;
-    };
-    let (cow, _, _) = WINDOWS_1252.decode(&bytes);
-    let text = cow.into_owned();
-    meta.raw_header = Some(text.clone());
+fn resistance_unit_scale(unit: &str) -> Option<f64> {
+    let u = unit.trim().to_lowercase().replace(['µ', 'μ'], "u");
+    match u.as_str() {
+        "ohm" | "ohms" | "ω" | "ω." | "r" => Some(1.0),
+        "mohm" | "mω" => Some(1e-3),
+        "kohm" | "kω" => Some(1e3),
+        "uohm" | "uω" => Some(1e-6),
+        "gohm" | "gω" => Some(1e9),
+        _ => None,
+    }
+}
 
-    static RE_MASS: OnceLock<Regex> = OnceLock::new();
-    static RE_AREA: OnceLock<Regex> = OnceLock::new();
-    static RE_TECH: OnceLock<Regex> = OnceLock::new();
+/// Specification for a single linked technique inside a BioLogic `.mps` file.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct MpsTechniqueSpec {
+    pub index: usize,
+    pub raw_name: String,
+    pub technique: Technique,
+    pub metadata: PhysicalMetadata,
+}
+
+/// One node inside an imported `.mps` experiment chain tree.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExperimentChainNode {
+    pub technique_index: usize,
+    pub raw_name: String,
+    pub technique: Technique,
+    pub dataset_id: Option<String>,
+    pub file_path: Option<String>,
+    pub file_name: Option<String>,
+    pub row_count: usize,
+    pub has_data: bool,
+    pub ir_comp_method: Option<String>,
+    pub ir_comp_r_ohm: Option<f64>,
+    pub target_cycles: Option<u32>,
+}
+
+/// Complete ordered BioLogic `.mps` experiment sequence linking all `.mpr`/`.mpt` files.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExperimentChain {
+    pub id: String,
+    pub name: String,
+    pub mps_path: String,
+    pub linked_technique_count: usize,
+    pub nodes: Vec<ExperimentChainNode>,
+}
+
+fn parse_mps_block_into_meta(
+    block_lines: &[&str],
+    meta: &mut PhysicalMetadata,
+) {
     static RE_INLINE_UNIT: OnceLock<Regex> = OnceLock::new();
-    let re_mass = RE_MASS.get_or_init(|| {
-        Regex::new(r"(?i)(?:characteristic\s+mass|mass\s+of\s+active\s+material)\s*:\s*([\d.]+)\s*(m?g)")
-            .expect("static regex: RE_MASS")
-    });
-    let re_area = RE_AREA.get_or_init(|| {
-        Regex::new(r"(?i)electrode\s+surface\s+area\s*:\s*([\d.]+)\s*cm")
-            .expect("static regex: RE_AREA")
-    });
-    let re_tech = RE_TECH.get_or_init(|| {
-        Regex::new(r"^\s*Technique\s*:\s*(\d+)\s*$").expect("static regex: RE_TECH")
-    });
     let re_inline_unit = RE_INLINE_UNIT.get_or_init(|| {
         Regex::new(r"^(.*?)\s*\(([^)]+)\)\s*$").expect("static regex: RE_INLINE_UNIT")
     });
 
-    if let Some(cap) = re_mass.captures(&text) {
-        if let Ok(v) = cap[1].parse::<f64>() {
-            let unit = cap[2].to_lowercase();
-            meta.active_mass_g = Some(if unit == "mg" { v * 1e-3 } else { v });
-            meta.param_sources
-                .insert("active_mass_g".to_string(), ParamSource::CompanionMps);
-        }
-    }
-    if let Some(cap) = re_area.captures(&text) {
-        if let Ok(v) = cap[1].parse::<f64>() {
-            meta.electrode_area_cm2 = Some(v);
-            meta.param_sources
-                .insert("electrode_area_cm2".to_string(), ParamSource::CompanionMps);
-        }
-    }
-
-    let lines: Vec<&str> = text.lines().collect();
-    let mut active_block = target_tech_index.is_none();
-
     // Collect numeric parameter values and paired unit rows inside the active technique block
     let mut param_vals: HashMap<String, (f64, Option<String>)> = HashMap::new();
+    let mut param_str_vals: HashMap<String, Vec<String>> = HashMap::new();
     let mut param_units: HashMap<String, String> = HashMap::new();
     let mut potential_limits_v: Vec<f64> = Vec::new();
 
-    for (idx, line) in lines.iter().enumerate() {
-        if let Some(cap) = re_tech.captures(line) {
-            let t_num = cap[1].parse::<usize>().ok();
-            active_block = target_tech_index.is_none() || t_num == target_tech_index;
-            if active_block && idx + 1 < lines.len() {
-                let detected = Technique::detect_from_text(lines[idx + 1]);
-                if detected != Technique::Generic {
-                    meta.technique = detected;
-                }
-            }
-            continue;
-        }
-        if !active_block {
-            continue;
+    // Multi-column Modulo Bat `Ns` table collectors
+    let mut mb_ns: Vec<String> = Vec::new();
+    let mut mb_ctrl_type: Vec<String> = Vec::new();
+    let mut mb_ctrl1_val: Vec<String> = Vec::new();
+    let mut mb_ctrl1_unit: Vec<String> = Vec::new();
+    let mut mb_lim1_type: Vec<String> = Vec::new();
+    let mut mb_lim1_val: Vec<String> = Vec::new();
+    let mut mb_lim1_unit: Vec<String> = Vec::new();
+    let mut mb_ctrl_repeat: Vec<String> = Vec::new();
+
+    for line in block_lines {
+        let trimmed_lower = line.trim().to_lowercase();
+        if trimmed_lower.contains("ohmic drop") && meta.ir_comp_method.is_none() {
+            meta.ir_comp_method = Some(if trimmed_lower.contains("zir") {
+                "ZIR".to_string()
+            } else {
+                "MIR".to_string()
+            });
+            meta.param_sources
+                .insert("ir_comp_method".to_string(), ParamSource::CompanionMps);
+        } else if trimmed_lower.contains("zir") && meta.ir_comp_method.is_none() {
+            meta.ir_comp_method = Some("ZIR".to_string());
+            meta.param_sources
+                .insert("ir_comp_method".to_string(), ParamSource::CompanionMps);
+        } else if trimmed_lower.split_whitespace().any(|w| w == "mir")
+            && meta.ir_comp_method.is_none()
+        {
+            meta.ir_comp_method = Some("MIR".to_string());
+            meta.param_sources
+                .insert("ir_comp_method".to_string(), ParamSource::CompanionMps);
         }
 
         let Some((raw_key, vals)) = split_mps_row(line) else {
@@ -1019,6 +1043,22 @@ pub fn parse_mps_metadata(mps_path: &Path, target_tech_index: Option<usize>, met
         };
         let key_l = base_key_raw.to_lowercase();
 
+        // Capture Modulo Bat multi-column table rows verbatim (preserving column alignment)
+        match key_l.as_str() {
+            "ns" => mb_ns = vals.clone(),
+            "ctrl_type" => mb_ctrl_type = vals.clone(),
+            "ctrl1_val" => mb_ctrl1_val = vals.clone(),
+            "ctrl1_val_unit" => mb_ctrl1_unit = vals.clone(),
+            "lim1_type" => mb_lim1_type = vals.clone(),
+            "lim1_value" | "lim1_val" => mb_lim1_val = vals.clone(),
+            "lim1_value_unit" | "lim1_val_unit" => mb_lim1_unit = vals.clone(),
+            "ctrl_repeat" => mb_ctrl_repeat = vals.clone(),
+            _ => {}
+        }
+
+        // Preserve raw string values for categorical metadata (I Range, Bandwidth, etc.)
+        param_str_vals.entry(key_l.clone()).or_insert_with(|| vals.clone());
+
         // Check if this row is an explicit unit row (`dE/dt unit`, `unit Is`, `ctrl1_val_unit`, `unit fi`, ...)
         if key_l.contains("unit") {
             let cleaned = key_l
@@ -1029,6 +1069,75 @@ pub fn parse_mps_metadata(mps_path: &Path, target_tech_index: Option<usize>, met
                 .to_string();
             if let Some(u_tok) = vals.iter().find(|t| !t.eq_ignore_ascii_case("none")) {
                 param_units.insert(cleaned, u_tok.clone());
+            }
+            continue;
+        }
+
+        // Capture categorical / string auto-comp settings immediately
+        if key_l == "i range" || key_l == "i_range" {
+            let joined = vals.join(" ").trim().to_string();
+            if !joined.is_empty() {
+                meta.i_range = Some(joined);
+                meta.param_sources
+                    .insert("i_range".to_string(), ParamSource::CompanionMps);
+            }
+            continue;
+        }
+        if key_l == "bandwidth" {
+            let joined = vals.join(" ").trim().to_string();
+            if !joined.is_empty() {
+                meta.bandwidth = Some(joined);
+                meta.param_sources
+                    .insert("bandwidth".to_string(), ParamSource::CompanionMps);
+            }
+            continue;
+        }
+        if key_l == "corr" || key_l == "drift correction" || key_l == "drift_correction" {
+            let tok = vals.first().map(|s| s.to_lowercase()).unwrap_or_default();
+            let flag = matches!(tok.as_str(), "1" | "true" | "yes" | "on");
+            if matches!(tok.as_str(), "0" | "1" | "true" | "false" | "yes" | "no" | "on" | "off") {
+                meta.drift_correction = Some(flag);
+                meta.param_sources
+                    .insert("drift_correction".to_string(), ParamSource::CompanionMps);
+            }
+            continue;
+        }
+        if key_l == "comp. level" || key_l == "comp level" || key_l == "comp_level" || key_l == "ir comp level" {
+            if let Some(v) = vals
+                .iter()
+                .find_map(|tok| tok.replace(',', ".").replace('%', "").parse::<f64>().ok())
+                .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
+            {
+                meta.ir_comp_pct = Some(v);
+                meta.param_sources
+                    .insert("ir_comp_pct".to_string(), ParamSource::CompanionMps);
+            }
+            continue;
+        }
+        if key_l == "rcmp" || key_l == "r_u" || key_l == "ru" || key_l == "r_comp" || key_l == "r comp" {
+            if let Some(v) = vals
+                .iter()
+                .find_map(|tok| tok.replace(',', ".").parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                let trailing_u = vals
+                    .get(1)
+                    .filter(|tok| tok.replace(',', ".").parse::<f64>().is_err())
+                    .map(String::as_str);
+                let scale = inline_unit
+                    .as_deref()
+                    .or(trailing_u)
+                    .and_then(resistance_unit_scale)
+                    .unwrap_or(1.0);
+                let r_ohm = v * scale;
+                meta.ir_comp_r_ohm = Some(r_ohm);
+                meta.param_sources
+                    .insert("ir_comp_r_ohm".to_string(), ParamSource::CompanionMps);
+                if meta.uncompensated_r_ohm.is_none() && r_ohm > 0.0 {
+                    meta.uncompensated_r_ohm = Some(r_ohm);
+                    meta.param_sources
+                        .insert("uncompensated_r_ohm".to_string(), ParamSource::CompanionMps);
+                }
             }
             continue;
         }
@@ -1064,6 +1173,147 @@ pub fn parse_mps_metadata(mps_path: &Path, target_tech_index: Option<usize>, met
         }
     }
 
+    // 0. Modulo Bat multi-column `Ns` step table parsing
+    let mb_cols = mb_ctrl_type
+        .len()
+        .max(mb_ctrl1_val.len())
+        .max(mb_lim1_val.len())
+        .max(mb_ctrl_repeat.len());
+    if mb_cols > 0 {
+        let mut parsed_steps = Vec::with_capacity(mb_cols);
+        let mut max_repeat: Option<u32> = None;
+        let mut first_cc_a: Option<f64> = None;
+        let mut mb_potentials: Vec<f64> = Vec::new();
+        for col in 0..mb_cols {
+            let step_idx = mb_ns
+                .get(col)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(col as u32);
+            let ctrl_type = mb_ctrl_type.get(col).cloned().unwrap_or_default();
+            let ctrl1_val = mb_ctrl1_val
+                .get(col)
+                .and_then(|s| s.replace(',', ".").parse::<f64>().ok())
+                .filter(|v| v.is_finite());
+            let ctrl1_unit = mb_ctrl1_unit.get(col).cloned();
+            let is_current_ctrl = ctrl_type.eq_ignore_ascii_case("cc")
+                || ctrl_type.eq_ignore_ascii_case("galvano")
+                || ctrl1_unit
+                    .as_deref()
+                    .and_then(current_unit_scale)
+                    .is_some();
+            let current_a = if is_current_ctrl {
+                let scale = ctrl1_unit
+                    .as_deref()
+                    .and_then(current_unit_scale)
+                    .unwrap_or(1e-3);
+                ctrl1_val.map(|v| v * scale).filter(|v| v.is_finite())
+            } else {
+                None
+            };
+            if let Some(ia) = current_a {
+                if first_cc_a.is_none() && ia.abs() > 0.0 {
+                    first_cc_a = Some(ia.abs());
+                }
+            }
+            let lim1_type = mb_lim1_type.get(col).cloned();
+            let lim1_val = mb_lim1_val
+                .get(col)
+                .and_then(|s| s.replace(',', ".").parse::<f64>().ok())
+                .filter(|v| v.is_finite());
+            let lim1_unit = mb_lim1_unit.get(col).cloned();
+            let is_v_lim = lim1_type
+                .as_deref()
+                .is_some_and(|lt| {
+                    let ltl = lt.to_lowercase();
+                    ltl.contains("ewe") || ltl.contains("ecell") || ltl == "e" || ltl == "v"
+                })
+                || lim1_unit
+                    .as_deref()
+                    .and_then(voltage_unit_scale)
+                    .is_some();
+            let cutoff_v = if is_v_lim {
+                let scale = lim1_unit
+                    .as_deref()
+                    .and_then(voltage_unit_scale)
+                    .unwrap_or(1.0);
+                lim1_val.map(|v| v * scale).filter(|v| v.is_finite() && v.abs() <= 20.0)
+            } else {
+                None
+            };
+            if let Some(cv) = cutoff_v {
+                mb_potentials.push(cv);
+            }
+            let ctrl_repeat = mb_ctrl_repeat
+                .get(col)
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&r| r > 0);
+            if let Some(rep) = ctrl_repeat {
+                max_repeat = Some(max_repeat.map_or(rep, |m| m.max(rep)));
+            }
+            parsed_steps.push(crate::ir::ModuloBatStep {
+                step_index: step_idx,
+                ctrl_type,
+                ctrl1_val,
+                ctrl1_unit,
+                current_a,
+                lim1_type,
+                lim1_val,
+                lim1_unit,
+                cutoff_v,
+                ctrl_repeat,
+            });
+        }
+        if !parsed_steps.is_empty() {
+            meta.modulo_bat_steps = parsed_steps;
+        }
+        if let Some(cc) = first_cc_a {
+            meta.applied_current_a = Some(cc);
+            meta.param_sources
+                .insert("applied_current_a".to_string(), ParamSource::CompanionMps);
+        }
+        if mb_potentials.len() >= 2 {
+            let lo = mb_potentials.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = mb_potentials.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if hi > lo {
+                meta.potential_min_v = Some(lo);
+                meta.potential_max_v = Some(hi);
+                meta.param_sources
+                    .insert("potential_window".to_string(), ParamSource::CompanionMps);
+            }
+        }
+        if let Some(rep) = max_repeat {
+            meta.target_cycles = Some(rep);
+            meta.param_sources
+                .insert("target_cycles".to_string(), ParamSource::CompanionMps);
+        }
+    }
+
+    // Fallback `nc cycles` for CV/GCD target cycles
+    if meta.target_cycles.is_none() {
+        for key in ["nc cycles", "nc_cycles", "cycles", "repeat"] {
+            if let Some((v, _)) = param_vals.get(key) {
+                if *v >= 1.0 && *v <= 1_000_000.0 {
+                    meta.target_cycles = Some(v.round() as u32);
+                    meta.param_sources
+                        .insert("target_cycles".to_string(), ParamSource::CompanionMps);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Apply explicit unit rows for `Rcmp` / `R_u` if unit appeared on a separate row
+    if let Some(r_ohm_raw) = param_vals.get("rcmp").or_else(|| param_vals.get("r_u")) {
+        let u = param_units.get("rcmp").or_else(|| param_units.get("r_u"));
+        let scale = u.and_then(|s| resistance_unit_scale(s)).unwrap_or(1.0);
+        let r_ohm = r_ohm_raw.0 * scale;
+        if r_ohm >= 0.0 && r_ohm.is_finite() && meta.ir_comp_r_ohm.is_none() {
+            meta.ir_comp_r_ohm = Some(r_ohm);
+            meta.param_sources
+                .insert("ir_comp_r_ohm".to_string(), ParamSource::CompanionMps);
+        }
+    }
+
     // 1. Scan rate (`dE/dt` or `scan rate`) using explicit unit row or inline unit (CompanionMps > NativeHeader)
     for key in ["de/dt", "scan rate", "scan_rate"] {
         if let Some((v, inline_u)) = param_vals.get(key) {
@@ -1088,29 +1338,31 @@ pub fn parse_mps_metadata(mps_path: &Path, target_tech_index: Option<usize>, met
     }
 
     // 2. Applied constant current (`Is`, `I_s`, `ctrl1_val`, `I`) using explicit unit row
-    for key in ["is", "i_s", "ctrl1_val", "applied current", "i"] {
-        if let Some((v, inline_u)) = param_vals.get(key) {
-            if v.abs() > 0.0 {
-                let explicit_u = param_units.get(key).or(inline_u.as_ref());
-                if let Some(u_str) = explicit_u {
-                    if let Some(scale) = current_unit_scale(u_str) {
-                        meta.applied_current_a = Some(v.abs() * scale);
+    if meta.applied_current_a.is_none() {
+        for key in ["is", "i_s", "ctrl1_val", "applied current", "i"] {
+            if let Some((v, inline_u)) = param_vals.get(key) {
+                if v.abs() > 0.0 {
+                    let explicit_u = param_units.get(key).or(inline_u.as_ref());
+                    if let Some(u_str) = explicit_u {
+                        if let Some(scale) = current_unit_scale(u_str) {
+                            meta.applied_current_a = Some(v.abs() * scale);
+                            meta.param_sources
+                                .insert("applied_current_a".to_string(), ParamSource::CompanionMps);
+                            break;
+                        }
+                    } else if key != "i" {
+                        meta.applied_current_a = Some(v.abs() * 1e-3);
                         meta.param_sources
                             .insert("applied_current_a".to_string(), ParamSource::CompanionMps);
                         break;
                     }
-                } else if key != "i" {
-                    meta.applied_current_a = Some(v.abs() * 1e-3);
-                    meta.param_sources
-                        .insert("applied_current_a".to_string(), ParamSource::CompanionMps);
-                    break;
                 }
             }
         }
     }
 
     // 3. Potential window `[min, max]`
-    if potential_limits_v.len() >= 2 {
+    if meta.potential_min_v.is_none() && potential_limits_v.len() >= 2 {
         let lo = potential_limits_v.iter().copied().fold(f64::INFINITY, f64::min);
         let hi = potential_limits_v
             .iter()
@@ -1158,6 +1410,225 @@ pub fn parse_mps_metadata(mps_path: &Path, target_tech_index: Option<usize>, met
                 .insert("eis_amplitude_v".to_string(), ParamSource::CompanionMps);
         }
     }
+    let _ = param_str_vals;
+}
+
+/// Tier 2: Unit-aware `.mps` companion metadata parser.
+/// Synchronously parses parameter values and their corresponding explicit unit rows
+/// (`dE/dt` + `dE/dt unit`, `Is` / `ctrl1_val` + `unit Is` / `ctrl1_val_unit`, `E1`/`E2`/`EM`/`EL`,
+/// `fi`/`ff` + `unit fi`/`unit ff`, `Va`), auto-compensation (`ZIR`/`MIR`, `Rcmp`, `Comp. level`,
+/// `I Range`, `Bandwidth`, `corr`), and multi-column `Modulo Bat` `Ns` tables.
+pub fn parse_mps_metadata(mps_path: &Path, target_tech_index: Option<usize>, meta: &mut PhysicalMetadata) {
+    let Ok(bytes) = std::fs::read(mps_path) else {
+        return;
+    };
+    let (cow, _, _) = WINDOWS_1252.decode(&bytes);
+    let text = cow.into_owned();
+    meta.raw_header = Some(text.clone());
+
+    static RE_MASS: OnceLock<Regex> = OnceLock::new();
+    static RE_AREA: OnceLock<Regex> = OnceLock::new();
+    static RE_TECH: OnceLock<Regex> = OnceLock::new();
+    let re_mass = RE_MASS.get_or_init(|| {
+        Regex::new(r"(?i)(?:characteristic\s+mass|mass\s+of\s+active\s+material)\s*:\s*([\d.]+)\s*(m?g)")
+            .expect("static regex: RE_MASS")
+    });
+    let re_area = RE_AREA.get_or_init(|| {
+        Regex::new(r"(?i)electrode\s+surface\s+area\s*:\s*([\d.]+)\s*cm")
+            .expect("static regex: RE_AREA")
+    });
+    let re_tech = RE_TECH.get_or_init(|| {
+        Regex::new(r"^\s*Technique\s*:\s*(\d+)\s*$").expect("static regex: RE_TECH")
+    });
+
+    if let Some(cap) = re_mass.captures(&text) {
+        if let Ok(v) = cap[1].parse::<f64>() {
+            let unit = cap[2].to_lowercase();
+            meta.active_mass_g = Some(if unit == "mg" { v * 1e-3 } else { v });
+            meta.param_sources
+                .insert("active_mass_g".to_string(), ParamSource::CompanionMps);
+        }
+    }
+    if let Some(cap) = re_area.captures(&text) {
+        if let Ok(v) = cap[1].parse::<f64>() {
+            meta.electrode_area_cm2 = Some(v);
+            meta.param_sources
+                .insert("electrode_area_cm2".to_string(), ParamSource::CompanionMps);
+        }
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut active_block = target_tech_index.is_none();
+    let mut block_lines: Vec<&str> = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some(cap) = re_tech.captures(line) {
+            let t_num = cap[1].parse::<usize>().ok();
+            active_block = target_tech_index.is_none() || t_num == target_tech_index;
+            if active_block && idx + 1 < lines.len() {
+                let detected = Technique::detect_from_text(lines[idx + 1]);
+                if detected != Technique::Generic {
+                    meta.technique = detected;
+                }
+            }
+            continue;
+        }
+        if active_block {
+            block_lines.push(line);
+        }
+    }
+
+    parse_mps_block_into_meta(&block_lines, meta);
+}
+
+/// Parse all linked techniques (`Number of linked techniques` + each `Technique : N` block)
+/// from a BioLogic `.mps` setting file while inheriting global sample metadata.
+pub fn parse_mps_sequence(mps_path: &Path) -> Result<(usize, Vec<MpsTechniqueSpec>)> {
+    let bytes = std::fs::read(mps_path)?;
+    let (cow, _, _) = WINDOWS_1252.decode(&bytes);
+    let text = cow.into_owned();
+
+    static RE_NUM_LINKED: OnceLock<Regex> = OnceLock::new();
+    static RE_TECH_HDR: OnceLock<Regex> = OnceLock::new();
+    static RE_MASS_SEQ: OnceLock<Regex> = OnceLock::new();
+    static RE_AREA_SEQ: OnceLock<Regex> = OnceLock::new();
+    let re_num_linked = RE_NUM_LINKED.get_or_init(|| {
+        Regex::new(r"(?i)number\s+of\s+linked\s+techniques\s*:\s*(\d+)")
+            .expect("static regex: RE_NUM_LINKED")
+    });
+    let re_tech_hdr = RE_TECH_HDR.get_or_init(|| {
+        Regex::new(r"^\s*Technique\s*:\s*(\d+)\s*$").expect("static regex: RE_TECH_HDR")
+    });
+    let re_mass = RE_MASS_SEQ.get_or_init(|| {
+        Regex::new(r"(?i)(?:characteristic\s+mass|mass\s+of\s+active\s+material)\s*:\s*([\d.]+)\s*(m?g)")
+            .expect("static regex: RE_MASS_SEQ")
+    });
+    let re_area = RE_AREA_SEQ.get_or_init(|| {
+        Regex::new(r"(?i)electrode\s+surface\s+area\s*:\s*([\d.]+)\s*cm")
+            .expect("static regex: RE_AREA_SEQ")
+    });
+
+    let mut global_meta = PhysicalMetadata {
+        instrument: "BioLogic EC-Lab".to_string(),
+        source_format: "biologic_mps".to_string(),
+        ..Default::default()
+    };
+    if let Some(cap) = re_mass.captures(&text) {
+        if let Ok(v) = cap[1].parse::<f64>() {
+            let unit = cap[2].to_lowercase();
+            global_meta.active_mass_g = Some(if unit == "mg" { v * 1e-3 } else { v });
+            global_meta
+                .param_sources
+                .insert("active_mass_g".to_string(), ParamSource::CompanionMps);
+        }
+    }
+    if let Some(cap) = re_area.captures(&text) {
+        if let Ok(v) = cap[1].parse::<f64>() {
+            global_meta.electrode_area_cm2 = Some(v);
+            global_meta
+                .param_sources
+                .insert("electrode_area_cm2".to_string(), ParamSource::CompanionMps);
+        }
+    }
+
+    let declared_count = re_num_linked
+        .captures(&text)
+        .and_then(|c| c[1].parse::<usize>().ok());
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut tech_starts: Vec<(usize, usize)> = Vec::new(); // (line_idx, technique_number)
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(cap) = re_tech_hdr.captures(line) {
+            if let Ok(t_num) = cap[1].parse::<usize>() {
+                tech_starts.push((i, t_num));
+            }
+        }
+    }
+
+    let mut specs = Vec::new();
+    for (pos, &(start_line, t_num)) in tech_starts.iter().enumerate() {
+        let end_line = tech_starts
+            .get(pos + 1)
+            .map_or(lines.len(), |&(next_i, _)| next_i);
+        let raw_name = lines
+            .get(start_line + 1)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Technique {t_num}"));
+        let mut meta = global_meta.clone();
+        meta.technique = Technique::detect_from_text(&raw_name);
+        let slice = &lines[start_line + 1..end_line];
+        parse_mps_block_into_meta(slice, &mut meta);
+        specs.push(MpsTechniqueSpec {
+            index: t_num,
+            raw_name,
+            technique: meta.technique,
+            metadata: meta,
+        });
+    }
+
+    let count = declared_count.unwrap_or(specs.len()).max(specs.len());
+    Ok((count, specs))
+}
+
+/// Match each parsed `.mps` technique specification to its best sibling `.mpr`/`.mpt` data file
+/// (preferring `.mpr` over `.mpt` when both exist for the same `<stem>_<NN>_...` index).
+pub fn match_mps_sequence_files(
+    mps_path: &Path,
+    specs: &[MpsTechniqueSpec],
+) -> Vec<(MpsTechniqueSpec, Option<PathBuf>)> {
+    let linked = find_linked_data_files(mps_path);
+    static RE_IDX: OnceLock<Regex> = OnceLock::new();
+    let re_idx = RE_IDX.get_or_init(|| {
+        Regex::new(r"_(\d+)_[A-Za-z0-9]+(?:_C\d+)?$").expect("static regex: RE_IDX")
+    });
+
+    // Helper: pick .mpr over .mpt and ignore ~temp lock copies
+    let pick_best = |candidates: Vec<&PathBuf>| -> Option<PathBuf> {
+        let mut sorted = candidates;
+        sorted.sort_by_key(|p| {
+            let is_tilde = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('~'));
+            let is_mpt = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mpt"));
+            (u8::from(is_tilde), u8::from(is_mpt))
+        });
+        sorted.first().map(|p| (*p).clone())
+    };
+
+    specs
+        .iter()
+        .map(|spec| {
+            let by_idx: Vec<&PathBuf> = linked
+                .iter()
+                .filter(|p| {
+                    let stem = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .trim_start_matches('~');
+                    re_idx
+                        .captures(stem)
+                        .and_then(|c| c.get(1))
+                        .and_then(|m| m.as_str().parse::<usize>().ok())
+                        == Some(spec.index)
+                })
+                .collect();
+
+            let chosen = if !by_idx.is_empty() {
+                pick_best(by_idx)
+            } else if specs.len() == 1 && !linked.is_empty() {
+                pick_best(linked.iter().collect())
+            } else {
+                None
+            };
+            (spec.clone(), chosen)
+        })
+        .collect()
 }
 
 fn median_f64(vals: &mut [f64]) -> Option<f64> {
@@ -1692,6 +2163,28 @@ impl MprMmapHandle {
 
         if ds.z_re_ohm.is_some() && ds.z_im_ohm.is_some() && ds.metadata.technique == Technique::Generic {
             ds.metadata.technique = Technique::PEIS;
+        }
+        // Extract hardware-compensated resistance Rcmp/Ohm from VMP data column if present
+        if ds.metadata.ir_comp_r_ohm.is_none() {
+            if let Some(rcmp_col) = ds.extra_columns.get("Rcmp/Ohm") {
+                let mut valid_r: Vec<f64> = rcmp_col
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite() && *v > 0.0 && *v < 1e7)
+                    .collect();
+                if let Some(med_r) = median_f64(&mut valid_r) {
+                    ds.metadata.ir_comp_r_ohm = Some(med_r);
+                    ds.metadata
+                        .param_sources
+                        .insert("ir_comp_r_ohm".to_string(), ParamSource::NativeHeader);
+                    if ds.metadata.uncompensated_r_ohm.is_none() {
+                        ds.metadata.uncompensated_r_ohm = Some(med_r);
+                        ds.metadata
+                            .param_sources
+                            .insert("uncompensated_r_ohm".to_string(), ParamSource::NativeHeader);
+                    }
+                }
+            }
         }
         ds.ensure_segments();
         // Tier 3: First-principles physical fallback for any missing parameters

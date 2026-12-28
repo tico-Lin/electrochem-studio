@@ -18,6 +18,8 @@ pub enum PeakPolarity {
 pub struct CvCurveInput {
     pub id: String,
     pub scan_rate_v_s: f64,
+    #[serde(default)]
+    pub cycle_number: Option<u32>,
     pub potential_v: Vec<f64>,
     pub current_a: Vec<f64>,
 }
@@ -26,6 +28,8 @@ pub struct CvCurveInput {
 pub struct CvPeak {
     pub curve_id: String,
     pub scan_rate_v_s: f64,
+    #[serde(default)]
+    pub cycle_number: Option<u32>,
     pub group: String,
     pub polarity: PeakPolarity,
     pub potential_v: f64,
@@ -34,6 +38,14 @@ pub struct CvPeak {
     pub corrected_current_a: f64,
     pub baseline_slope: f64,
     pub baseline_intercept: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CvPeakSearchOptions {
+    pub prominence_frac: Option<f64>,
+    pub e_min_v: Option<f64>,
+    pub e_max_v: Option<f64>,
+    pub min_peak_distance_mv: Option<f64>,
 }
 
 /// Split a single-cycle CV curve into `(anodic_v, anodic_i, cathodic_v, cathodic_i)`.
@@ -171,6 +183,63 @@ fn assign_peak_group(existing: &[CvPeak], v: f64, tol_v: f64) -> String {
 
 /// Automatic peak picker over a set of CV curves (anodic + cathodic branches with true baseline subtraction).
 pub fn auto_pick_peaks(curves: &[CvCurveInput], prominence_frac: f64) -> Vec<CvPeak> {
+    auto_pick_peaks_with_options(
+        curves,
+        &CvPeakSearchOptions {
+            prominence_frac: Some(prominence_frac),
+            ..Default::default()
+        },
+    )
+}
+
+/// Filter same-curve, same-polarity peaks closer than `min_dist_v`, keeping the stronger `|I|` peak.
+fn suppress_close_peaks(mut candidates: Vec<CvPeak>, min_dist_v: f64) -> Vec<CvPeak> {
+    if min_dist_v <= 0.0 || candidates.len() <= 1 {
+        return candidates;
+    }
+    candidates.sort_by(|a, b| b.raw_current_a.abs().total_cmp(&a.raw_current_a.abs()));
+    let mut kept: Vec<CvPeak> = Vec::with_capacity(candidates.len());
+    for p in candidates {
+        let too_close = kept.iter().any(|k| (k.potential_v - p.potential_v).abs() < min_dist_v);
+        if !too_close {
+            kept.push(p);
+        }
+    }
+    kept.sort_by(|a, b| a.potential_v.total_cmp(&b.potential_v));
+    kept
+}
+
+/// Automatic peak picker with optional potential window `[e_min_v, e_max_v]` and minimum peak distance (mV).
+pub fn auto_pick_peaks_with_options(
+    curves: &[CvCurveInput],
+    opts: &CvPeakSearchOptions,
+) -> Vec<CvPeak> {
+    let prominence_frac = opts.prominence_frac.unwrap_or(0.08);
+    let e_lo = match (opts.e_min_v, opts.e_max_v) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        _ => None,
+    };
+    let e_hi = match (opts.e_min_v, opts.e_max_v) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (None, Some(b)) => Some(b),
+        _ => None,
+    };
+    let in_window = |v: f64| -> bool {
+        if let Some(lo) = e_lo {
+            if v < lo {
+                return false;
+            }
+        }
+        if let Some(hi) = e_hi {
+            if v > hi {
+                return false;
+            }
+        }
+        true
+    };
+    let min_dist_v = opts.min_peak_distance_mv.unwrap_or(0.0).max(0.0) * 1e-3;
+
     let mut all_peaks = Vec::new();
     for curve in curves {
         let (va, ia, vc, ic) = split_cv_branches(&curve.potential_v, &curve.current_a);
@@ -190,17 +259,18 @@ pub fn auto_pick_peaks(curves: &[CvCurveInput], prominence_frac: f64) -> Vec<CvP
         if va.len() >= 5 {
             let smooth_ia = savgol_smooth(&ia, (va.len() / 25).clamp(5, 21) | 1, 3);
             let p_idxs = find_local_peaks(&smooth_ia, prom, (va.len() / 12).max(3));
+            let mut anodic_candidates = Vec::new();
             for idx in p_idxs {
                 let pv = va[idx];
                 let pi = ia[idx];
-                if pi > 0.0 {
+                if pi > 0.0 && in_window(pv) {
                     let (m, b, base_i, corr_i) =
                         fit_pre_onset_baseline(&va, &ia, pv, pi, PeakPolarity::Anodic, 0.25);
-                    let group = assign_peak_group(&all_peaks, pv, 0.25);
-                    all_peaks.push(CvPeak {
+                    anodic_candidates.push(CvPeak {
                         curve_id: curve.id.clone(),
                         scan_rate_v_s: curve.scan_rate_v_s,
-                        group,
+                        cycle_number: curve.cycle_number,
+                        group: String::new(),
                         polarity: PeakPolarity::Anodic,
                         potential_v: pv,
                         raw_current_a: pi,
@@ -211,6 +281,10 @@ pub fn auto_pick_peaks(curves: &[CvCurveInput], prominence_frac: f64) -> Vec<CvP
                     });
                 }
             }
+            for mut p in suppress_close_peaks(anodic_candidates, min_dist_v) {
+                p.group = assign_peak_group(&all_peaks, p.potential_v, 0.25);
+                all_peaks.push(p);
+            }
         }
 
         // Cathodic peaks (minima in current -> maxima in -current)
@@ -218,17 +292,18 @@ pub fn auto_pick_peaks(curves: &[CvCurveInput], prominence_frac: f64) -> Vec<CvP
             let neg_ic: Vec<f64> = ic.iter().map(|x| -*x).collect();
             let smooth_neg = savgol_smooth(&neg_ic, (vc.len() / 25).clamp(5, 21) | 1, 3);
             let p_idxs = find_local_peaks(&smooth_neg, prom, (vc.len() / 12).max(3));
+            let mut cathodic_candidates = Vec::new();
             for idx in p_idxs {
                 let pv = vc[idx];
                 let pi = ic[idx];
-                if pi < 0.0 {
+                if pi < 0.0 && in_window(pv) {
                     let (m, b, base_i, corr_i) =
                         fit_pre_onset_baseline(&vc, &ic, pv, pi, PeakPolarity::Cathodic, 0.25);
-                    let group = assign_peak_group(&all_peaks, pv, 0.25);
-                    all_peaks.push(CvPeak {
+                    cathodic_candidates.push(CvPeak {
                         curve_id: curve.id.clone(),
                         scan_rate_v_s: curve.scan_rate_v_s,
-                        group,
+                        cycle_number: curve.cycle_number,
+                        group: String::new(),
                         polarity: PeakPolarity::Cathodic,
                         potential_v: pv,
                         raw_current_a: pi,
@@ -238,6 +313,10 @@ pub fn auto_pick_peaks(curves: &[CvCurveInput], prominence_frac: f64) -> Vec<CvP
                         baseline_intercept: b,
                     });
                 }
+            }
+            for mut p in suppress_close_peaks(cathodic_candidates, min_dist_v) {
+                p.group = assign_peak_group(&all_peaks, p.potential_v, 0.25);
+                all_peaks.push(p);
             }
         }
     }
@@ -292,6 +371,7 @@ pub fn pick_peak_by_point(
     Some(CvPeak {
         curve_id: curve.id.clone(),
         scan_rate_v_s: curve.scan_rate_v_s,
+        cycle_number: curve.cycle_number,
         group: group.to_string(),
         polarity,
         potential_v: pv,
@@ -387,6 +467,7 @@ pub fn pick_peaks_by_box(
             peaks.push(CvPeak {
                 curve_id: curve.id.clone(),
                 scan_rate_v_s: curve.scan_rate_v_s,
+                cycle_number: curve.cycle_number,
                 group: group.to_string(),
                 polarity: PeakPolarity::Anodic,
                 potential_v: pv,
@@ -415,6 +496,7 @@ pub fn pick_peaks_by_box(
             peaks.push(CvPeak {
                 curve_id: curve.id.clone(),
                 scan_rate_v_s: curve.scan_rate_v_s,
+                cycle_number: curve.cycle_number,
                 group: group.to_string(),
                 polarity: PeakPolarity::Cathodic,
                 potential_v: pv,

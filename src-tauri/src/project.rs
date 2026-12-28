@@ -11,7 +11,7 @@ use crate::ingest::load_dataset;
 use crate::ir::{DatasetSummary, PhysicalMetadata};
 use crate::WorkspaceState;
 
-pub const PROJECT_SCHEMA_VERSION: &str = "1.4.0";
+pub const PROJECT_SCHEMA_VERSION: &str = "1.6.0";
 
 /// One dataset record persisted inside a lightweight `.ecproj` workspace file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +147,30 @@ fn apply_saved_metadata(target: &mut PhysicalMetadata, saved: &PhysicalMetadata)
     }
     if saved.eis_amplitude_v.is_some() {
         target.eis_amplitude_v = saved.eis_amplitude_v;
+    }
+    if saved.ir_comp_pct.is_some() {
+        target.ir_comp_pct = saved.ir_comp_pct;
+    }
+    if saved.ir_comp_r_ohm.is_some() {
+        target.ir_comp_r_ohm = saved.ir_comp_r_ohm;
+    }
+    if saved.ir_comp_method.is_some() {
+        target.ir_comp_method = saved.ir_comp_method.clone();
+    }
+    if saved.i_range.is_some() {
+        target.i_range = saved.i_range.clone();
+    }
+    if saved.bandwidth.is_some() {
+        target.bandwidth = saved.bandwidth.clone();
+    }
+    if saved.drift_correction.is_some() {
+        target.drift_correction = saved.drift_correction;
+    }
+    if saved.target_cycles.is_some() {
+        target.target_cycles = saved.target_cycles;
+    }
+    if !saved.modulo_bat_steps.is_empty() {
+        target.modulo_bat_steps = saved.modulo_bat_steps.clone();
     }
     if saved.comments.is_some() {
         target.comments = saved.comments.clone();

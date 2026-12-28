@@ -11,15 +11,27 @@ import type {
   EisCircuitRecommendation,
   EisInitialGuessResult,
   GcdAnalysisResult,
+  GcdNormBasis,
   GittResult,
   GroupKineticsResult,
   LinKkResult,
   LsvTafelResult,
+  PhysicalMetadata,
   RetentionBaseMode,
   TrasattiResult,
 } from "../types/electrochem";
 import { CircuitPuzzleBuilder } from "./CircuitPuzzleBuilder";
 import { HelpTooltip } from "./HelpTooltip";
+
+/** Smart default normalization basis: pick `area` if active_mass_g is missing or non-positive. */
+export function defaultGcdNormBasis(meta?: PhysicalMetadata | null): GcdNormBasis {
+  if (!meta) return "mass";
+  const hasMass = typeof meta.active_mass_g === "number" && meta.active_mass_g > 0;
+  const hasArea = typeof meta.electrode_area_cm2 === "number" && meta.electrode_area_cm2 > 0;
+  if (!hasMass && hasArea) return "area";
+  if (!hasMass) return "area";
+  return "mass";
+}
 
 export type AnalysisTab = "cv" | "gcd" | "eis" | "lsv" | "transient";
 
@@ -52,6 +64,12 @@ export interface CvKineticsParamsInput {
   use_baseline_corrected: boolean;
 }
 
+export interface CvPeakSearchInput {
+  eMinV: number | null;
+  eMaxV: number | null;
+  minPeakDistanceMv: number | null;
+}
+
 interface AnalysisWorkbenchProps {
   activeTab: AnalysisTab;
   onChangeTab: (tab: AnalysisTab) => void;
@@ -59,13 +77,15 @@ interface AnalysisWorkbenchProps {
   selectedCvCount: number;
   busy: boolean;
   results: AnalysisResultsBundle;
+  gcdNormBasis?: GcdNormBasis;
+  onChangeGcdNormBasis?: (basis: GcdNormBasis) => void;
   recomputeSignal?: number;
   eisUndoSignal?: number;
   eisCircuitExpr?: string;
   onChangeEisCircuitExpr?: (expr: string) => void;
   eisRecommendation?: EisCircuitRecommendation | null;
   eisInitialGuess?: EisInitialGuessResult | null;
-  onCvAutoPeaks: () => void;
+  onCvAutoPeaks: (searchOpts?: CvPeakSearchInput) => void;
   onCvDunn: (gridPoints: number, smoothWindow: number) => void;
   onCvKinetics: (params: CvKineticsParamsInput) => void;
   onCvTrasattiEcsa: () => void;
@@ -86,6 +106,8 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
   selectedCvCount,
   busy,
   results,
+  gcdNormBasis = "mass",
+  onChangeGcdNormBasis,
   recomputeSignal = 0,
   eisUndoSignal = 0,
   eisCircuitExpr,
@@ -108,11 +130,14 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
   const { t } = useI18n();
   const [showAdv, setShowAdv] = useState(false);
 
-  // CV parameters
+  // CV parameters + optional single-cycle peak search window & min peak distance
   const [nElectrons, setNElectrons] = useState(1);
   const [concMolCm3, setConcMolCm3] = useState(1e-6);
   const [useBaseline, setUseBaseline] = useState(true);
   const [dunnGrid, setDunnGrid] = useState(200);
+  const [peakEMin, setPeakEMin] = useState<string>("");
+  const [peakEMax, setPeakEMax] = useState<string>("");
+  const [peakMinDistMv, setPeakMinDistMv] = useState<string>("50");
 
   // GCD parameters (default MaxFirst5 to avoid initial activation distortion)
   const [irMode, setIrMode] = useState<"Auto" | "ForcedLinear" | "Traditional">("Auto");
@@ -218,11 +243,73 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
               interpret={t("help.cv.peaks.interp")}
             />
           </div>
+          {/* Optional Single-Cycle Peak Search Window & Minimum Distance */}
+          <div
+            className="ec-panel-elevated rounded-md border p-2 space-y-1.5"
+            style={{ borderColor: "var(--ec-border)" }}
+          >
+            <div className="text-[10px] font-semibold" style={{ color: "var(--ec-text-muted)" }}>
+              {t("cv.searchWindowTitle")}
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              <label className="block">
+                <span className="text-[9px] block" style={{ color: "var(--ec-text-muted)" }}>
+                  E_min (V)
+                </span>
+                <input
+                  type="number"
+                  step="0.05"
+                  data-testid="cv-peak-emin-input"
+                  value={peakEMin}
+                  onChange={(e) => setPeakEMin(e.target.value)}
+                  placeholder="auto"
+                  className="ec-input w-full !py-0.5 !px-1 !text-[10px]"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[9px] block" style={{ color: "var(--ec-text-muted)" }}>
+                  E_max (V)
+                </span>
+                <input
+                  type="number"
+                  step="0.05"
+                  data-testid="cv-peak-emax-input"
+                  value={peakEMax}
+                  onChange={(e) => setPeakEMax(e.target.value)}
+                  placeholder="auto"
+                  className="ec-input w-full !py-0.5 !px-1 !text-[10px]"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[9px] block" style={{ color: "var(--ec-text-muted)" }}>
+                  {t("cv.minPeakDistMv")}
+                </span>
+                <input
+                  type="number"
+                  step="10"
+                  min={0}
+                  data-testid="cv-peak-mindist-input"
+                  value={peakMinDistMv}
+                  onChange={(e) => setPeakMinDistMv(e.target.value)}
+                  className="ec-input w-full !py-0.5 !px-1 !text-[10px]"
+                />
+              </label>
+            </div>
+          </div>
           <div className="grid grid-cols-1 gap-1.5">
             <button
               type="button"
               disabled={busy || selectedCvCount === 0}
-              onClick={onCvAutoPeaks}
+              onClick={() => {
+                const eMinV = peakEMin.trim() === "" ? null : Number(peakEMin);
+                const eMaxV = peakEMax.trim() === "" ? null : Number(peakEMax);
+                const minDist = peakMinDistMv.trim() === "" ? null : Number(peakMinDistMv);
+                onCvAutoPeaks({
+                  eMinV: eMinV !== null && Number.isFinite(eMinV) ? eMinV : null,
+                  eMaxV: eMaxV !== null && Number.isFinite(eMaxV) ? eMaxV : null,
+                  minPeakDistanceMv: minDist !== null && Number.isFinite(minDist) ? minDist : null,
+                });
+              }}
               className="ec-btn w-full justify-start"
             >
               <Play size={13} />
@@ -344,9 +431,44 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
         </div>
       )}
 
-      {/* GCD & Battery Controls (with Retention Reference Mode & Scientific HelpTooltips) */}
+      {/* GCD & Battery Controls (with Normalization Basis Toggle, Retention Reference Mode & HelpTooltips) */}
       {activeTab === "gcd" && (
         <div className="space-y-2">
+          {onChangeGcdNormBasis && (
+            <div
+              data-testid="gcd-norm-toggle"
+              className="ec-panel-elevated rounded-md border p-2 space-y-1.5"
+              style={{ borderColor: "var(--ec-border)" }}
+            >
+              <div className="text-[10px] font-semibold" style={{ color: "var(--ec-text-muted)" }}>
+                {t("gcd.normBasisLabel")}
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                <button
+                  type="button"
+                  data-testid="gcd-norm-mass-btn"
+                  aria-pressed={gcdNormBasis === "mass"}
+                  onClick={() => onChangeGcdNormBasis("mass")}
+                  className={`ec-btn !py-1 !text-[11px] justify-center ${
+                    gcdNormBasis === "mass" ? "ec-btn-primary" : ""
+                  }`}
+                >
+                  {t("gcd.normMass")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="gcd-norm-area-btn"
+                  aria-pressed={gcdNormBasis === "area"}
+                  onClick={() => onChangeGcdNormBasis("area")}
+                  className={`ec-btn !py-1 !text-[11px] justify-center ${
+                    gcdNormBasis === "area" ? "ec-btn-primary" : ""
+                  }`}
+                >
+                  {t("gcd.normArea")}
+                </button>
+              </div>
+            </div>
+          )}
           <div className="block">
             <div className="flex items-center justify-between mb-1">
               <span className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>

@@ -36,6 +36,9 @@ interface TopRibbonProps {
   logsOpen?: boolean;
   logErrorCount?: number;
   onToggleLogs?: () => void;
+  updateAvailable?: boolean;
+  latestVersion?: string | null;
+  onOpenUpdater?: () => void;
   leftOpen: boolean;
   rightOpen: boolean;
   onToggleLeft: () => void;
@@ -60,6 +63,9 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
   logsOpen = false,
   logErrorCount = 0,
   onToggleLogs,
+  updateAvailable = false,
+  latestVersion = null,
+  onOpenUpdater,
   leftOpen,
   rightOpen,
   onToggleLeft,
@@ -214,6 +220,37 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
               >
                 {logErrorCount}
               </span>
+            )}
+          </button>
+        )}
+        {onOpenUpdater && (
+          <button
+            type="button"
+            data-testid="ribbon-updater-btn"
+            onClick={onOpenUpdater}
+            className="ec-btn relative"
+            style={
+              updateAvailable
+                ? { borderColor: "#10B981", color: "#10B981" }
+                : undefined
+            }
+            title={
+              updateAvailable && latestVersion
+                ? t("updater.updateAvailable").replace("{version}", `v${latestVersion}`)
+                : t("updater.title")
+            }
+          >
+            <Sparkles size={13} />
+            <span className="hidden xl:inline text-[11px]">
+              {updateAvailable && latestVersion
+                ? `v${latestVersion}`
+                : t("updater.badgeShort")}
+            </span>
+            {updateAvailable && (
+              <span
+                data-testid="ribbon-updater-dot"
+                className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse"
+              />
             )}
           </button>
         )}

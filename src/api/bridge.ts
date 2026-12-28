@@ -3,11 +3,14 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type { CircuitNode } from "../utils/circuitAst";
 import type {
   BatchExportReport,
+  ChainAnalysisResult,
+  ChainLoadResult,
   CircuitAstPayload,
   CircuitFitResult,
   ConnectionMode,
   CustomImportProfile,
   CvPeak,
+  CvPeakSearchOptions,
   DatasetSummary,
   DownsampledSeries,
   DrtResult,
@@ -16,6 +19,7 @@ import type {
   EisBodeSpectrum,
   EisCircuitRecommendation,
   EisInitialGuessResult,
+  ExperimentChain,
   ExperimentSequence,
   ExportFormat,
   GcdAnalysisResult,
@@ -41,6 +45,8 @@ import type {
   SafetyCheckReport,
   TextPreview,
   TrasattiResult,
+  UpdateCheckResult,
+  UpdaterSettings,
   WatchFolderStatus,
   WysiwygFormat,
 } from "../types/electrochem";
@@ -214,13 +220,17 @@ export const backend = {
     datasetIds: string[],
     cycleId: number | null,
     prominenceFrac = 0.08,
-    cycleByDataset?: Record<string, number>
+    cycleByDataset?: Record<string, number>,
+    opts?: CvPeakSearchOptions
   ): Promise<CvPeak[]> =>
     invoke("cv_auto_peaks_cmd", {
       datasetIds,
       cycleId,
       cycleByDataset: cycleByDataset ?? null,
       prominenceFrac,
+      eMinV: opts?.e_min_v ?? null,
+      eMaxV: opts?.e_max_v ?? null,
+      minPeakDistanceMv: opts?.min_peak_distance_mv ?? null,
     }),
 
   cvPickPoint: (
@@ -594,6 +604,57 @@ export const backend = {
 
   exportAppLogs: (targetPath: string): Promise<string> =>
     invoke("export_app_logs_cmd", { targetPath }),
+
+  // --- BioLogic .mps Experiment Chain & Coherent Analysis ---
+
+  loadMpsChain: (path: string): Promise<ChainLoadResult> =>
+    invoke("load_mps_chain_cmd", { path }),
+
+  listExperimentChains: (): Promise<ExperimentChain[]> =>
+    invoke("list_experiment_chains_cmd"),
+
+  analyzeExperimentChain: (chainId: string, runCnls = true): Promise<ChainAnalysisResult> =>
+    invoke("analyze_experiment_chain_cmd", { chainId, runCnls }),
+
+  applyChainRs: (
+    chainId: string,
+    targetDatasetId: string | null,
+    rsOhm: number
+  ): Promise<DatasetSummary[]> =>
+    invoke("apply_chain_rs_cmd", { chainId, targetDatasetId, rsOhm }),
+
+  // --- GitHub Auto-Updater ---
+
+  updaterGetSettings: (): Promise<UpdaterSettings> =>
+    invoke("updater_get_settings_cmd"),
+
+  updaterSaveSettings: (
+    token: string | null,
+    clearToken: boolean,
+    autoCheckOnStartup: boolean
+  ): Promise<UpdaterSettings> =>
+    invoke("updater_save_settings_cmd", { token, clearToken, autoCheckOnStartup }),
+
+  updaterCheck: (): Promise<UpdateCheckResult> => invoke("updater_check_cmd"),
+
+  updaterDownloadInstaller: (
+    url: string,
+    apiAssetUrl: string | null,
+    expectedSha256: string | null,
+    targetPath: string
+  ): Promise<string> =>
+    invoke("updater_download_installer_cmd", {
+      url,
+      apiAssetUrl,
+      expectedSha256,
+      targetPath,
+    }),
+
+  updaterInstallInPlace: (manifestUrl: string): Promise<boolean> =>
+    invoke("updater_install_in_place_cmd", { manifestUrl }),
+
+  updaterOpenUrl: (url: string): Promise<boolean> =>
+    invoke("updater_open_url_cmd", { url }),
 };
 
 export async function pickLogSaveNative(defaultName = "electrochem-studio-diagnostic.log"): Promise<string | null> {
@@ -601,6 +662,17 @@ export async function pickLogSaveNative(defaultName = "electrochem-studio-diagno
   const selected = await save({
     defaultPath: defaultName,
     filters: [{ name: "Diagnostic Log", extensions: ["log", "txt"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickInstallerSaveNative(
+  defaultName = "ElectroChem.Studio_latest_x64-setup.exe"
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await save({
+    defaultPath: defaultName,
+    filters: [{ name: "Windows Installer", extensions: ["exe", "msi"] }],
   });
   return typeof selected === "string" ? selected : null;
 }

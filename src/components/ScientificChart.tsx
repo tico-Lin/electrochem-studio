@@ -1,9 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ECharts, EChartsOption } from "echarts";
-import { Crosshair, Move, RotateCcw, Slash, SquareDashed, Trash2 } from "lucide-react";
+import { Crosshair, Lock, Move, RotateCcw, Slash, SquareDashed, Trash2 } from "lucide-react";
 import { useI18n } from "../i18n";
 import { useTheme } from "../theme";
-import type { CvPeak, DisplayUnitPrefs, PhysicalMetadata } from "../types/electrochem";
+import type {
+  CvPeak,
+  DatasetSummary,
+  DisplayUnitPrefs,
+  PhysicalMetadata,
+} from "../types/electrochem";
 import {
   classifyColumn,
   convertDisplayValueToSi,
@@ -37,6 +42,10 @@ interface ScientificChartProps {
   metadata?: PhysicalMetadata | null;
   equalAspect?: boolean;
   isCvMode?: boolean;
+  cvDatasets?: DatasetSummary[];
+  highlightedCurveId?: string | null;
+  onHighlightCurve?: (curveId: string | null) => void;
+  onLockAllCvCycle?: (mode: "last" | number) => void;
   activeCycles?: number[];
   activeCycleValue?: number | "all";
   onChangeActiveCycle?: (cyc: number | "all") => void;
@@ -47,6 +56,10 @@ interface ScientificChartProps {
   onChangePeakGroup?: (g: PeakGroupId) => void;
   onChangePeakRowGroup?: (idx: number, newGroup: string) => void;
   onCreatePeakGroup?: (newGroup: string, assignToIdx?: number) => void;
+  onRenamePeakGroup?: (oldName: string, newName: string) => void;
+  onClearPeakGroup?: (groupName: string) => void;
+  onBatchMovePeaks?: (indices: number[], targetGroup: string) => void;
+  onBatchDeletePeaks?: (indices: number[]) => void;
   onClearPeaks?: () => void;
   onDeletePeak?: (index: number) => void;
   originalCount?: number;
@@ -74,6 +87,10 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
   metadata = null,
   equalAspect = false,
   isCvMode = false,
+  cvDatasets = [],
+  highlightedCurveId = null,
+  onHighlightCurve,
+  onLockAllCvCycle,
   activeCycles = [],
   activeCycleValue = "all",
   onChangeActiveCycle,
@@ -84,6 +101,10 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
   onChangePeakGroup,
   onChangePeakRowGroup,
   onCreatePeakGroup,
+  onRenamePeakGroup,
+  onClearPeakGroup,
+  onBatchMovePeaks,
+  onBatchDeletePeaks,
   onClearPeaks,
   onDeletePeak,
   originalCount = 0,
@@ -171,6 +192,8 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
           pairs.push([xv, yv]);
         }
       }
+      const isHighlighted = Boolean(highlightedCurveId && tr.id === highlightedCurveId);
+      const isDimmed = Boolean(highlightedCurveId && tr.id !== highlightedCurveId && !tr.dashed);
       return {
         name: tr.label,
         type: "line",
@@ -178,13 +201,16 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
         showSymbol: false,
         sampling: undefined,
         large: pairs.length > 2000,
+        z: isHighlighted ? 8 : 2,
         lineStyle: {
-          width: tr.dashed ? 2.2 : 1.8,
+          width: isHighlighted ? 3.4 : tr.dashed ? 2.2 : 1.8,
           type: tr.dashed ? "dashed" : "solid",
+          opacity: isDimmed ? 0.35 : 1,
           color: tokens.palette[(tr.colorIndex ?? idx) % tokens.palette.length],
         },
         itemStyle: {
           color: tokens.palette[(tr.colorIndex ?? idx) % tokens.palette.length],
+          opacity: isDimmed ? 0.35 : 1,
         },
       };
     });
@@ -263,6 +289,7 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
     allGroups,
     hoveredPeakIdx,
     selectedPeakIdx,
+    highlightedCurveId,
     xCol,
     yCol,
     displayUnits,
@@ -487,6 +514,41 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
 
         {/* Interactive Tools + CV Peak Group Selector (A/B/C/Custom) + Clear */}
         <div className="flex items-center gap-1 flex-wrap">
+          {isCvMode && onLockAllCvCycle && (
+            <div className="flex items-center gap-1 mr-1">
+              <button
+                type="button"
+                data-testid="cv-lock-last-cycle-btn"
+                onClick={() => onLockAllCvCycle("last")}
+                className="ec-btn !px-2 !py-0.5 !text-[10px]"
+                title={t("cv.lockAllLastCycle")}
+              >
+                <Lock size={11} />
+                <span>{t("cv.lockAllLastCycle")}</span>
+              </button>
+              {activeCycles.length > 1 && (
+                <select
+                  aria-label={t("cv.lockCycleN")}
+                  defaultValue=""
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      onLockAllCvCycle(Number(e.target.value));
+                      e.target.value = "";
+                    }
+                  }}
+                  className="ec-input !py-0.5 !px-1 !text-[10px]"
+                >
+                  <option value="">{t("cv.lockCycleN")}</option>
+                  {activeCycles.map((c) => (
+                    <option key={c} value={String(c)}>
+                      #{c}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
+
           {isCvMode && onChangePeakGroup && (
             <div className="flex items-center gap-1 mr-1">
               <span className="text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
@@ -602,6 +664,7 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
       {isCvMode && onDeletePeak && onClearPeaks && (
         <CvPeakManagerTable
           peaks={peaks}
+          cvDatasets={cvDatasets}
           datasetNamesById={datasetNamesById}
           displayUnits={displayUnits}
           metadata={metadata}
@@ -610,8 +673,13 @@ export const ScientificChart: React.FC<ScientificChartProps> = ({
           selectedPeakIdx={selectedPeakIdx}
           onHoverPeak={setHoveredPeakIdx}
           onSelectPeak={setSelectedPeakIdx}
+          onHighlightCurve={onHighlightCurve}
           onChangePeakGroup={(idx, g) => onChangePeakRowGroup?.(idx, g)}
           onCreateGroup={(g, idx) => onCreatePeakGroup?.(g, idx)}
+          onRenameGroup={onRenamePeakGroup}
+          onClearGroup={onClearPeakGroup}
+          onBatchMovePeaks={onBatchMovePeaks}
+          onBatchDeletePeaks={onBatchDeletePeaks}
           onDeletePeak={onDeletePeak}
           onClearPeaks={onClearPeaks}
         />

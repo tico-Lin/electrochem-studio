@@ -5,6 +5,7 @@ import { formatDiagnostic } from "../i18n/diagnostics";
 import type {
   DatasetSummary,
   Diagnostic,
+  GcdNormBasis,
   ParamSource,
   PhysicalMetadata,
 } from "../types/electrochem";
@@ -14,6 +15,7 @@ import { HelpTooltip } from "./HelpTooltip";
 interface InspectorPanelProps {
   dataset: DatasetSummary | null;
   results: AnalysisResultsBundle;
+  gcdNormBasis?: GcdNormBasis;
   paramsDirty?: boolean;
   onUpdateMetadata: (meta: PhysicalMetadata) => void;
   onRecompute?: () => void;
@@ -24,12 +26,14 @@ const SOURCE_BADGE_STYLES: Record<ParamSource, { bg: string; fg: string }> = {
   NativeHeader: { bg: "rgba(16, 185, 129, 0.14)", fg: "#10B981" },
   CompanionMps: { bg: "rgba(59, 130, 246, 0.14)", fg: "#3B82F6" },
   SignalInferred: { bg: "rgba(245, 158, 11, 0.16)", fg: "#F59E0B" },
+  LinkedTechnique: { bg: "rgba(20, 184, 166, 0.16)", fg: "#14B8A6" },
   UserOverride: { bg: "rgba(139, 92, 246, 0.16)", fg: "#8B5CF6" },
 };
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   dataset,
   results,
+  gcdNormBasis = "mass",
   paramsDirty = false,
   onUpdateMetadata,
   onRecompute,
@@ -293,7 +297,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                     <thead>
                       <tr style={{ color: "var(--ec-text-muted)" }}>
                         <th className="text-left">#</th>
-                        <th className="text-right">C_IEC</th>
+                        <th className="text-right">
+                          {gcdNormBasis === "area" ? "C_IEC(mF/cm²)" : "C_IEC(F/g)"}
+                        </th>
                         <th className="text-right">CE%</th>
                         <th className="text-right">Ret%</th>
                         <th className="text-right">IR(mV)</th>
@@ -305,7 +311,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           <td className="whitespace-nowrap">
                             {label} (#{row.cycle})
                           </td>
-                          <td className="text-right">{row.c_mass_iec_f_g.toFixed(1)}</td>
+                          <td className="text-right">
+                            {gcdNormBasis === "area"
+                              ? (row.c_area_iec_f_cm2 * 1000).toFixed(1)
+                              : row.c_mass_iec_f_g.toFixed(1)}
+                          </td>
                           <td className="text-right">{row.coulombic_efficiency_pct.toFixed(1)}</td>
                           <td className="text-right">{row.retention_pct.toFixed(1)}</td>
                           <td className="text-right">{(row.ir_drop_v * 1e3).toFixed(1)}</td>
@@ -318,9 +328,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             })()}
             <div className="text-[10px] font-mono flex items-center gap-1 flex-wrap" style={{ color: "var(--ec-text-muted)" }}>
               <span>
-                {t("gcd.retBaseBadge")}: #{results.gcd.retention_base_cycle} · E=
-                {results.gcd.cycles[0].energy_wh_kg.toFixed(2)} Wh/kg · P=
-                {results.gcd.cycles[0].power_w_kg.toFixed(1)} W/kg
+                {t("gcd.retBaseBadge")}: #{results.gcd.retention_base_cycle} ·{" "}
+                {gcdNormBasis === "area"
+                  ? `E=${(results.gcd.cycles[0].energy_uwh_cm2 ?? 0).toFixed(2)} µWh/cm² · P=${(results.gcd.cycles[0].power_mw_cm2 ?? 0).toFixed(2)} mW/cm²`
+                  : `E=${results.gcd.cycles[0].energy_wh_kg.toFixed(2)} Wh/kg · P=${results.gcd.cycles[0].power_w_kg.toFixed(1)} W/kg`}
               </span>
               <HelpTooltip
                 title={t("help.gcd.ce.title")}
@@ -341,9 +352,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <table className="w-full text-[10px] font-mono">
                   <thead>
                     <tr style={{ color: "var(--ec-text-muted)" }}>
-                      <th className="text-left">A/g</th>
+                      <th className="text-left">
+                        {gcdNormBasis === "area" ? "mA/cm²" : "A/g"}
+                      </th>
                       <th className="text-left">#</th>
-                      <th className="text-right">Q</th>
+                      <th className="text-right">
+                        {gcdNormBasis === "area" ? "mAh/cm²" : "mAh/g"}
+                      </th>
                       <th className="text-right">CE%</th>
                       <th className="text-right">Rec%</th>
                     </tr>
@@ -351,11 +366,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   <tbody>
                     {results.gcd.rate_steps.map((s) => (
                       <tr key={s.step_index}>
-                        <td>{s.rate_a_g.toFixed(2)}</td>
+                        <td>
+                          {gcdNormBasis === "area"
+                            ? s.rate_ma_cm2.toFixed(2)
+                            : s.rate_a_g.toFixed(2)}
+                        </td>
                         <td>
                           {s.start_cycle}-{s.end_cycle}
                         </td>
-                        <td className="text-right">{s.mean_q_discharge_mah_g.toFixed(1)}</td>
+                        <td className="text-right">
+                          {gcdNormBasis === "area"
+                            ? (s.mean_q_discharge_mah_cm2 ?? 0).toFixed(4)
+                            : s.mean_q_discharge_mah_g.toFixed(1)}
+                        </td>
                         <td className="text-right">{s.mean_ce_pct.toFixed(1)}</td>
                         <td
                           className="text-right font-semibold"
@@ -681,6 +704,60 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <span className="font-mono">
                   {(dataset.metadata.eis_amplitude_v * 1e3).toFixed(1)}
                 </span>
+              </div>
+            )}
+
+            {(dataset.metadata.ir_comp_method ||
+              dataset.metadata.ir_comp_r_ohm != null ||
+              dataset.metadata.ir_comp_pct != null) && (
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                  <span>{t("meta.irComp")}</span>
+                  {renderSourceBadge("ir_comp_r_ohm") ?? renderSourceBadge("ir_comp_method")}
+                </span>
+                <span className="font-mono">
+                  {[
+                    dataset.metadata.ir_comp_method,
+                    dataset.metadata.ir_comp_r_ohm != null
+                      ? `${dataset.metadata.ir_comp_r_ohm.toFixed(2)} Ω`
+                      : null,
+                    dataset.metadata.ir_comp_pct != null
+                      ? `${dataset.metadata.ir_comp_pct.toFixed(0)}%`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+              </div>
+            )}
+
+            {dataset.metadata.i_range && (
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                  <span>{t("meta.iRange")}</span>
+                  {renderSourceBadge("i_range")}
+                </span>
+                <span className="font-mono">{dataset.metadata.i_range}</span>
+              </div>
+            )}
+
+            {dataset.metadata.bandwidth && (
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                  <span>{t("meta.bandwidth")}</span>
+                  {renderSourceBadge("bandwidth")}
+                </span>
+                <span className="font-mono">{dataset.metadata.bandwidth}</span>
+              </div>
+            )}
+
+            {dataset.metadata.target_cycles != null && (
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                  <span>{t("meta.targetCycles")}</span>
+                  {renderSourceBadge("target_cycles")}
+                </span>
+                <span className="font-mono">{dataset.metadata.target_cycles}</span>
               </div>
             )}
 

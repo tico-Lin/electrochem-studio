@@ -20,7 +20,23 @@ pub enum ParamSource {
     NativeHeader,
     CompanionMps,
     SignalInferred,
+    LinkedTechnique,
     UserOverride,
+}
+
+/// Parsed step row from BioLogic EC-Lab `Modulo Bat` multi-step `Ns` table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModuloBatStep {
+    pub step_index: u32,
+    pub ctrl_type: String,
+    pub ctrl1_val: Option<f64>,
+    pub ctrl1_unit: Option<String>,
+    pub current_a: Option<f64>,
+    pub lim1_type: Option<String>,
+    pub lim1_val: Option<f64>,
+    pub lim1_unit: Option<String>,
+    pub cutoff_v: Option<f64>,
+    pub ctrl_repeat: Option<u32>,
 }
 
 /// Canonical electrochemistry technique identifier.
@@ -31,6 +47,7 @@ pub enum Technique {
     GCD,
     PEIS,
     GEIS,
+    ZIR,
     GITT,
     PITT,
     CA,
@@ -49,6 +66,7 @@ impl Technique {
             Self::GCD => "GCD",
             Self::PEIS => "PEIS",
             Self::GEIS => "GEIS",
+            Self::ZIR => "ZIR",
             Self::GITT => "GITT",
             Self::PITT => "PITT",
             Self::CA => "CA",
@@ -65,6 +83,13 @@ impl Technique {
             Self::PEIS
         } else if t.contains("geis") || t.contains("galvano electrochemical impedance") {
             Self::GEIS
+        } else if t.contains("zir")
+            || t.contains("ir determination")
+            || t.contains("ohmic drop")
+            || t.contains("manual ir")
+            || t.split_whitespace().any(|w| w == "mir")
+        {
+            Self::ZIR
         } else if t.contains("mott") && t.contains("schottky") {
             Self::MottSchottky
         } else if t.contains("gitt") || t.contains("galvanostatic intermittent") {
@@ -172,6 +197,22 @@ pub struct PhysicalMetadata {
     #[serde(default)]
     pub eis_amplitude_v: Option<f64>,
     #[serde(default)]
+    pub ir_comp_pct: Option<f64>,
+    #[serde(default)]
+    pub ir_comp_r_ohm: Option<f64>,
+    #[serde(default)]
+    pub ir_comp_method: Option<String>,
+    #[serde(default)]
+    pub i_range: Option<String>,
+    #[serde(default)]
+    pub bandwidth: Option<String>,
+    #[serde(default)]
+    pub drift_correction: Option<bool>,
+    #[serde(default)]
+    pub target_cycles: Option<u32>,
+    #[serde(default)]
+    pub modulo_bat_steps: Vec<ModuloBatStep>,
+    #[serde(default)]
     pub param_sources: BTreeMap<String, ParamSource>,
     pub technique: Technique,
     pub instrument: String,
@@ -200,6 +241,14 @@ impl Default for PhysicalMetadata {
             eis_freq_min_hz: None,
             eis_freq_max_hz: None,
             eis_amplitude_v: None,
+            ir_comp_pct: None,
+            ir_comp_r_ohm: None,
+            ir_comp_method: None,
+            i_range: None,
+            bandwidth: None,
+            drift_correction: None,
+            target_cycles: None,
+            modulo_bat_steps: Vec::new(),
             param_sources: BTreeMap::new(),
             technique: Technique::Generic,
             instrument: "Unknown".to_string(),

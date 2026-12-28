@@ -4,6 +4,7 @@ export type Technique =
   | "GCD"
   | "PEIS"
   | "GEIS"
+  | "ZIR"
   | "GITT"
   | "PITT"
   | "CA"
@@ -35,7 +36,21 @@ export type ParamSource =
   | "NativeHeader"
   | "CompanionMps"
   | "SignalInferred"
+  | "LinkedTechnique"
   | "UserOverride";
+
+export interface ModuloBatStep {
+  step_index: number;
+  ctrl_type: string;
+  ctrl1_val: number | null;
+  ctrl1_unit: string | null;
+  current_a: number | null;
+  lim1_type: string | null;
+  lim1_val: number | null;
+  lim1_unit: string | null;
+  cutoff_v: number | null;
+  ctrl_repeat: number | null;
+}
 
 export interface PhysicalMetadata {
   active_mass_g: number | null;
@@ -52,6 +67,14 @@ export interface PhysicalMetadata {
   eis_freq_min_hz?: number | null;
   eis_freq_max_hz?: number | null;
   eis_amplitude_v?: number | null;
+  ir_comp_pct?: number | null;
+  ir_comp_r_ohm?: number | null;
+  ir_comp_method?: string | null;
+  i_range?: string | null;
+  bandwidth?: string | null;
+  drift_correction?: boolean | null;
+  target_cycles?: number | null;
+  modulo_bat_steps?: ModuloBatStep[];
   param_sources?: Record<string, ParamSource>;
   technique: Technique;
   instrument: string;
@@ -108,6 +131,7 @@ export interface Diagnostic {
 export interface CvPeak {
   curve_id: string;
   scan_rate_v_s: number;
+  cycle_number?: number | null;
   group: string;
   polarity: "Anodic" | "Cathodic";
   potential_v: number;
@@ -116,6 +140,13 @@ export interface CvPeak {
   corrected_current_a: number;
   baseline_slope: number;
   baseline_intercept: number;
+}
+
+export interface CvPeakSearchOptions {
+  prominence_frac?: number;
+  e_min_v?: number | null;
+  e_max_v?: number | null;
+  min_peak_distance_mv?: number | null;
 }
 
 export interface DunnScanContribution {
@@ -273,12 +304,17 @@ export interface GcdCycleMetrics {
   q_discharge_mah_g: number;
   q_discharge_mah_cm2: number;
   q_charge_mah_g: number;
+  q_charge_mah_cm2?: number;
   coulombic_efficiency_pct: number;
   energy_efficiency_pct: number;
   energy_wh_kg: number;
   power_w_kg: number;
+  energy_uwh_cm2?: number;
+  power_mw_cm2?: number;
   retention_pct: number;
 }
+
+export type GcdNormBasis = "mass" | "area";
 
 export interface DqDvCurve {
   cycle: number;
@@ -286,7 +322,14 @@ export interface DqDvCurve {
   charge_dq_dv: number[];
   discharge_v: number[];
   discharge_dq_dv: number[];
-  plateaus: { potential_v: number; dq_dv_mah_g_v: number; phase: string }[];
+  charge_dq_dv_mah_cm2_v?: number[];
+  discharge_dq_dv_mah_cm2_v?: number[];
+  plateaus: {
+    potential_v: number;
+    dq_dv_mah_g_v: number;
+    dq_dv_mah_cm2_v?: number;
+    phase: string;
+  }[];
 }
 
 export interface GcdPlateauCurve {
@@ -295,6 +338,8 @@ export interface GcdPlateauCurve {
   charge_v: number[];
   discharge_q_mah_g: number[];
   discharge_v: number[];
+  charge_q_mah_cm2?: number[];
+  discharge_q_mah_cm2?: number[];
 }
 
 export interface GcdCycleIrProfile {
@@ -324,7 +369,10 @@ export interface RateCapabilityStep {
   rate_ma_cm2: number;
   mean_c_linear_f_g: number;
   mean_c_iec_f_g: number;
+  mean_c_linear_f_cm2?: number;
+  mean_c_iec_f_cm2?: number;
   mean_q_discharge_mah_g: number;
+  mean_q_discharge_mah_cm2?: number;
   mean_ce_pct: number;
   recovery_pct: number | null;
 }
@@ -334,6 +382,9 @@ export interface GcdAnalysisResult {
   retention_base_mode: RetentionBaseMode;
   retention_base_cycle: number;
   retention_base_q_mah_g: number;
+  retention_base_q_mah_cm2?: number;
+  active_mass_g?: number;
+  electrode_area_cm2?: number;
   cycles: GcdCycleMetrics[];
   rate_steps?: RateCapabilityStep[];
   dqdv_curves: DqDvCurve[];
@@ -874,5 +925,126 @@ export interface LiveNowPlayingState {
   currentIA: number | null;
   pointCount: number;
   cycleCount: number;
+}
+
+// =========================================================================
+// v1.6.0 Experiment Chain (.mps Linked Sequence) & GitHub Auto-Updater Types
+// =========================================================================
+
+export interface ExperimentChainNode {
+  technique_index: number;
+  raw_name: string;
+  technique: Technique;
+  dataset_id: string | null;
+  file_path: string | null;
+  file_name: string | null;
+  row_count: number;
+  has_data: boolean;
+  ir_comp_method: string | null;
+  ir_comp_r_ohm: number | null;
+  target_cycles: number | null;
+}
+
+export interface ExperimentChain {
+  id: string;
+  name: string;
+  mps_path: string;
+  linked_technique_count: number;
+  nodes: ExperimentChainNode[];
+}
+
+export interface ChainLoadResult {
+  chain: ExperimentChain;
+  loaded_datasets: DatasetSummary[];
+}
+
+export interface EisSnapshotSummary {
+  technique_index: number;
+  dataset_id: string;
+  label: string;
+  rs_ohm: number;
+  rct_ohm: number;
+  apex_freq_hz: number | null;
+  fit_method: string;
+  freq_hz: number[];
+  z_re_ohm: number[];
+  neg_z_im_ohm: number[];
+  phase_deg: number[];
+  z_mag_ohm: number[];
+}
+
+export interface EisComparisonDelta {
+  before: EisSnapshotSummary;
+  after: EisSnapshotSummary;
+  delta_rs_ohm: number;
+  delta_rs_pct: number;
+  delta_rct_ohm: number;
+  delta_rct_pct: number;
+}
+
+export interface CyclingBridgeSummary {
+  technique_index: number;
+  dataset_id: string;
+  label: string;
+  total_cycles: number;
+  retention_pct: number;
+  initial_esr_ohm: number;
+  final_esr_ohm: number;
+  esr_growth_pct: number;
+  cycles: number[];
+  retention_series_pct: number[];
+  esr_series_ohm: number[];
+}
+
+export interface RsPropagationEntry {
+  source_technique_index: number;
+  source_label: string;
+  source_technique: Technique;
+  rs_ohm: number;
+  target_technique_index: number;
+  target_dataset_id: string;
+  target_label: string;
+  target_technique: Technique;
+}
+
+export interface ChainAnalysisResult {
+  chain_id: string;
+  chain_name: string;
+  eis_comparison: EisComparisonDelta | null;
+  cycling_bridge: CyclingBridgeSummary | null;
+  rs_propagations: RsPropagationEntry[];
+  diagnostics: Diagnostic[];
+}
+
+export interface UpdaterSettings {
+  has_token: boolean;
+  auto_check_on_startup: boolean;
+  repo: string;
+  current_version: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_notes: string;
+  pub_date: string | null;
+  release_url: string;
+  asset_name: string | null;
+  asset_download_url: string | null;
+  asset_api_url: string | null;
+  asset_sha256: string | null;
+  signature: string | null;
+  has_in_place_signature: boolean;
+  manifest_url: string | null;
+  source: string;
+  error: string | null;
+}
+
+export interface UpdaterProgressEvent {
+  stage: string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  percent: number | null;
 }
 

@@ -7,12 +7,14 @@ pub mod instrument;
 pub mod ir;
 pub mod logger;
 pub mod project;
+pub mod updater;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 use std::sync::Mutex;
 
 use crate::analysis::eis::parse_circuit;
+use crate::ingest::biologic::ExperimentChain;
 use crate::ir::{DatasetSummary, ElectrochemDataset, ParamSource, Technique};
 
 #[cfg(feature = "gui")]
@@ -20,12 +22,15 @@ use std::path::PathBuf;
 #[cfg(feature = "gui")]
 use std::sync::Arc;
 #[cfg(feature = "gui")]
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
+#[cfg(feature = "gui")]
+use crate::analysis::chain::{analyze_experiment_chain, ChainAnalysisResult};
 #[cfg(feature = "gui")]
 use crate::analysis::cv_kinetics::{
-    auto_pick_peaks, pick_peak_by_point, pick_peaks_by_box, pick_peaks_by_line, run_dunns_method,
-    run_ecsa, run_kinetics_analysis, run_trasatti, CvCurveInput, CvPeak, DunnResult, EcsaResult,
-    GroupKineticsResult, KineticsParams, TrasattiResult,
+    auto_pick_peaks_with_options, pick_peak_by_point, pick_peaks_by_box, pick_peaks_by_line,
+    run_dunns_method, run_ecsa, run_kinetics_analysis, run_trasatti, CvCurveInput, CvPeak,
+    CvPeakSearchOptions, DunnResult, EcsaResult, GroupKineticsResult, KineticsParams,
+    TrasattiResult,
 };
 #[cfg(feature = "gui")]
 use crate::analysis::eis::{
@@ -51,6 +56,10 @@ use crate::export::wysiwyg::{save_wysiwyg_export, WysiwygFormat};
 #[cfg(feature = "gui")]
 use crate::export::{export_batch_datasets, export_dataset, BatchExportReport, ExportOptions};
 #[cfg(feature = "gui")]
+use crate::ingest::biologic::{
+    match_mps_sequence_files, parse_mps_sequence, ExperimentChainNode,
+};
+#[cfg(feature = "gui")]
 use crate::ingest::generic_text::{inspect_text_file, CustomImportProfile, TextPreview};
 #[cfg(feature = "gui")]
 use crate::ingest::load_dataset;
@@ -68,11 +77,17 @@ use crate::project::{
     load_project_file, relocate_project_dataset, save_project_file, MissingProjectFile,
     ProjectFile, ProjectLoadResult,
 };
+#[cfg(feature = "gui")]
+use crate::updater::{
+    check_for_updates, download_installer_streaming, open_release_url, UpdateCheckResult,
+    UpdaterConfigStore, UpdaterSettings,
+};
 
 /// In-memory workspace state shared across Tauri IPC commands, Watch Folder, and live streaming.
 #[derive(Default)]
 pub struct WorkspaceState {
     pub datasets: Mutex<BTreeMap<String, ElectrochemDataset>>,
+    pub chains: Mutex<HashMap<String, ExperimentChain>>,
 }
 
 impl WorkspaceState {
@@ -191,6 +206,9 @@ impl WorkspaceState {
     pub fn clear_all(&self) {
         let mut map = crate::error::lock_unpoisoned(&self.datasets);
         map.clear();
+        drop(map);
+        let mut chains = crate::error::lock_unpoisoned(&self.chains);
+        chains.clear();
     }
 }
 
@@ -476,7 +494,7 @@ pub fn build_demo_datasets() -> Vec<ElectrochemDataset> {
 mod tauri_commands {
     use super::*;
     use crate::logger::{
-        global_logger, log_debug, log_error, log_info, LogCategory, LogEntry,
+        global_logger, log_debug, log_error, log_info, log_warn, LogCategory, LogEntry,
     };
     use std::time::Instant;
     use tauri::{AppHandle, State};
@@ -622,10 +640,11 @@ mod tauri_commands {
         .await
     }
 
-    fn collect_cv_curves(
+    fn collect_cv_curves_internal(
         ids: &[String],
         cycle_id: Option<u32>,
         cycle_by_dataset: Option<&BTreeMap<String, u32>>,
+        lock_single_cycle: bool,
         state: &WorkspaceState,
     ) -> Result<Vec<CvCurveInput>, String> {
         let map = crate::error::lock_unpoisoned(&state.datasets);
@@ -634,9 +653,13 @@ mod tauri_commands {
             let ds = map
                 .get(id)
                 .ok_or_else(|| format!("Dataset '{id}' not found"))?;
-            let resolved_cid = cycle_by_dataset
+            let mut resolved_cid = cycle_by_dataset
                 .and_then(|m| m.get(id).copied())
                 .or(cycle_id);
+            // Force single-cycle target (defaulting to the last/most stable cycle) for peak picking
+            if lock_single_cycle && resolved_cid.is_none() {
+                resolved_cid = ds.unique_cycles().last().copied();
+            }
             let (v, i) = if let Some(cid) = resolved_cid {
                 let mut fv = Vec::new();
                 let mut fi = Vec::new();
@@ -657,6 +680,7 @@ mod tauri_commands {
             curves.push(CvCurveInput {
                 id: ds.id.clone(),
                 scan_rate_v_s: ds.metadata.scan_rate_v_s.unwrap_or(0.01),
+                cycle_number: resolved_cid,
                 potential_v: v,
                 current_a: i,
             });
@@ -664,23 +688,52 @@ mod tauri_commands {
         Ok(curves)
     }
 
+    fn collect_cv_curves(
+        ids: &[String],
+        cycle_id: Option<u32>,
+        cycle_by_dataset: Option<&BTreeMap<String, u32>>,
+        state: &WorkspaceState,
+    ) -> Result<Vec<CvCurveInput>, String> {
+        collect_cv_curves_internal(ids, cycle_id, cycle_by_dataset, false, state)
+    }
+
     #[tauri::command]
+    #[allow(clippy::too_many_arguments)]
     pub async fn cv_auto_peaks_cmd(
         dataset_ids: Vec<String>,
         cycle_id: Option<u32>,
         cycle_by_dataset: Option<BTreeMap<String, u32>>,
         prominence_frac: f64,
+        e_min_v: Option<f64>,
+        e_max_v: Option<f64>,
+        min_peak_distance_mv: Option<f64>,
         state: State<'_, Arc<WorkspaceState>>,
     ) -> Result<Vec<CvPeak>, String> {
         let ws = Arc::clone(&state);
         run_blocking(move || {
             let t0 = Instant::now();
-            let curves = collect_cv_curves(&dataset_ids, cycle_id, cycle_by_dataset.as_ref(), &ws)?;
-            let peaks = auto_pick_peaks(&curves, prominence_frac);
+            let curves = collect_cv_curves_internal(
+                &dataset_ids,
+                cycle_id,
+                cycle_by_dataset.as_ref(),
+                true,
+                &ws,
+            )?;
+            let opts = CvPeakSearchOptions {
+                prominence_frac: Some(prominence_frac),
+                e_min_v,
+                e_max_v,
+                min_peak_distance_mv,
+            };
+            let peaks = auto_pick_peaks_with_options(&curves, &opts);
             log_info(
                 LogCategory::Cv,
                 Some(t0.elapsed().as_secs_f64() * 1e3),
-                format!("CV auto-peaks found {} peaks across {} curves", peaks.len(), curves.len()),
+                format!(
+                    "CV auto-peaks (single-cycle locked) found {} peaks across {} curves",
+                    peaks.len(),
+                    curves.len()
+                ),
                 None,
             );
             Ok(peaks)
@@ -699,7 +752,7 @@ mod tauri_commands {
     ) -> Result<Option<CvPeak>, String> {
         let ws = Arc::clone(&state);
         run_blocking(move || {
-            let curves = collect_cv_curves(&[dataset_id], cycle_id, None, &ws)?;
+            let curves = collect_cv_curves_internal(&[dataset_id], cycle_id, None, true, &ws)?;
             Ok(curves
                 .first()
                 .and_then(|c| pick_peak_by_point(c, target_v, target_i, &group)))
@@ -721,7 +774,8 @@ mod tauri_commands {
     ) -> Result<Vec<CvPeak>, String> {
         let ws = Arc::clone(&state);
         run_blocking(move || {
-            let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &ws)?;
+            let curves =
+                collect_cv_curves_internal(&dataset_ids, None, cycle_by_dataset.as_ref(), true, &ws)?;
             Ok(pick_peaks_by_line(&curves, x1, y1, x2, y2, &group))
         })
         .await
@@ -741,7 +795,8 @@ mod tauri_commands {
     ) -> Result<Vec<CvPeak>, String> {
         let ws = Arc::clone(&state);
         run_blocking(move || {
-            let curves = collect_cv_curves(&dataset_ids, None, cycle_by_dataset.as_ref(), &ws)?;
+            let curves =
+                collect_cv_curves_internal(&dataset_ids, None, cycle_by_dataset.as_ref(), true, &ws)?;
             Ok(pick_peaks_by_box(&curves, xmin, xmax, ymin, ymax, &group))
         })
         .await
@@ -1691,6 +1746,402 @@ mod tauri_commands {
         })
         .await
     }
+
+    // --- Experiment Chain (.mps Linked Sequence) Commands ---
+
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    pub struct ChainLoadResult {
+        pub chain: ExperimentChain,
+        pub loaded_datasets: Vec<DatasetSummary>,
+    }
+
+    #[tauri::command]
+    pub async fn load_mps_chain_cmd(
+        mps_path: String,
+        state: State<'_, Arc<WorkspaceState>>,
+    ) -> Result<ChainLoadResult, String> {
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let path = PathBuf::from(&mps_path);
+            let (declared_count, specs) = parse_mps_sequence(&path).map_err(String::from)?;
+            let matched = match_mps_sequence_files(&path, &specs);
+            let chain_stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("mps_chain")
+                .to_string();
+            let chain_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sequence.mps")
+                .to_string();
+
+            let mut loaded_datasets = Vec::new();
+            let mut nodes = Vec::new();
+
+            for (spec, file_opt) in matched {
+                let mut dataset_id = None;
+                let mut file_path = None;
+                let mut file_name = None;
+                let mut row_count = 0usize;
+                let mut has_data = false;
+                let mut ir_comp_method = spec.metadata.ir_comp_method.clone();
+                let mut ir_comp_r_ohm = spec.metadata.ir_comp_r_ohm;
+                let mut target_cycles = spec.metadata.target_cycles;
+
+                if let Some(fp) = file_opt {
+                    match load_dataset(&fp, None) {
+                        Ok(mut ds) => {
+                            if ds.metadata.technique == Technique::Generic
+                                && spec.technique != Technique::Generic
+                            {
+                                ds.metadata.technique = spec.technique;
+                            }
+                            if ds.metadata.ir_comp_method.is_none() {
+                                ds.metadata.ir_comp_method = spec.metadata.ir_comp_method.clone();
+                            }
+                            if ds.metadata.ir_comp_r_ohm.is_none() {
+                                ds.metadata.ir_comp_r_ohm = spec.metadata.ir_comp_r_ohm;
+                            }
+                            if ds.metadata.ir_comp_pct.is_none() {
+                                ds.metadata.ir_comp_pct = spec.metadata.ir_comp_pct;
+                            }
+                            if ds.metadata.i_range.is_none() {
+                                ds.metadata.i_range = spec.metadata.i_range.clone();
+                            }
+                            if ds.metadata.bandwidth.is_none() {
+                                ds.metadata.bandwidth = spec.metadata.bandwidth.clone();
+                            }
+                            if ds.metadata.target_cycles.is_none() {
+                                ds.metadata.target_cycles = spec.metadata.target_cycles;
+                            }
+                            if ds.metadata.modulo_bat_steps.is_empty()
+                                && !spec.metadata.modulo_bat_steps.is_empty()
+                            {
+                                ds.metadata.modulo_bat_steps =
+                                    spec.metadata.modulo_bat_steps.clone();
+                            }
+                            if ds.metadata.active_mass_g.is_none() {
+                                ds.metadata.active_mass_g = spec.metadata.active_mass_g;
+                            }
+                            if ds.metadata.electrode_area_cm2.is_none() {
+                                ds.metadata.electrode_area_cm2 = spec.metadata.electrode_area_cm2;
+                            }
+                            ds.paired_mps_path = Some(mps_path.clone());
+                            row_count = ds.time_s.len().max(ds.freq_hz.as_ref().map_or(0, Vec::len));
+                            has_data = row_count > 0;
+                            ir_comp_method = ds.metadata.ir_comp_method.clone();
+                            ir_comp_r_ohm = ds.metadata.ir_comp_r_ohm;
+                            target_cycles = ds.metadata.target_cycles;
+                            let summary = ws.insert(ds);
+                            dataset_id = Some(summary.id.clone());
+                            file_path = Some(fp.to_string_lossy().to_string());
+                            file_name = fp
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(str::to_string);
+                            loaded_datasets.push(summary);
+                        }
+                        Err(err) => {
+                            log_warn(
+                                LogCategory::Ingest,
+                                None,
+                                format!("Failed loading linked file in chain: {}", fp.display()),
+                                Some(err.to_string()),
+                            );
+                        }
+                    }
+                }
+
+                nodes.push(ExperimentChainNode {
+                    technique_index: spec.index,
+                    raw_name: spec.raw_name,
+                    technique: spec.technique,
+                    dataset_id,
+                    file_path,
+                    file_name,
+                    row_count,
+                    has_data,
+                    ir_comp_method,
+                    ir_comp_r_ohm,
+                    target_cycles,
+                });
+            }
+
+            let chain_id = format!("chain_{chain_stem}");
+            let chain = ExperimentChain {
+                id: chain_id.clone(),
+                name: chain_name.clone(),
+                mps_path: mps_path.clone(),
+                linked_technique_count: declared_count,
+                nodes,
+            };
+            {
+                let mut cmap = crate::error::lock_unpoisoned(&ws.chains);
+                cmap.insert(chain_id, chain.clone());
+            }
+            log_info(
+                LogCategory::Ingest,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!(
+                    "Loaded .mps chain '{chain_name}' ({} techniques, {} data files)",
+                    declared_count,
+                    loaded_datasets.len()
+                ),
+                None,
+            );
+            Ok(ChainLoadResult {
+                chain,
+                loaded_datasets,
+            })
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub fn list_experiment_chains_cmd(
+        state: State<'_, Arc<WorkspaceState>>,
+    ) -> Vec<ExperimentChain> {
+        let cmap = crate::error::lock_unpoisoned(&state.chains);
+        cmap.values().cloned().collect()
+    }
+
+    #[tauri::command]
+    pub async fn analyze_experiment_chain_cmd(
+        chain_id: String,
+        run_cnls: Option<bool>,
+        state: State<'_, Arc<WorkspaceState>>,
+    ) -> Result<ChainAnalysisResult, String> {
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let t0 = Instant::now();
+            let chain = {
+                let cmap = crate::error::lock_unpoisoned(&ws.chains);
+                cmap.get(&chain_id)
+                    .cloned()
+                    .ok_or_else(|| format!("Experiment chain '{chain_id}' not found"))?
+            };
+            let ds_map: HashMap<String, ElectrochemDataset> = {
+                let map = crate::error::lock_unpoisoned(&ws.datasets);
+                chain
+                    .nodes
+                    .iter()
+                    .filter_map(|n| n.dataset_id.as_ref())
+                    .filter_map(|did| map.get(did).map(|d| (did.clone(), d.clone())))
+                    .collect()
+            };
+            let res = analyze_experiment_chain(&chain, &ds_map, run_cnls.unwrap_or(true))
+                .map_err(String::from)?;
+            log_info(
+                LogCategory::Ipc,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!(
+                    "Chain analysis completed for '{}' (EIS delta={}, cycling={}, Rs props={})",
+                    chain.name,
+                    res.eis_comparison.is_some(),
+                    res.cycling_bridge.is_some(),
+                    res.rs_propagations.len()
+                ),
+                None,
+            );
+            Ok(res)
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn apply_chain_rs_cmd(
+        chain_id: String,
+        target_dataset_id: Option<String>,
+        rs_ohm: f64,
+        state: State<'_, Arc<WorkspaceState>>,
+    ) -> Result<Vec<DatasetSummary>, String> {
+        let ws = Arc::clone(&state);
+        run_blocking(move || {
+            let target_ids: Vec<String> = if let Some(tid) = target_dataset_id {
+                vec![tid]
+            } else {
+                let cmap = crate::error::lock_unpoisoned(&ws.chains);
+                let chain = cmap
+                    .get(&chain_id)
+                    .ok_or_else(|| format!("Experiment chain '{chain_id}' not found"))?;
+                chain
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n.technique, Technique::CV | Technique::LSV | Technique::GCD))
+                    .filter_map(|n| n.dataset_id.clone())
+                    .collect()
+            };
+
+            let mut updated = Vec::new();
+            let mut map = crate::error::lock_unpoisoned(&ws.datasets);
+            for tid in target_ids {
+                if let Some(ds) = map.get_mut(&tid) {
+                    ds.metadata.uncompensated_r_ohm = Some(rs_ohm);
+                    ds.metadata
+                        .param_sources
+                        .insert("uncompensated_r_ohm".to_string(), ParamSource::LinkedTechnique);
+                    updated.push(ds.summary());
+                }
+            }
+            Ok(updated)
+        })
+        .await
+    }
+
+    // --- GitHub Auto-Updater Commands ---
+
+    fn updater_store_for_app(app: &tauri::AppHandle) -> Result<UpdaterConfigStore, String> {
+        let dir = app
+            .path()
+            .app_config_dir()
+            .map_err(|e| format!("Failed resolving app config dir: {e}"))?;
+        Ok(UpdaterConfigStore::new(&dir))
+    }
+
+    #[tauri::command]
+    pub async fn updater_get_settings_cmd(
+        app: tauri::AppHandle,
+    ) -> Result<UpdaterSettings, String> {
+        let store = updater_store_for_app(&app)?;
+        Ok(store.get_settings(env!("CARGO_PKG_VERSION")))
+    }
+
+    #[tauri::command]
+    pub async fn updater_save_settings_cmd(
+        app: tauri::AppHandle,
+        token: Option<String>,
+        clear_token: bool,
+        auto_check_on_startup: bool,
+    ) -> Result<UpdaterSettings, String> {
+        let store = updater_store_for_app(&app)?;
+        run_blocking(move || {
+            store
+                .save_settings(
+                    token,
+                    clear_token,
+                    auto_check_on_startup,
+                    env!("CARGO_PKG_VERSION"),
+                )
+                .map_err(String::from)
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn updater_check_cmd(app: tauri::AppHandle) -> Result<UpdateCheckResult, String> {
+        let store = updater_store_for_app(&app)?;
+        run_blocking(move || {
+            let token = store.get_token();
+            let res = check_for_updates(env!("CARGO_PKG_VERSION"), token.as_deref());
+            log_info(
+                LogCategory::Ipc,
+                None,
+                format!(
+                    "Updater check ({}): current={}, latest={:?}, available={}",
+                    res.source, res.current_version, res.latest_version, res.update_available
+                ),
+                res.error.clone(),
+            );
+            Ok(res)
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn updater_download_installer_cmd(
+        app: tauri::AppHandle,
+        url: String,
+        api_asset_url: Option<String>,
+        expected_sha256: Option<String>,
+        target_path: String,
+    ) -> Result<String, String> {
+        let store = updater_store_for_app(&app)?;
+        let app_handle = app.clone();
+        run_blocking(move || {
+            let token = store.get_token();
+            download_installer_streaming(
+                &url,
+                api_asset_url.as_deref(),
+                token.as_deref(),
+                expected_sha256.as_deref(),
+                &PathBuf::from(&target_path),
+                move |evt| {
+                    let _ = app_handle.emit("updater-progress", evt);
+                },
+            )
+            .map_err(String::from)
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn updater_install_in_place_cmd(
+        app: tauri::AppHandle,
+        manifest_url: String,
+    ) -> Result<bool, String> {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            use tauri_plugin_updater::UpdaterExt;
+            let parsed_url = manifest_url
+                .parse::<tauri::Url>()
+                .map_err(|e| format!("Invalid updater manifest URL: {e}"))?;
+            let mut builder = app
+                .updater_builder()
+                .endpoints(vec![parsed_url])
+                .map_err(|e| format!("Failed configuring updater endpoint: {e}"))?;
+            if let Ok(store) = updater_store_for_app(&app) {
+                if let Some(tok) = store.get_token() {
+                    builder = builder
+                        .header("Authorization", format!("Bearer {tok}"))
+                        .map_err(|e| format!("Failed setting updater auth header: {e}"))?;
+                }
+            }
+            let updater = builder
+                .build()
+                .map_err(|e| format!("Failed initializing updater: {e}"))?;
+            let update = updater
+                .check()
+                .await
+                .map_err(|e| format!("Updater check failed: {e}"))?;
+            let Some(update) = update else {
+                return Ok(false);
+            };
+            let app_handle = app.clone();
+            let mut downloaded: u64 = 0;
+            update
+                .download_and_install(
+                    move |chunk_len, total| {
+                        downloaded += chunk_len as u64;
+                        let pct = total.map(|t| ((downloaded as f64 / t as f64) * 100.0).min(100.0));
+                        let _ = app_handle.emit(
+                            "updater-progress",
+                            crate::updater::UpdaterProgressEvent {
+                                stage: "downloading".to_string(),
+                                downloaded_bytes: downloaded,
+                                total_bytes: total,
+                                percent: pct,
+                            },
+                        );
+                    },
+                    || {},
+                )
+                .await
+                .map_err(|e| format!("In-place update failed: {e}"))?;
+            app.restart();
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = (app, manifest_url);
+            Err("In-place updater is desktop-only.".to_string())
+        }
+    }
+
+    #[tauri::command]
+    pub async fn updater_open_url_cmd(url: String) -> Result<bool, String> {
+        run_blocking(move || open_release_url(&url).map(|_| true).map_err(String::from)).await
+    }
 }
 
 /// Unified single entry point for Windows desktop and iOS mobile (`aarch64-apple-ios`).
@@ -1701,9 +2152,20 @@ pub fn run() {
     let hub = Arc::new(InstrumentHubManager::new(Arc::clone(&autolab)));
     let watcher = Arc::new(WatchFolderManager::default());
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_fs::init());
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let mut updater_builder = tauri_plugin_updater::Builder::new();
+        if let Some(pk) = option_env!("TAURI_UPDATER_PUBKEY").filter(|s| !s.trim().is_empty()) {
+            updater_builder = updater_builder.pubkey(pk);
+        }
+        builder = builder.plugin(updater_builder.build());
+    }
+
+    builder
         .setup(|app| {
             let handle = app.handle().clone();
             crate::logger::global_logger().set_sink(move |entry| {
@@ -1787,6 +2249,16 @@ pub fn run() {
             tauri_commands::get_app_logs_cmd,
             tauri_commands::clear_app_logs_cmd,
             tauri_commands::export_app_logs_cmd,
+            tauri_commands::load_mps_chain_cmd,
+            tauri_commands::list_experiment_chains_cmd,
+            tauri_commands::analyze_experiment_chain_cmd,
+            tauri_commands::apply_chain_rs_cmd,
+            tauri_commands::updater_get_settings_cmd,
+            tauri_commands::updater_save_settings_cmd,
+            tauri_commands::updater_check_cmd,
+            tauri_commands::updater_download_installer_cmd,
+            tauri_commands::updater_install_in_place_cmd,
+            tauri_commands::updater_open_url_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("Failed to launch ElectroChem Studio Tauri runtime");

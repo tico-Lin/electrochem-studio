@@ -45,6 +45,7 @@ fn cv_kinetics_recovers_dunn_b_randles_laviron_within_0_1_pct() {
         dunn_curves.push(CvCurveInput {
             id: format!("cv_{sr}"),
             scan_rate_v_s: sr,
+            cycle_number: None,
             potential_v: v,
             current_a: i,
         });
@@ -112,6 +113,7 @@ fn cv_kinetics_recovers_dunn_b_randles_laviron_within_0_1_pct() {
             CvPeak {
                 curve_id: format!("rs_{sr}"),
                 scan_rate_v_s: sr,
+                cycle_number: None,
                 group: "A".into(),
                 polarity: PeakPolarity::Anodic,
                 potential_v: 0.45,

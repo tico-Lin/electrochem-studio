@@ -37,6 +37,7 @@ fn cv_interactive_pickers_and_validity_guards() {
         curves.push(CvCurveInput {
             id: format!("cv_{sr}"),
             scan_rate_v_s: sr,
+            cycle_number: None,
             potential_v: v,
             current_a: i,
         });

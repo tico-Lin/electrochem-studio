@@ -1,15 +1,28 @@
-import React from "react";
-import { CheckSquare, FileSpreadsheet, Link2, Square, Trash2, UploadCloud } from "lucide-react";
+import React, { useState } from "react";
+import {
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  FileSpreadsheet,
+  GitBranch,
+  Link2,
+  Square,
+  Trash2,
+  UploadCloud,
+} from "lucide-react";
 import { useI18n } from "../i18n";
-import type { DatasetSummary } from "../types/electrochem";
+import type { DatasetSummary, ExperimentChain } from "../types/electrochem";
 
 interface ProjectExplorerProps {
   datasets: DatasetSummary[];
+  chains?: ExperimentChain[];
+  activeChainId?: string | null;
   activeId: string | null;
   selectedIds: string[];
   activeCycleByDataset: Record<string, number | "all">;
   isDragging?: boolean;
   onSelectActive: (id: string) => void;
+  onSelectChain?: (chainId: string) => void;
   onToggleMultiSelect: (id: string) => void;
   onRemoveDataset: (id: string) => void;
   onSelectDatasetCycle: (datasetId: string, cycle: number | "all") => void;
@@ -19,11 +32,14 @@ interface ProjectExplorerProps {
 
 export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
   datasets,
+  chains = [],
+  activeChainId = null,
   activeId,
   selectedIds,
   activeCycleByDataset,
   isDragging = false,
   onSelectActive,
+  onSelectChain,
   onToggleMultiSelect,
   onRemoveDataset,
   onSelectDatasetCycle,
@@ -31,7 +47,16 @@ export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
   onImportClick,
 }) => {
   const { t } = useI18n();
+  const [expandedChains, setExpandedChains] = useState<Record<string, boolean>>({});
   const activeDs = datasets.find((d) => d.id === activeId) ?? null;
+
+  const chainedDatasetIds = new Set<string>();
+  for (const ch of chains) {
+    for (const n of ch.nodes) {
+      if (n.dataset_id) chainedDatasetIds.add(n.dataset_id);
+    }
+  }
+  const standaloneDatasets = datasets.filter((d) => !chainedDatasetIds.has(d.id));
 
   return (
     <aside className="ec-panel flex flex-col h-full border-r overflow-hidden">
@@ -65,15 +90,94 @@ export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
         </span>
       </button>
 
-      {/* Dataset tree with independent per-dataset cycle selectors */}
-      <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-1">
-        {datasets.length === 0 ? (
+      {/* Dataset tree with collapsible .mps Experiment Chains & independent per-dataset cycle selectors */}
+      <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-1.5">
+        {chains.map((chain) => {
+          const isOpen = expandedChains[chain.id] !== false;
+          const isChainActive = activeChainId === chain.id;
+          return (
+            <div
+              key={chain.id}
+              data-testid={`chain-tree-${chain.id}`}
+              className="rounded-md border overflow-hidden"
+              style={{
+                borderColor: isChainActive ? "var(--ec-accent)" : "var(--ec-border)",
+                backgroundColor: isChainActive ? "var(--ec-surface-elevated)" : "transparent",
+              }}
+            >
+              <div
+                onClick={() => onSelectChain?.(chain.id)}
+                className="px-2 py-1.5 flex items-center gap-1.5 cursor-pointer"
+              >
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setExpandedChains((prev) => ({ ...prev, [chain.id]: !isOpen }));
+                  }}
+                  className="p-0.5 cursor-pointer shrink-0"
+                >
+                  {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                </button>
+                <GitBranch size={13} style={{ color: "var(--ec-accent)" }} className="shrink-0" />
+                <span className="text-xs font-semibold truncate flex-1">{chain.name}</span>
+                <span
+                  className="text-[9px] font-mono px-1 rounded"
+                  style={{ backgroundColor: "var(--ec-bg)", color: "var(--ec-accent)" }}
+                >
+                  {chain.nodes.length}
+                </span>
+              </div>
+              {isOpen && (
+                <div className="pl-5 pr-1.5 pb-1.5 space-y-1">
+                  {chain.nodes.map((node) => {
+                    const ds = node.dataset_id
+                      ? datasets.find((d) => d.id === node.dataset_id)
+                      : null;
+                    const isNodeActive = Boolean(ds && ds.id === activeId && !activeChainId);
+                    return (
+                      <div
+                        key={`${chain.id}-${node.technique_index}`}
+                        onClick={() => {
+                          if (ds) onSelectActive(ds.id);
+                        }}
+                        className="rounded border px-2 py-1 text-[11px] flex items-center justify-between gap-1 cursor-pointer"
+                        style={{
+                          borderColor: isNodeActive ? "var(--ec-accent)" : "var(--ec-border)",
+                          backgroundColor: isNodeActive ? "var(--ec-surface-elevated)" : "var(--ec-bg)",
+                          opacity: ds ? 1 : 0.6,
+                        }}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className="font-mono text-[9px] font-bold"
+                            style={{ color: "var(--ec-accent)" }}
+                          >
+                            {node.technique_index}
+                          </span>
+                          <span className="truncate font-medium">
+                            {ds?.name ?? node.file_name ?? node.raw_name}
+                          </span>
+                        </div>
+                        <span className="text-[9px] font-mono shrink-0" style={{ color: "var(--ec-text-muted)" }}>
+                          {node.technique}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {datasets.length === 0 && chains.length === 0 ? (
           <div className="text-xs text-center py-8" style={{ color: "var(--ec-text-muted)" }}>
             {t("explorer.empty")}
           </div>
         ) : (
-          datasets.map((ds) => {
-            const isActive = ds.id === activeId;
+          standaloneDatasets.map((ds) => {
+            const isActive = ds.id === activeId && !activeChainId;
             const isChecked = selectedIds.includes(ds.id);
             const dsCycle = activeCycleByDataset[ds.id] ?? "all";
             const lastCycle = ds.cycles.length > 0 ? ds.cycles[ds.cycles.length - 1] : null;

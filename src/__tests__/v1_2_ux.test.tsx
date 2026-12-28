@@ -61,6 +61,10 @@ const SAMPLE_DIAG_PARAMS: Record<string, Record<string, string | number>> = {
     unit: "mV/s",
     diff_pct: 400.0,
   },
+  "diag.CHAIN_OHMIC_GROWTH": { delta_rs_ohm: 3.1, delta_rs_pct: 62.0 },
+  "diag.CHAIN_INTERFACIAL_DEGRADATION": { delta_rct_ohm: 15.2, delta_rct_pct: 76.0 },
+  "diag.CHAIN_STABLE_INTERFACE": { delta_rs_pct: 2.5, delta_rct_pct: 4.1 },
+  "diag.CHAIN_RS_PROPAGATED": { rs_ohm: 5.25, source: "CellA_01_PEIS", count: 2 },
 };
 
 describe("v1.2.0 Structured 4-Language Diagnostics Engine", () => {

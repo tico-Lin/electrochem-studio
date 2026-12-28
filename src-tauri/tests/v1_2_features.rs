@@ -467,6 +467,7 @@ fn structured_diagnostics_emit_canonical_codes_and_params() {
         .map(|&v| CvPeak {
             curve_id: format!("cv_{v}"),
             scan_rate_v_s: v,
+            cycle_number: None,
             group: "A".to_string(),
             polarity: PeakPolarity::Anodic,
             potential_v: 0.45 + 0.05 * v.ln(),

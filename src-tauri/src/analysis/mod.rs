@@ -1,3 +1,4 @@
+pub mod chain;
 pub mod cv_kinetics;
 pub mod eis;
 pub mod gcd_battery;

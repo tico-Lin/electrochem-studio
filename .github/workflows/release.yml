@@ -108,10 +108,25 @@ jobs:
         run: npm ci
 
       - name: Build Tauri v2 Windows installers (NSIS .exe & WiX .msi)
-        run: npx tauri build --bundles nsis,msi
-
-      - name: Stage Windows release assets and SHA-256 checksums
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+        run: |
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            Write-Host "Signing key detected: enabling Tauri updater signature artifacts."
+            npx tauri build --bundles nsis,msi --config '{"bundle":{"createUpdaterArtifacts":true}}'
+          } else {
+            Write-Host "No TAURI_SIGNING_PRIVATE_KEY configured: building standard unsigned installers + latest.json manifest."
+            npx tauri build --bundles nsis,msi
+          }
+
+      - name: Stage Windows release assets, SHA-256 checksums, and latest.json updater manifest
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REPO: ${{ github.repository }}
         run: |
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           $exeFiles = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*.exe"
@@ -120,11 +135,42 @@ jobs:
           if (-not $msiFiles) { throw "No WiX .msi installer found!" }
           Copy-Item $exeFiles.FullName release-assets/
           Copy-Item $msiFiles.FullName release-assets/
+          $sigFiles = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*.sig" -ErrorAction SilentlyContinue
+          if ($sigFiles) { Copy-Item $sigFiles.FullName release-assets/ }
+
+          $primaryExe = $exeFiles | Sort-Object Name | Select-Object -First 1
+          $exeName = $primaryExe.Name
+          $exeHash = (Get-FileHash $primaryExe.FullName -Algorithm SHA256).Hash.ToLower()
+          $sigContent = ""
+          $sigPath = Join-Path "src-tauri/target/release/bundle/nsis" "$exeName.sig"
+          if (Test-Path $sigPath) {
+            $sigContent = (Get-Content -Raw -Path $sigPath).Trim()
+          }
+          $pkg = Get-Content -Raw "package.json" | ConvertFrom-Json
+          $rawTag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "v$($pkg.version)" }
+          $ver = $rawTag.TrimStart("v", "V")
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $dlUrl = "https://github.com/$($env:REPO)/releases/download/$rawTag/$exeName"
+          $manifest = [ordered]@{
+            version = $ver
+            notes = "ElectroChem Studio $rawTag"
+            pub_date = $pubDate
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                url = $dlUrl
+                signature = $sigContent
+                sha256 = $exeHash
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 release-assets/latest.json
+
           Get-ChildItem release-assets | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
           } | Set-Content -Encoding UTF8 release-assets/SHA256SUMS.txt
           Get-ChildItem release-assets | Format-Table Name, Length
+          Get-Content release-assets/latest.json
 
       - name: Upload Windows installers artifact
         uses: actions/upload-artifact@v4
@@ -237,6 +283,7 @@ jobs:
           ### Included Assets
           - Windows NSIS installer (\`*.exe\`, 4-language installer, zero Python runtime)
           - Windows WiX installer (\`*.msi\`)
+          - \`latest.json\` (auto-updater manifest with SHA-256 and optional signature)
           - \`SHA256SUMS.txt\`
           EOF
           if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then

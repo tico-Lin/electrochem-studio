@@ -2,15 +2,19 @@ import React, { useEffect, useState } from "react";
 import { Activity, Camera, Clock, Lock, Pause, Radio, Zap } from "lucide-react";
 import { useI18n, type TranslationKey } from "../i18n";
 import type {
+  ChainAnalysisResult,
   DatasetSummary,
   DisplayUnitPrefs,
   EisBodeSpectrum,
+  ExperimentChain,
+  GcdNormBasis,
   LiveNowPlayingState,
   WysiwygFormat,
 } from "../types/electrochem";
 import type { AnalysisResultsBundle, AnalysisTab } from "./AnalysisWorkbench";
 import { HelpTooltip } from "./HelpTooltip";
 import { ScientificChart, type PeakGroupId, type PlotTrace } from "./ScientificChart";
+import { ChainView } from "./views/ChainView";
 import {
   GcdCyclingView,
   GcdDqDvView,
@@ -122,9 +126,20 @@ interface PlotDeckProps {
   activeSubTab: string;
   onChangeSubTab: (subTab: string) => void;
   activeDataset: DatasetSummary | null;
+  activeChain?: ExperimentChain | null;
+  activeChainAnalysis?: ChainAnalysisResult | null;
+  chainBusy?: boolean;
+  onRunChainAnalysis?: (chainId: string, runCnls: boolean) => void;
+  onApplyChainRs?: (chainId: string, targetDatasetId: string | null, rsOhm: number) => void;
+  onSelectChainDataset?: (datasetId: string) => void;
+  gcdNormBasis?: GcdNormBasis;
   activeCycleValue?: number | "all";
   onChangeActiveCycle?: (cyc: number | "all") => void;
   datasetNamesById?: Record<string, string>;
+  cvDatasets?: DatasetSummary[];
+  highlightedCurveId?: string | null;
+  onHighlightCurve?: (curveId: string | null) => void;
+  onLockAllCvCycle?: (mode: "last" | number) => void;
   results: AnalysisResultsBundle;
   bodeSpectrum: EisBodeSpectrum | null;
   traces: PlotTrace[];
@@ -139,6 +154,10 @@ interface PlotDeckProps {
   onChangePeakGroup: (g: PeakGroupId) => void;
   onChangePeakRowGroup?: (idx: number, newGroup: string) => void;
   onCreatePeakGroup?: (newGroup: string, assignToIdx?: number) => void;
+  onRenamePeakGroup?: (oldName: string, newName: string) => void;
+  onClearPeakGroup?: (groupName: string) => void;
+  onBatchMovePeaks?: (indices: number[], targetGroup: string) => void;
+  onBatchDeletePeaks?: (indices: number[]) => void;
   onClearPeaks: () => void;
   onDeletePeak: (idx: number) => void;
   onPickPoint: (xv: number, yv: number, g: PeakGroupId) => void;
@@ -158,9 +177,20 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
   activeSubTab,
   onChangeSubTab,
   activeDataset,
+  activeChain = null,
+  activeChainAnalysis = null,
+  chainBusy = false,
+  onRunChainAnalysis,
+  onApplyChainRs,
+  onSelectChainDataset,
+  gcdNormBasis = "mass",
   activeCycleValue = "all",
   onChangeActiveCycle,
   datasetNamesById = {},
+  cvDatasets = [],
+  highlightedCurveId = null,
+  onHighlightCurve,
+  onLockAllCvCycle,
   results,
   bodeSpectrum,
   traces,
@@ -175,6 +205,10 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
   onChangePeakGroup,
   onChangePeakRowGroup,
   onCreatePeakGroup,
+  onRenamePeakGroup,
+  onClearPeakGroup,
+  onBatchMovePeaks,
+  onBatchDeletePeaks,
   onClearPeaks,
   onDeletePeak,
   onPickPoint,
@@ -219,6 +253,10 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
       metadata={activeDataset?.metadata ?? null}
       equalAspect={equalAspect}
       isCvMode={analysisTab === "cv"}
+      cvDatasets={cvDatasets}
+      highlightedCurveId={highlightedCurveId}
+      onHighlightCurve={onHighlightCurve}
+      onLockAllCvCycle={onLockAllCvCycle}
       activeCycles={activeDataset?.cycles ?? []}
       activeCycleValue={activeCycleValue}
       onChangeActiveCycle={onChangeActiveCycle}
@@ -229,6 +267,10 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
       onChangePeakGroup={onChangePeakGroup}
       onChangePeakRowGroup={onChangePeakRowGroup}
       onCreatePeakGroup={onCreatePeakGroup}
+      onRenamePeakGroup={onRenamePeakGroup}
+      onClearPeakGroup={onClearPeakGroup}
+      onBatchMovePeaks={onBatchMovePeaks}
+      onBatchDeletePeaks={onBatchDeletePeaks}
       onClearPeaks={onClearPeaks}
       onDeletePeak={onDeletePeak}
       originalCount={renderMeta.original}
@@ -241,20 +283,39 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
   );
 
   const renderDeckBody = () => {
+    if (activeChain) {
+      return (
+        <ChainView
+          chain={activeChain}
+          analysis={activeChainAnalysis}
+          busy={chainBusy}
+          onRunAnalysis={(cid, runCnls) => onRunChainAnalysis?.(cid, runCnls)}
+          onApplyRs={(cid, tid, rs) => onApplyChainRs?.(cid, tid, rs)}
+          onSelectDataset={(did) => onSelectChainDataset?.(did)}
+        />
+      );
+    }
+
     if (analysisTab === "gcd") {
       switch (resolvedTab) {
         case "cycling":
-          return <GcdCyclingView gcd={results.gcd} />;
+          return <GcdCyclingView gcd={results.gcd} normBasis={gcdNormBasis} />;
         case "ir_drop":
           return <GcdIrDropView dataset={activeDataset} gcd={results.gcd} />;
         case "plateaus":
-          return <GcdPlateauView gcd={results.gcd} />;
+          return <GcdPlateauView gcd={results.gcd} normBasis={gcdNormBasis} />;
         case "dqdv":
-          return <GcdDqDvView gcd={results.gcd} />;
+          return <GcdDqDvView gcd={results.gcd} normBasis={gcdNormBasis} />;
         case "ragone":
-          return <GcdRagoneRweView gcd={results.gcd} />;
+          return <GcdRagoneRweView gcd={results.gcd} normBasis={gcdNormBasis} />;
         case "table":
-          return <GcdFullTableView gcd={results.gcd} onOpenExport={onOpenExport} />;
+          return (
+            <GcdFullTableView
+              gcd={results.gcd}
+              normBasis={gcdNormBasis}
+              onOpenExport={onOpenExport}
+            />
+          );
         default:
           return renderRawScientific();
       }

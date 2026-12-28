@@ -388,6 +388,7 @@ fn zero_panic_fuzzing_on_corrupted_empty_and_nan_inputs() {
         &[CvCurveInput {
             id: "empty".to_string(),
             scan_rate_v_s: 0.01,
+            cycle_number: None,
             potential_v: vec![f64::NAN],
             current_a: vec![f64::INFINITY],
         }],
