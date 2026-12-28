@@ -10,8 +10,11 @@ pub use autolab_bridge::{
     LiveMeasurementConfig, LiveStreamUpdate,
 };
 pub use biologic_bridge::{
-    generate_biologic_mps, probe_biologic_environment, virtual_potentiostat_capabilities,
-    BioLogicProbeResult,
+    build_olecom_capabilities_from_discovery, extract_server_exe_path, generate_biologic_mps,
+    probe_biologic_environment, query_biologic_olecom_capabilities, register_biologic_olecom,
+    validate_eclab_exe_path, virtual_potentiostat_capabilities, BioLogicProbeResult,
+    OleComDiscoveredChannel, OleComDiscoveredDevice, OleComDiscoveryPayload,
+    OleComRegistrationResult,
 };
 pub use hal::{
     builtin_recipe_presets, load_recipe_file, save_recipe_file, ChannelCapabilities,

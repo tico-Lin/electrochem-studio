@@ -16,6 +16,7 @@ pub enum InstrumentState {
     Idle,
     Armed,
     Running,
+    Paused,
     Fault,
 }
 
@@ -48,6 +49,18 @@ pub struct ChannelCapabilities {
     pub points_streamed: usize,
     #[serde(default)]
     pub progress_pct: f64,
+    #[serde(default)]
+    pub device_index: Option<u32>,
+    #[serde(default)]
+    pub hardware_channel_index: Option<u32>,
+    #[serde(default)]
+    pub device_model: Option<String>,
+    #[serde(default)]
+    pub device_serial: Option<String>,
+    #[serde(default)]
+    pub channel_serial: Option<String>,
+    #[serde(default)]
+    pub is_online: Option<bool>,
 }
 
 /// Device-level capability descriptor returned upon driver connection.
@@ -310,11 +323,13 @@ impl SafetyInterlock {
                 code: "instErr.CONNECT_FIRST".to_string(),
                 detail: format!("Ch{}", channel.channel_id),
             }),
-            InstrumentState::Running | InstrumentState::Armed => violations.push(SafetyViolation {
-                step_index: None,
-                code: "instErr.CHANNEL_BUSY".to_string(),
-                detail: format!("Ch{}", channel.channel_id),
-            }),
+            InstrumentState::Running | InstrumentState::Armed | InstrumentState::Paused => {
+                violations.push(SafetyViolation {
+                    step_index: None,
+                    code: "instErr.CHANNEL_BUSY".to_string(),
+                    detail: format!("Ch{}", channel.channel_id),
+                });
+            }
             InstrumentState::Fault => violations.push(SafetyViolation {
                 step_index: None,
                 code: "instErr.CHANNEL_FAULT".to_string(),

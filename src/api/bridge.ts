@@ -37,6 +37,7 @@ import type {
   LogEntry,
   LsvTafelResult,
   MissingProjectFile,
+  OleComRegistrationResult,
   PhysicalMetadata,
   ProjectFile,
   ProjectLoadResult,
@@ -138,6 +139,16 @@ export async function pickDllFileNative(): Promise<string | null> {
   const selected = await open({
     multiple: false,
     filters: [{ name: "BioLogic EClib64 DLL", extensions: ["dll"] }],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected[0] ?? null : selected;
+}
+
+export async function pickExeFileNative(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "BioLogic EC-Lab Executable (EClab.exe)", extensions: ["exe"] }],
   });
   if (!selected) return null;
   return Array.isArray(selected) ? selected[0] ?? null : selected;
@@ -595,6 +606,12 @@ export const backend = {
 
   halLoadRecipe: (path: string): Promise<ExperimentSequence> =>
     invoke("hal_load_recipe_cmd", { path }),
+
+  registerBiologicOlecom: (
+    eclabExePath: string,
+    unregister = false
+  ): Promise<OleComRegistrationResult> =>
+    invoke("register_biologic_olecom_cmd", { eclabExePath, unregister }),
 
   // --- Diagnostic & Performance Telemetry Logger ---
 

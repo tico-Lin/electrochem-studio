@@ -65,10 +65,11 @@ use crate::ingest::generic_text::{inspect_text_file, CustomImportProfile, TextPr
 use crate::ingest::load_dataset;
 #[cfg(feature = "gui")]
 use crate::instrument::{
-    builtin_recipe_presets, load_recipe_file, save_recipe_file, AutolabBridgeManager,
-    ConnectionMode, ExperimentSequence, HalConnectRequest, HalEnvironmentProbe, HalHubStatus,
-    InstrumentBridgeStatus, InstrumentHubManager, InstrumentSessionStatus, LiveMeasurementConfig,
-    SafetyCheckReport, WatchFolderManager, WatchFolderStatus,
+    builtin_recipe_presets, load_recipe_file, register_biologic_olecom, save_recipe_file,
+    AutolabBridgeManager, ConnectionMode, ExperimentSequence, HalConnectRequest,
+    HalEnvironmentProbe, HalHubStatus, InstrumentBridgeStatus, InstrumentHubManager,
+    InstrumentSessionStatus, LiveMeasurementConfig, OleComRegistrationResult, SafetyCheckReport,
+    WatchFolderManager, WatchFolderStatus,
 };
 #[cfg(feature = "gui")]
 use crate::ir::{DownsampledSeries, PhysicalMetadata};
@@ -1725,6 +1726,14 @@ mod tauri_commands {
         run_blocking(move || load_recipe_file(&PathBuf::from(&path)).map_err(String::from)).await
     }
 
+    #[tauri::command]
+    pub async fn register_biologic_olecom_cmd(
+        eclab_exe_path: String,
+        unregister: bool,
+    ) -> Result<OleComRegistrationResult, String> {
+        run_blocking(move || Ok(register_biologic_olecom(&eclab_exe_path, unregister))).await
+    }
+
     // --- Diagnostic & Performance Telemetry Logger Commands ---
 
     #[tauri::command]
@@ -2246,6 +2255,7 @@ pub fn run() {
             tauri_commands::hal_builtin_recipes_cmd,
             tauri_commands::hal_save_recipe_cmd,
             tauri_commands::hal_load_recipe_cmd,
+            tauri_commands::register_biologic_olecom_cmd,
             tauri_commands::get_app_logs_cmd,
             tauri_commands::clear_app_logs_cmd,
             tauri_commands::export_app_logs_cmd,

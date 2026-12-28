@@ -734,7 +734,13 @@ export interface ProjectLoadResult {
 // v1.5.0 Universal Open Instrument Hub (HAL) Types
 // =========================================================================
 
-export type InstrumentState = "Disconnected" | "Idle" | "Armed" | "Running" | "Fault";
+export type InstrumentState =
+  | "Disconnected"
+  | "Idle"
+  | "Armed"
+  | "Running"
+  | "Paused"
+  | "Fault";
 
 export type DriverKind =
   | "VirtualPotentiostat"
@@ -755,6 +761,12 @@ export interface ChannelCapabilities {
   current_step_index?: number | null;
   points_streamed?: number;
   progress_pct?: number;
+  device_index?: number | null;
+  hardware_channel_index?: number | null;
+  device_model?: string | null;
+  device_serial?: string | null;
+  channel_serial?: string | null;
+  is_online?: boolean | null;
 }
 
 export interface DeviceCapabilities {
@@ -837,9 +849,26 @@ export interface BioLogicProbeResult {
   olecom_supported_platform: boolean;
   olecom_available: boolean;
   detected_eclab_exe: string | null;
+  olecom_registered_64bit: boolean;
+  olecom_registered_32bit: boolean;
+  olecom_registered: boolean;
+  olecom_clsid: string | null;
+  olecom_registered_server_path: string | null;
+  eclab_process_running: boolean;
+  olecom_preflight_detail: string | null;
   eclib_supported_platform: boolean;
   eclib_available: boolean;
   detected_eclib_dll: string | null;
+}
+
+export interface OleComRegistrationResult {
+  ok: boolean;
+  cancelled_by_user: boolean;
+  action: "register" | "unregister" | string;
+  target_path: string;
+  message_code: string;
+  detail: string | null;
+  probe: BioLogicProbeResult;
 }
 
 export interface DriverPluginManifest {

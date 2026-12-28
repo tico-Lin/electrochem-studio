@@ -28,6 +28,7 @@ import {
   backend,
   isTauriRuntime,
   pickDllFileNative,
+  pickExeFileNative,
   pickFolderNative,
   pickNoxFileNative,
   pickRecipeOpenNative,
@@ -70,6 +71,8 @@ export interface InstrumentModalProps {
   initialTab?: "live" | "control";
   /** Optional test/caller override for initial driver selection. */
   initialDriver?: DriverKind;
+  /** Optional test/caller override for environment probe snapshot. */
+  probeOverride?: HalEnvironmentProbe;
 }
 
 const DEFAULT_PROBE: HalEnvironmentProbe = {
@@ -78,6 +81,13 @@ const DEFAULT_PROBE: HalEnvironmentProbe = {
     olecom_supported_platform: false,
     olecom_available: false,
     detected_eclab_exe: null,
+    olecom_registered_64bit: false,
+    olecom_registered_32bit: false,
+    olecom_registered: false,
+    olecom_clsid: null,
+    olecom_registered_server_path: null,
+    eclab_process_running: false,
+    olecom_preflight_detail: null,
     eclib_supported_platform: false,
     eclib_available: false,
     detected_eclib_dll: null,
@@ -113,6 +123,8 @@ function stateLabelKey(state: InstrumentState): TranslationKey {
       return "hub.stateArmed";
     case "Running":
       return "hub.stateRunning";
+    case "Paused":
+      return "hub.statePaused";
     case "Fault":
       return "hub.stateFault";
     default:
@@ -128,6 +140,8 @@ function stateBadgeStyle(state: InstrumentState): { bg: string; fg: string } {
       return { bg: "rgba(245, 158, 11, 0.16)", fg: "#F59E0B" };
     case "Running":
       return { bg: "rgba(59, 130, 246, 0.18)", fg: "#3B82F6" };
+    case "Paused":
+      return { bg: "rgba(245, 158, 11, 0.2)", fg: "#F59E0B" };
     case "Fault":
       return { bg: "rgba(239, 68, 68, 0.18)", fg: "#EF4444" };
     default:
@@ -166,6 +180,7 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
   onSelectDataset,
   initialTab = "live",
   initialDriver = "VirtualPotentiostat",
+  probeOverride,
 }) => {
   const { t, dict } = useI18n();
   const effectiveHal = halStatus ?? INITIAL_HAL_STATUS;
@@ -176,11 +191,16 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
   const [tab, setTab] = useState<"live" | "control">(initialTab);
   const [driverSelection, setDriverSelection] = useState<string>(initialDriver);
   const [folderPath, setFolderPath] = useState(watchStatus.folder_path ?? "");
-  const [probe, setProbe] = useState<HalEnvironmentProbe>(DEFAULT_PROBE);
+  const [probe, setProbe] = useState<HalEnvironmentProbe>(probeOverride ?? DEFAULT_PROBE);
 
   // Driver-specific connection inputs
   const [deviceAddress, setDeviceAddress] = useState("USB0");
-  const [eclabPath, setEclabPath] = useState("");
+  const [eclabPath, setEclabPath] = useState(
+    probeOverride?.biologic.detected_eclab_exe ??
+      probeOverride?.biologic.olecom_registered_server_path ??
+      ""
+  );
+  const [olecomRegistering, setOlecomRegistering] = useState(false);
   const [olecomExportDir, setOlecomExportDir] = useState(watchStatus.folder_path ?? "");
   const [eclibDllPath, setEclibDllPath] = useState("");
   const [autolabSdkPath, setAutolabSdkPath] = useState("");
@@ -343,6 +363,37 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
     } catch (err) {
       setErrRaw(String(err));
     } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOlecomRegister = async (unregister: boolean) => {
+    const target = eclabPath.trim();
+    if (!target) {
+      setErrRaw("instErr.OLECOM_INVALID_EXE_PATH");
+      return;
+    }
+    setBusy(true);
+    setOlecomRegistering(true);
+    setErrRaw(null);
+    setInfoNotice(null);
+    try {
+      const res = await backend.registerBiologicOlecom(target, unregister);
+      setProbe((prev) => ({ ...prev, biologic: res.probe }));
+      if (res.probe.detected_eclab_exe && !eclabPath.trim()) {
+        setEclabPath(res.probe.detected_eclab_exe);
+      }
+      if (res.cancelled_by_user) {
+        setInfoNotice(formatInstrumentError(res.message_code, dict));
+      } else if (res.ok) {
+        setInfoNotice(formatInstrumentError(res.message_code, dict));
+      } else {
+        setErrRaw(res.detail ? `${res.message_code}|${res.detail}` : res.message_code);
+      }
+    } catch (err) {
+      setErrRaw(String(err));
+    } finally {
+      setOlecomRegistering(false);
       setBusy(false);
     }
   };
@@ -840,35 +891,156 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
 
               {/* Driver-Specific Configuration + Connect / Disconnect / E-STOP */}
               <div className="ec-panel-elevated rounded-lg border p-3 space-y-2.5">
+                {selectedDriverKind === "VirtualPotentiostat" && (
+                  <div
+                    data-testid="hub-offline-demo-banner"
+                    className="rounded-md border p-2.5 flex items-start gap-2 text-[11px]"
+                    style={{
+                      borderColor: "rgba(59, 130, 246, 0.5)",
+                      backgroundColor: "rgba(59, 130, 246, 0.08)",
+                    }}
+                  >
+                    <Cpu size={14} className="text-blue-400 shrink-0 mt-0.5" />
+                    <span>{t("hub.virtualDemoNotice")}</span>
+                  </div>
+                )}
+
                 {selectedDriverKind === "BioLogicOleCom" && (
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-semibold">{t("hub.eclabPathLabel")}</span>
-                      <span
-                        className="px-2 py-0.5 rounded text-[10px] font-semibold"
-                        style={{
-                          backgroundColor: probe.biologic.olecom_available
-                            ? "rgba(16, 185, 129, 0.15)"
-                            : "var(--ec-bg)",
-                          color: probe.biologic.olecom_available
-                            ? "#10B981"
-                            : "var(--ec-text-muted)",
-                        }}
-                      >
-                        {probe.biologic.olecom_available
-                          ? "EC-Lab OK"
-                          : probe.biologic.olecom_supported_platform
-                          ? "EC-Lab Not Found"
-                          : "Windows Only"}
-                      </span>
+                  <div className="space-y-2.5">
+                    {/* Pre-flight Status Strip (64-bit / 32-bit WOW6432Node Registry + Running EC-Lab Process) */}
+                    <div
+                      data-testid="olecom-preflight-strip"
+                      className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                    >
+                      <span className="font-semibold">{t("hub.olecomPreflightTitle")}</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {!probe.biologic.olecom_supported_platform ? (
+                          <span
+                            data-testid="olecom-platform-pill"
+                            className="px-2 py-0.5 rounded text-[10px] font-semibold"
+                            style={{
+                              backgroundColor: "var(--ec-bg)",
+                              color: "var(--ec-text-muted)",
+                            }}
+                          >
+                            {t("hub.olecomWindowsOnly")}
+                          </span>
+                        ) : (
+                          <>
+                            <span
+                              data-testid="olecom-reg-pill"
+                              className="px-2 py-0.5 rounded text-[10px] font-semibold"
+                              style={{
+                                backgroundColor: probe.biologic.olecom_registered
+                                  ? "rgba(16, 185, 129, 0.15)"
+                                  : "rgba(245, 158, 11, 0.18)",
+                                color: probe.biologic.olecom_registered ? "#10B981" : "#F59E0B",
+                              }}
+                            >
+                              {probe.biologic.olecom_registered
+                                ? `${t("hub.olecomRegOk")}${
+                                    probe.biologic.olecom_registered_64bit ||
+                                    probe.biologic.olecom_registered_32bit
+                                      ? ` (${[
+                                          probe.biologic.olecom_registered_64bit
+                                            ? t("hub.olecomRegView64")
+                                            : null,
+                                          probe.biologic.olecom_registered_32bit
+                                            ? t("hub.olecomRegView32")
+                                            : null,
+                                        ]
+                                          .filter(Boolean)
+                                          .join(" / ")})`
+                                      : ""
+                                  }`
+                                : t("hub.olecomRegMissing")}
+                            </span>
+                            <span
+                              data-testid="olecom-process-pill"
+                              className="px-2 py-0.5 rounded text-[10px] font-semibold"
+                              style={{
+                                backgroundColor: probe.biologic.eclab_process_running
+                                  ? "rgba(16, 185, 129, 0.15)"
+                                  : "rgba(239, 68, 68, 0.14)",
+                                color: probe.biologic.eclab_process_running
+                                  ? "#10B981"
+                                  : "#EF4444",
+                              }}
+                            >
+                              {probe.biologic.eclab_process_running
+                                ? t("hub.olecomProcessRunning")
+                                : t("hub.olecomProcessStopped")}
+                            </span>
+                          </>
+                        )}
+                      </div>
                     </div>
-                    <input
-                      type="text"
-                      value={eclabPath}
-                      onChange={(e) => setEclabPath(e.target.value)}
-                      placeholder="C:\EC-Lab\EClab.exe"
-                      className="ec-input w-full font-mono text-[11px]"
-                    />
+
+                    {/* EClab.exe path input + manual file picker */}
+                    <div className="space-y-1">
+                      <label className="block text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
+                        {t("hub.eclabPathLabel")}
+                      </label>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={eclabPath}
+                          onChange={(e) => setEclabPath(e.target.value)}
+                          placeholder="C:\Program Files (x86)\EC-Lab\EClab.exe"
+                          className="ec-input flex-1 font-mono text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          data-testid="olecom-pick-exe-btn"
+                          onClick={async () => {
+                            const p = await pickExeFileNative();
+                            if (p) setEclabPath(p);
+                          }}
+                          className="ec-btn shrink-0 !px-2 !text-[11px]"
+                        >
+                          <FolderOpen size={12} />
+                          {t("hub.olecomPickExe")}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* One-Click One-Time UAC Admin Registration Wizard (shown prominently when unregistered) */}
+                    {probe.biologic.olecom_supported_platform &&
+                      !probe.biologic.olecom_registered && (
+                        <div
+                          data-testid="olecom-uac-wizard"
+                          className="rounded-lg border p-2.5 space-y-2"
+                          style={{
+                            borderColor: "#F59E0B",
+                            backgroundColor: "rgba(245, 158, 11, 0.1)",
+                          }}
+                        >
+                          <div className="flex items-start gap-2 text-[11px]">
+                            <ShieldAlert size={15} className="text-amber-500 shrink-0 mt-0.5" />
+                            <div className="space-y-0.5">
+                              <div className="font-bold">{t("hub.olecomWizardTitle")}</div>
+                              <p style={{ color: "var(--ec-text-muted)" }}>
+                                {t("hub.olecomWizardDesc")}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              data-testid="olecom-register-btn"
+                              disabled={busy || !eclabPath.trim() || !isTauriRuntime()}
+                              onClick={() => void handleOlecomRegister(false)}
+                              className="ec-btn ec-btn-primary !text-[11px]"
+                            >
+                              <ShieldCheck size={13} />
+                              {olecomRegistering
+                                ? t("hub.olecomRegistering")
+                                : t("hub.olecomEnableBtn")}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                     <div className="space-y-1">
                       <label className="block text-[11px]" style={{ color: "var(--ec-text-muted)" }}>
                         {t("hub.olecomExportDir")}
@@ -893,6 +1065,21 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
                         </button>
                       </div>
                     </div>
+
+                    {/* Advanced / Unregister action (/unregserver) */}
+                    {probe.biologic.olecom_supported_platform && (
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          data-testid="olecom-unregister-btn"
+                          disabled={busy || !eclabPath.trim() || !isTauriRuntime()}
+                          onClick={() => void handleOlecomRegister(true)}
+                          className="ec-btn !py-0.5 !px-2 !text-[10px] opacity-80 hover:opacity-100"
+                        >
+                          {t("hub.olecomUnregisterBtn")}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1192,11 +1379,24 @@ export const InstrumentModal: React.FC<InstrumentModalProps> = ({
                             </div>
                           </div>
                           <div
-                            className="text-[10px] font-mono"
+                            className="text-[10px] font-mono flex flex-wrap items-center justify-between gap-1"
                             style={{ color: "var(--ec-text-muted)" }}
                           >
-                            E: [{ch.e_min_v.toFixed(1)}, {ch.e_max_v.toFixed(1)}] V · |I| ≤{" "}
-                            {ch.i_max_a.toFixed(2)} A
+                            <span>
+                              E: [{ch.e_min_v.toFixed(1)}, {ch.e_max_v.toFixed(1)}] V · |I| ≤{" "}
+                              {ch.i_max_a.toFixed(2)} A
+                            </span>
+                            {(ch.device_serial || ch.channel_serial) && (
+                              <span>
+                                {t("hub.channelDeviceSerial")}:{" "}
+                                {[ch.device_serial, ch.channel_serial].filter(Boolean).join(" / ")}
+                              </span>
+                            )}
+                            {ch.is_online === false && (
+                              <span className="text-amber-500 font-sans font-semibold">
+                                {t("hub.channelOffline")}
+                              </span>
+                            )}
                           </div>
                           {ch.state === "Running" && (
                             <div className="space-y-1">

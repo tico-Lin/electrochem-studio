@@ -26,12 +26,245 @@ pub struct BioLogicProbeResult {
     pub olecom_supported_platform: bool,
     pub olecom_available: bool,
     pub detected_eclab_exe: Option<String>,
+    #[serde(default)]
+    pub olecom_registered_64bit: bool,
+    #[serde(default)]
+    pub olecom_registered_32bit: bool,
+    #[serde(default)]
+    pub olecom_registered: bool,
+    #[serde(default)]
+    pub olecom_clsid: Option<String>,
+    #[serde(default)]
+    pub olecom_registered_server_path: Option<String>,
+    #[serde(default)]
+    pub eclab_process_running: bool,
+    #[serde(default)]
+    pub olecom_preflight_detail: Option<String>,
     pub eclib_supported_platform: bool,
     pub eclib_available: bool,
     pub detected_eclib_dll: Option<String>,
 }
 
-/// Detect local BioLogic EC-Lab (OLECOM) and BYO-DLL `EClib64.dll` installations at runtime.
+/// Result returned by the one-click one-time UAC OLE-COM registration/unregistration wizard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OleComRegistrationResult {
+    pub ok: bool,
+    pub cancelled_by_user: bool,
+    /// `"register"` or `"unregister"`.
+    pub action: String,
+    pub target_path: String,
+    pub message_code: String,
+    pub detail: Option<String>,
+    pub probe: BioLogicProbeResult,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OleComPreflightSnapshot {
+    #[serde(default)]
+    registered_64bit: bool,
+    #[serde(default)]
+    registered_32bit: bool,
+    #[serde(default)]
+    clsid: Option<String>,
+    #[serde(default)]
+    server_path: Option<String>,
+    #[serde(default)]
+    process_running: bool,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+#[cfg(target_os = "windows")]
+fn check_olecom_preflight_windows() -> OleComPreflightSnapshot {
+    use std::process::Command;
+    // Inspect BOTH 64-bit and 32-bit (WOW6432Node) Registry views for EClabCOM.EClabExe
+    // across HKLM and HKCU, plus whether EClab.exe is currently running interactively.
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$progId = 'EClabCOM.EClabExe'
+$reg64 = $false
+$reg32 = $false
+$foundClsid = $null
+$serverPath = $null
+
+function Check-View([Microsoft.Win32.RegistryHive]$hive, [Microsoft.Win32.RegistryView]$view) {
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, $view)
+    if ($null -eq $base) { return $null }
+    try {
+        $pk = $base.OpenSubKey("SOFTWARE\Classes\$progId\CLSID")
+        $clsid = $null
+        if ($null -ne $pk) {
+            $clsid = [string]$pk.GetValue('')
+            $pk.Close()
+        }
+        $srv = $null
+        if (-not [string]::IsNullOrWhiteSpace($clsid)) {
+            $sk = $base.OpenSubKey("SOFTWARE\Classes\CLSID\$clsid\LocalServer32")
+            if ($null -ne $sk) {
+                $srv = [string]$sk.GetValue('')
+                $sk.Close()
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($clsid) -or -not [string]::IsNullOrWhiteSpace($srv)) {
+            return @{ found = $true; clsid = $clsid; server = $srv }
+        }
+        return $null
+    } finally {
+        $base.Close()
+    }
+}
+
+foreach ($h in @([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryHive]::CurrentUser)) {
+    $r64 = Check-View $h ([Microsoft.Win32.RegistryView]::Registry64)
+    if ($null -ne $r64) {
+        $reg64 = $true
+        if (-not $foundClsid -and $r64.clsid) { $foundClsid = $r64.clsid }
+        if (-not $serverPath -and $r64.server) { $serverPath = $r64.server }
+    }
+    $r32 = Check-View $h ([Microsoft.Win32.RegistryView]::Registry32)
+    if ($null -ne $r32) {
+        $reg32 = $true
+        if (-not $foundClsid -and $r32.clsid) { $foundClsid = $r32.clsid }
+        if (-not $serverPath -and $r32.server) { $serverPath = $r32.server }
+    }
+}
+
+# Fallback: if CLSID was in one view and LocalServer32 in the opposite view
+if ($foundClsid -and -not $serverPath) {
+    foreach ($h in @([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryHive]::CurrentUser)) {
+        foreach ($v in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($h, $v)
+            try {
+                $sk = $base.OpenSubKey("SOFTWARE\Classes\CLSID\$foundClsid\LocalServer32")
+                if ($null -ne $sk) {
+                    $sv = [string]$sk.GetValue('')
+                    $sk.Close()
+                    if (-not [string]::IsNullOrWhiteSpace($sv)) {
+                        $serverPath = $sv
+                        break
+                    }
+                }
+            } finally {
+                $base.Close()
+            }
+        }
+        if ($serverPath) { break }
+    }
+}
+
+$procs = Get-Process -Name 'EClab' -ErrorAction SilentlyContinue
+$running = ($null -ne $procs)
+$detail = "64bit=$reg64;32bit=$reg32;running=$running"
+if ($running) {
+    $sids = @($procs | ForEach-Object { $_.SessionId }) -join ','
+    $detail = "$detail;sessionIds=$sids"
+}
+
+$out = @{
+    registered_64bit = $reg64
+    registered_32bit = $reg32
+    clsid = $foundClsid
+    server_path = $serverPath
+    process_running = $running
+    detail = $detail
+}
+Write-Output ($out | ConvertTo-Json -Compress)
+"#;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let last_line = stdout
+                .lines()
+                .rev()
+                .find(|l| l.trim_start().starts_with('{'))
+                .unwrap_or("");
+            serde_json::from_str::<OleComPreflightSnapshot>(last_line).unwrap_or_else(|e| {
+                OleComPreflightSnapshot {
+                    detail: Some(format!("preflight JSON parse error: {e}")),
+                    ..Default::default()
+                }
+            })
+        }
+        Ok(out) => OleComPreflightSnapshot {
+            detail: Some(format!(
+                "preflight exit={:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            ..Default::default()
+        },
+        Err(e) => OleComPreflightSnapshot {
+            detail: Some(format!("preflight spawn error: {e}")),
+            ..Default::default()
+        },
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn check_olecom_preflight_windows() -> OleComPreflightSnapshot {
+    OleComPreflightSnapshot {
+        detail: Some("Windows only".to_string()),
+        ..Default::default()
+    }
+}
+
+/// Extract clean executable path from a COM `LocalServer32` command line
+/// (strips surrounding quotes and trailing `/Automation` or `/Embedding` flags).
+pub fn extract_server_exe_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_str = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("").trim()
+    } else if let Some(idx) = trimmed.to_ascii_lowercase().find(".exe") {
+        trimmed[..idx + 4].trim()
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("").trim()
+    };
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(path_str.to_string())
+    }
+}
+
+/// Strictly validate that a user-provided or detected path points to an existing regular file
+/// whose filename is exactly `EClab.exe` (case-insensitive), rejecting any other binary or
+/// control characters to prevent arbitrary elevated execution or injection.
+pub fn validate_eclab_exe_path(raw_path: &str) -> std::result::Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("instErr.OLECOM_INVALID_EXE_PATH|empty path".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("instErr.OLECOM_INVALID_EXE_PATH|control characters rejected".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    let meta = fs::metadata(&path)
+        .map_err(|_| format!("instErr.OLECOM_INVALID_EXE_PATH|file not found: {trimmed}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "instErr.OLECOM_INVALID_EXE_PATH|path is not a regular file: {trimmed}"
+        ));
+    }
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if !fname.eq_ignore_ascii_case("eclab.exe") {
+        return Err(format!(
+            "instErr.OLECOM_INVALID_EXE_PATH|filename must be EClab.exe, got '{fname}'"
+        ));
+    }
+    Ok(fs::canonicalize(&path).unwrap_or(path))
+}
+
+/// Detect local BioLogic EC-Lab (OLECOM) and BYO-DLL `EClib64.dll` installations at runtime,
+/// including Windows 64-bit / 32-bit (`WOW6432Node`) Registry pre-flight and running process check.
 /// On non-Windows platforms (macOS / iOS / Linux), gracefully reports unavailable with zero errors.
 pub fn probe_biologic_environment(
     custom_eclab_path: Option<&str>,
@@ -39,6 +272,11 @@ pub fn probe_biologic_environment(
 ) -> BioLogicProbeResult {
     let platform = std::env::consts::OS.to_string();
     let is_windows = cfg!(target_os = "windows");
+    let preflight = check_olecom_preflight_windows();
+    let reg_exe_candidate = preflight
+        .server_path
+        .as_deref()
+        .and_then(extract_server_exe_path);
 
     let mut eclab_candidates: Vec<PathBuf> = Vec::new();
     if let Some(p) = custom_eclab_path.filter(|s| !s.trim().is_empty()) {
@@ -46,10 +284,16 @@ pub fn probe_biologic_environment(
         eclab_candidates.push(pb.clone());
         eclab_candidates.push(pb.join("EClab.exe"));
     }
+    if let Some(ref reg_exe) = reg_exe_candidate {
+        eclab_candidates.push(PathBuf::from(reg_exe));
+    }
     if is_windows {
         eclab_candidates.push(PathBuf::from(r"C:\EC-Lab\EClab.exe"));
         eclab_candidates.push(PathBuf::from(r"C:\Program Files (x86)\EC-Lab\EClab.exe"));
         eclab_candidates.push(PathBuf::from(r"C:\Program Files\BioLogic\EC-Lab\EClab.exe"));
+        eclab_candidates.push(PathBuf::from(
+            r"C:\Program Files (x86)\BioLogic\EC-Lab\EClab.exe",
+        ));
     }
     let eclab_checked: Vec<String> = eclab_candidates
         .iter()
@@ -86,11 +330,19 @@ pub fn probe_biologic_environment(
         .find(|p| p.is_file())
         .map(|p| p.to_string_lossy().to_string());
 
+    let olecom_registered = is_windows && (preflight.registered_64bit || preflight.registered_32bit);
     let res = BioLogicProbeResult {
         platform,
         olecom_supported_platform: is_windows,
-        olecom_available: is_windows && detected_eclab_exe.is_some(),
+        olecom_available: is_windows && (olecom_registered || detected_eclab_exe.is_some()),
         detected_eclab_exe,
+        olecom_registered_64bit: is_windows && preflight.registered_64bit,
+        olecom_registered_32bit: is_windows && preflight.registered_32bit,
+        olecom_registered,
+        olecom_clsid: preflight.clsid,
+        olecom_registered_server_path: reg_exe_candidate.or(preflight.server_path),
+        eclab_process_running: is_windows && preflight.process_running,
+        olecom_preflight_detail: preflight.detail,
         eclib_supported_platform: is_windows,
         eclib_available: is_windows && detected_eclib_dll.is_some(),
         detected_eclib_dll,
@@ -99,18 +351,215 @@ pub fn probe_biologic_environment(
         crate::logger::LogCategory::Instrument,
         None,
         format!(
-            "BioLogic probe (os={}): olecom={}, eclib={}",
-            res.platform, res.olecom_available, res.eclib_available
+            "BioLogic probe (os={}): olecom_reg={} (64={},32={}), eclab_running={}, eclib={}",
+            res.platform,
+            res.olecom_registered,
+            res.olecom_registered_64bit,
+            res.olecom_registered_32bit,
+            res.eclab_process_running,
+            res.eclib_available
         ),
         Some(format!(
-            "eclab_candidates=[{}]\neclib_candidates=[{}]\ndetected_eclab={:?}\ndetected_eclib={:?}",
+            "eclab_candidates=[{}]\neclib_candidates=[{}]\ndetected_eclab={:?}\nclsid={:?}\nserver_path={:?}\npreflight={:?}\ndetected_eclib={:?}",
             eclab_checked.join(", "),
             eclib_checked.join(", "),
             res.detected_eclab_exe,
+            res.olecom_clsid,
+            res.olecom_registered_server_path,
+            res.olecom_preflight_detail,
             res.detected_eclib_dll
         )),
     );
     res
+}
+
+/// One-time UAC-elevated registration (`/regserver`) or unregistration (`/unregserver`)
+/// for a strictly validated `EClab.exe` binary. Keeps the main application non-elevated so
+/// OS file drag-and-drop continues working seamlessly.
+pub fn register_biologic_olecom(
+    eclab_exe_path: &str,
+    unregister: bool,
+) -> OleComRegistrationResult {
+    let action = if unregister { "unregister" } else { "register" }.to_string();
+    let validated = match validate_eclab_exe_path(eclab_exe_path) {
+        Ok(p) => p,
+        Err(err) => {
+            crate::logger::log_warn(
+                crate::logger::LogCategory::Instrument,
+                None,
+                format!("Rejected EC-Lab OLE-COM {action} request: {err}"),
+                Some(format!("input={eclab_exe_path}")),
+            );
+            let detail = err.split_once('|').map(|(_, d)| d.to_string());
+            return OleComRegistrationResult {
+                ok: false,
+                cancelled_by_user: false,
+                action,
+                target_path: eclab_exe_path.trim().to_string(),
+                message_code: "instErr.OLECOM_INVALID_EXE_PATH".to_string(),
+                detail,
+                probe: probe_biologic_environment(None, None),
+            };
+        }
+    };
+    let target_str = validated.to_string_lossy().to_string();
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        crate::logger::log_info(
+            crate::logger::LogCategory::Instrument,
+            None,
+            format!("EC-Lab OLE-COM {action} requested on non-Windows host"),
+            Some(format!("target={target_str}")),
+        );
+        OleComRegistrationResult {
+            ok: false,
+            cancelled_by_user: false,
+            action,
+            target_path: target_str.clone(),
+            message_code: "instErr.OLECOM_WINDOWS_ONLY".to_string(),
+            detail: Some("Windows only".to_string()),
+            probe: probe_biologic_environment(Some(&target_str), None),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::Command;
+        let flag = if unregister {
+            "/unregserver"
+        } else {
+            "/regserver"
+        };
+        let t0 = Instant::now();
+        // Zero shell string interpolation: pass validated exe path and fixed flag via env vars.
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+$exe = $env:ECS_ECLAB_EXE
+$arg = $env:ECS_ECLAB_ARG
+try {
+    $p = Start-Process -FilePath $exe -ArgumentList $arg -Verb RunAs -Wait -PassThru
+    Write-Output ("EXIT_CODE=" + $p.ExitCode)
+    exit 0
+} catch [System.ComponentModel.Win32Exception] {
+    if ($_.Exception.NativeErrorCode -eq 1223) {
+        Write-Output 'UAC_CANCELLED'
+        exit 1223
+    }
+    Write-Error $_.Exception.Message
+    exit 2
+} catch {
+    $inner = $_.Exception.InnerException
+    if ($inner -is [System.ComponentModel.Win32Exception] -and $inner.NativeErrorCode -eq 1223) {
+        Write-Output 'UAC_CANCELLED'
+        exit 1223
+    }
+    Write-Error $_.Exception.Message
+    exit 2
+}
+"#;
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("ECS_ECLAB_EXE", &target_str)
+            .env("ECS_ECLAB_ARG", flag)
+            .output();
+        let elapsed = t0.elapsed().as_secs_f64() * 1e3;
+
+        match out {
+            Err(e) => {
+                crate::logger::log_error(
+                    crate::logger::LogCategory::Instrument,
+                    Some(elapsed),
+                    format!("Failed to launch UAC helper for EC-Lab {flag}"),
+                    Some(format!("target={target_str}; error={e}")),
+                );
+                OleComRegistrationResult {
+                    ok: false,
+                    cancelled_by_user: false,
+                    action,
+                    target_path: target_str.clone(),
+                    message_code: "instErr.OLECOM_REGISTER_FAILED".to_string(),
+                    detail: Some(e.to_string()),
+                    probe: probe_biologic_environment(Some(&target_str), None),
+                }
+            }
+            Ok(res) => {
+                let stdout = String::from_utf8_lossy(&res.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&res.stderr).trim().to_string();
+                let code = res.status.code();
+                if code == Some(1223) || stdout.contains("UAC_CANCELLED") {
+                    crate::logger::log_warn(
+                        crate::logger::LogCategory::Instrument,
+                        Some(elapsed),
+                        format!("User cancelled UAC elevation for EC-Lab {flag}"),
+                        Some(format!("target={target_str}")),
+                    );
+                    return OleComRegistrationResult {
+                        ok: false,
+                        cancelled_by_user: true,
+                        action,
+                        target_path: target_str.clone(),
+                        message_code: "instErr.OLECOM_UAC_CANCELLED".to_string(),
+                        detail: None,
+                        probe: probe_biologic_environment(Some(&target_str), None),
+                    };
+                }
+                // Re-run Registry pre-flight immediately after /regserver or /unregserver finishes.
+                let probe = probe_biologic_environment(Some(&target_str), None);
+                let expected_ok = if unregister {
+                    res.status.success() && !probe.olecom_registered
+                } else {
+                    res.status.success() && probe.olecom_registered
+                };
+                if expected_ok {
+                    crate::logger::log_info(
+                        crate::logger::LogCategory::Instrument,
+                        Some(elapsed),
+                        format!("EC-Lab OLE-COM {flag} succeeded"),
+                        Some(format!(
+                            "target={target_str}; 64bit={}; 32bit={}; clsid={:?}; {stdout}",
+                            probe.olecom_registered_64bit,
+                            probe.olecom_registered_32bit,
+                            probe.olecom_clsid
+                        )),
+                    );
+                    OleComRegistrationResult {
+                        ok: true,
+                        cancelled_by_user: false,
+                        action,
+                        target_path: target_str,
+                        message_code: if unregister {
+                            "instErr.OLECOM_UNREGISTER_OK".to_string()
+                        } else {
+                            "instErr.OLECOM_REGISTER_OK".to_string()
+                        },
+                        detail: None,
+                        probe,
+                    }
+                } else {
+                    let detail = format!(
+                        "exit={code:?}; reg64={}; reg32={}; stdout={stdout}; stderr={stderr}",
+                        probe.olecom_registered_64bit, probe.olecom_registered_32bit
+                    );
+                    crate::logger::log_error(
+                        crate::logger::LogCategory::Instrument,
+                        Some(elapsed),
+                        format!("EC-Lab OLE-COM {flag} did not achieve expected Registry state"),
+                        Some(format!("target={target_str}; {detail}")),
+                    );
+                    OleComRegistrationResult {
+                        ok: false,
+                        cancelled_by_user: false,
+                        action,
+                        target_path: target_str,
+                        message_code: "instErr.OLECOM_REGISTER_FAILED".to_string(),
+                        detail: Some(detail),
+                        probe,
+                    }
+                }
+            }
+        }
+    }
 }
 
 // =========================================================================
@@ -235,83 +684,455 @@ pub fn generate_biologic_mps(
     Ok(output_path.to_string_lossy().to_string())
 }
 
-/// Capabilities exposed when attached to a local BioLogic EC-Lab OLECOM instance.
-pub fn biologic_olecom_capabilities(eclab_path: &str) -> DeviceCapabilities {
-    DeviceCapabilities {
-        driver_id: "biologic_olecom".to_string(),
-        model: format!("EC-Lab OLECOM ({eclab_path})"),
-        vendor: "BioLogic".to_string(),
-        serial_number: None,
-        channels: (1..=4)
-            .map(|ch| ChannelCapabilities {
-                channel_id: ch,
-                label: format!("C{ch:02}"),
+/// Discovered EC-Lab channel payload returned by real `EClabCOM.EClabExe` queries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OleComDiscoveredChannel {
+    pub channel_index: u32,
+    #[serde(default)]
+    pub channel_serial: Option<String>,
+    /// EC-Lab `MeasureStatus[0]`: 0=Stop, 1=Run, 2=Pause, 3=Sync, 4/5=Stop_rec, 6=Pause_rec.
+    #[serde(default)]
+    pub status_code: Option<i32>,
+    /// EC-Lab `MeasureStatus[3]`: 0=EIS capable, 1=No EIS.
+    #[serde(default)]
+    pub eis_code: Option<i32>,
+    /// EC-Lab `MeasureStatus[31]`: 0=Ok, 1=Disconnected.
+    #[serde(default)]
+    pub connection_code: Option<i32>,
+}
+
+/// Discovered EC-Lab device payload returned by real `EClabCOM.EClabExe` queries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OleComDiscoveredDevice {
+    pub device_index: u32,
+    #[serde(default)]
+    pub device_type: Option<String>,
+    #[serde(default)]
+    pub device_serial: Option<String>,
+    pub is_online: bool,
+    #[serde(default)]
+    pub channels: Vec<OleComDiscoveredChannel>,
+}
+
+/// Structured discovery response emitted by the Windows COM worker (zero fabricated fallbacks).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OleComDiscoveryPayload {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub devices: Vec<OleComDiscoveredDevice>,
+}
+
+/// Convert a real EC-Lab OLE-COM discovery payload into `DeviceCapabilities`.
+/// Strictly preserves exact device/channel counts (e.g. 1 channel for SP-50e) and fails with
+/// `instErr.OLECOM_NO_CHANNELS` if EC-Lab reports zero channels — NEVER fabricates channels.
+pub fn build_olecom_capabilities_from_discovery(
+    payload: &OleComDiscoveryPayload,
+) -> std::result::Result<DeviceCapabilities, String> {
+    if !payload.ok {
+        let reason = payload
+            .error
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("COM query failed");
+        return Err(format!("instErr.OLECOM_UNAVAILABLE|{reason}"));
+    }
+
+    let device_count = payload.devices.len();
+    let mut channels = Vec::new();
+    let mut next_ui_id = 1u32;
+    let mut models: Vec<String> = Vec::new();
+    let mut serials: Vec<String> = Vec::new();
+
+    for dev in &payload.devices {
+        let model_label = dev
+            .device_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let Some(ref m) = model_label {
+            if !models.contains(m) {
+                models.push(m.clone());
+            }
+        }
+        if dev.is_online {
+            if let Some(ref sn) = dev.device_serial {
+                let s = sn.trim();
+                if !s.is_empty() && s != "0" && !serials.contains(&s.to_string()) {
+                    serials.push(s.to_string());
+                }
+            }
+        }
+
+        for ch in &dev.channels {
+            let hw_ch_num = ch.channel_index + 1;
+            let label = match (device_count > 1, model_label.as_deref()) {
+                (true, Some(m)) => format!("D{} C{hw_ch_num:02} ({m})", dev.device_index),
+                (true, None) => format!("D{} C{hw_ch_num:02}", dev.device_index),
+                (false, Some(m)) => format!("C{hw_ch_num:02} ({m})"),
+                (false, None) => format!("C{hw_ch_num:02}"),
+            };
+
+            let state = if !dev.is_online || ch.connection_code == Some(1) {
+                InstrumentState::Disconnected
+            } else {
+                match ch.status_code {
+                    Some(1) | Some(3) => InstrumentState::Running,
+                    Some(2) | Some(6) => InstrumentState::Paused,
+                    Some(0) | Some(4) | Some(5) | None => InstrumentState::Idle,
+                    _ => InstrumentState::Idle,
+                }
+            };
+
+            // MeasureStatus[3]: 0 = EIS, 1 = No EIS
+            let has_eis = ch.eis_code != Some(1);
+
+            channels.push(ChannelCapabilities {
+                channel_id: next_ui_id,
+                label,
                 e_min_v: -10.0,
                 e_max_v: 10.0,
                 i_max_a: 1.0,
-                has_eis: true,
-                state: InstrumentState::Idle,
+                has_eis,
+                state,
                 active_dataset_id: None,
                 current_step_index: None,
                 points_streamed: 0,
                 progress_pct: 0.0,
-            })
-            .collect(),
+                device_index: Some(dev.device_index),
+                hardware_channel_index: Some(ch.channel_index),
+                device_model: model_label.clone(),
+                device_serial: dev.device_serial.clone().filter(|s| !s.trim().is_empty() && s != "0"),
+                channel_serial: ch.channel_serial.clone().filter(|s| !s.trim().is_empty() && s != "0"),
+                is_online: Some(dev.is_online && ch.connection_code != Some(1)),
+            });
+            next_ui_id += 1;
+        }
+    }
+
+    if channels.is_empty() {
+        return Err(
+            "instErr.OLECOM_NO_CHANNELS|EC-Lab reported 0 devices/channels".to_string(),
+        );
+    }
+
+    let model = if models.is_empty() {
+        "BioLogic EC-Lab (OLE-COM)".to_string()
+    } else {
+        format!("{} (EC-Lab OLE-COM)", models.join(" + "))
+    };
+    let serial_number = if serials.is_empty() {
+        None
+    } else {
+        Some(serials.join(", "))
+    };
+
+    Ok(DeviceCapabilities {
+        driver_id: "biologic_olecom".to_string(),
+        model,
+        vendor: "BioLogic".to_string(),
+        serial_number,
+        channels,
         supports_sequence: true,
-        supports_pause: true,
+        supports_pause: false,
+    })
+}
+
+/// Attach to the running interactive BioLogic EC-Lab 11.61 COM server (`EClabCOM.EClabExe`)
+/// and query real devices, serial numbers, exact channel counts, and live status.
+#[cfg(target_os = "windows")]
+pub fn query_biologic_olecom_capabilities() -> std::result::Result<DeviceCapabilities, String> {
+    use std::process::Command;
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$progId = 'EClabCOM.EClabExe'
+$srv = $null
+try {
+    $srv = [System.Runtime.InteropServices.Marshal]::GetActiveObject($progId)
+} catch {
+    try {
+        $t = [System.Type]::GetTypeFromProgID($progId, $true)
+        $srv = [System.Activator]::CreateInstance($t)
+    } catch {
+        @{ ok = $false; error = ('Attach EClabCOM.EClabExe failed: ' + $_.Exception.Message); devices = @() } | ConvertTo-Json -Compress -Depth 6
+        exit 0
     }
 }
 
-/// Dispatch an OLECOM command (`start` | `pause` | `stop`) to a local Windows EC-Lab COM server
-/// in an isolated PowerShell child process so COM faults can never crash the main application.
-#[cfg(target_os = "windows")]
-pub fn dispatch_biologic_olecom_action(
-    action: &str,
-    channel_id: u32,
-    mps_path: Option<&Path>,
-) -> std::result::Result<(), String> {
-    use std::process::Command;
-    let mps_str = mps_path
-        .map(|p| p.to_string_lossy().replace('\'', "''"))
-        .unwrap_or_default();
-    let ch_zero = channel_id.saturating_sub(1);
-    let script = format!(
-        r#"
-$ErrorActionPreference = 'Stop'
-try {{
-    $srv = New-Object -ComObject 'ECLab.Application'
-}} catch {{
-    try {{
-        $srv = New-Object -ComObject 'BioLogic.ECLabServer'
-    }} catch {{
-        Write-Error ('instErr.OLECOM_UNAVAILABLE|' + $_.Exception.Message)
-        exit 2
-    }}
-}}
-switch ('{action}') {{
-    'start' {{
-        $srv.LoadSettings({ch_zero}, '{mps_str}')
-        $srv.StartChannel({ch_zero})
-    }}
-    'pause' {{
-        $srv.PauseChannel({ch_zero})
-    }}
-    'stop' {{
-        $srv.StopChannel({ch_zero})
-    }}
-}}
-"#
-    );
-    let t0 = std::time::Instant::now();
+try { $null = $srv.EnableMessagesWindows(0) } catch { }
+
+function Normalize-IntArray($raw) {
+    if ($null -eq $raw) { return @() }
+    if ($raw -is [System.Array]) {
+        $list = @()
+        foreach ($item in $raw) {
+            try { $list += [int]$item } catch { $list += 0 }
+        }
+        return ,$list
+    }
+    try { return ,@([int]$raw) } catch { return @() }
+}
+
+$devices = @()
+$lastErr = $null
+for ($devIdx = 0; $devIdx -lt 100; $devIdx++) {
+    $devSn = 0
+    $chRaw = $null
+    $okCode = 0
+    $called = $false
+    try {
+        $okCode = [int]$srv.GetDeviceSN($devIdx, [ref]$devSn, [ref]$chRaw)
+        $called = $true
+    } catch {
+        try {
+            $okCode = 0
+            $srv.GetDeviceSN($devIdx, [ref]$devSn, [ref]$chRaw, [ref]$okCode)
+            $called = $true
+        } catch {
+            try {
+                $ret = $srv.GetDeviceSN($devIdx)
+                if ($null -ne $ret -and $ret.Count -ge 3) {
+                    $devSn = [int]$ret[0]
+                    $chRaw = $ret[1]
+                    $okCode = [int]$ret[2]
+                    $called = $true
+                } else {
+                    $lastErr = $_.Exception.Message
+                }
+            } catch {
+                $lastErr = $_.Exception.Message
+            }
+        }
+    }
+    if (-not $called) {
+        if ($devices.Count -eq 0) {
+            @{ ok = $false; error = ("GetDeviceSN invocation failed: " + $lastErr); devices = @() } | ConvertTo-Json -Compress -Depth 6
+            exit 0
+        }
+        break
+    }
+    if ($okCode -ne 1) { break }
+
+    $devType = $null
+    try {
+        $dt = ''
+        $dtOk = [int]$srv.GetDeviceType($devIdx, [ref]$dt)
+        if ($dtOk -eq 1 -and -not [string]::IsNullOrWhiteSpace($dt)) { $devType = $dt.Trim() }
+    } catch {
+        try {
+            $dtRet = $srv.GetDeviceType($devIdx)
+            if ($null -ne $dtRet -and $dtRet.Count -ge 1 -and $dtRet[0]) {
+                $devType = ([string]$dtRet[0]).Trim()
+            }
+        } catch { }
+    }
+
+    $chSns = Normalize-IntArray $chRaw
+    $isOnline = ($devSn -ne 0)
+    $chList = @()
+    for ($chIdx = 0; $chIdx -lt $chSns.Count; $chIdx++) {
+        $stCode = $null
+        $eisCode = $null
+        $connCode = $null
+        try {
+            $ms = $srv.MeasureStatus($devIdx, $chIdx)
+            if ($null -ne $ms -and $ms.Count -ge 32) {
+                $allZero = $true
+                foreach ($v in $ms) {
+                    if ([double]$v -ne 0.0) { $allZero = $false; break }
+                }
+                if (-not $allZero) {
+                    $stCode = [int]$ms[0]
+                    $eisCode = [int]$ms[3]
+                    $connCode = [int]$ms[31]
+                }
+            }
+        } catch { }
+        $chList += @{
+            channel_index = $chIdx
+            channel_serial = if ($chSns[$chIdx] -ne 0) { [string]$chSns[$chIdx] } else { $null }
+            status_code = $stCode
+            eis_code = $eisCode
+            connection_code = $connCode
+        }
+    }
+
+    $devices += @{
+        device_index = $devIdx
+        device_type = $devType
+        device_serial = if ($devSn -ne 0) { [string]$devSn } else { $null }
+        is_online = $isOnline
+        channels = $chList
+    }
+}
+
+@{ ok = $true; error = $null; devices = $devices } | ConvertTo-Json -Compress -Depth 6
+"#;
+    let t0 = Instant::now();
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .map_err(|e| {
             crate::logger::log_error(
                 crate::logger::LogCategory::Instrument,
                 Some(t0.elapsed().as_secs_f64() * 1e3),
-                format!("BioLogic OLECOM PowerShell spawn failed (action={action}, ch={channel_id})"),
-                Some(format!("mps={mps_str}; error={e}")),
+                "BioLogic OLE-COM discovery PowerShell spawn failed".to_string(),
+                Some(e.to_string()),
+            );
+            format!("instErr.WORKER_SPAWN_FAILED|{e}")
+        })?;
+    let elapsed = t0.elapsed().as_secs_f64() * 1e3;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        crate::logger::log_error(
+            crate::logger::LogCategory::Instrument,
+            Some(elapsed),
+            "BioLogic OLE-COM discovery exited non-zero".to_string(),
+            Some(format!("exit={:?}; stderr={stderr}", out.status.code())),
+        );
+        return Err(format!("instErr.OLECOM_UNAVAILABLE|{stderr}"));
+    }
+    let json_line = stdout
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+        .unwrap_or("");
+    let payload: OleComDiscoveryPayload = serde_json::from_str(json_line).map_err(|e| {
+        crate::logger::log_error(
+            crate::logger::LogCategory::Instrument,
+            Some(elapsed),
+            "BioLogic OLE-COM discovery returned invalid JSON".to_string(),
+            Some(format!("err={e}; stdout={stdout}; stderr={stderr}")),
+        );
+        format!("instErr.OLECOM_UNAVAILABLE|invalid discovery payload: {e}")
+    })?;
+    let caps = build_olecom_capabilities_from_discovery(&payload).map_err(|e| {
+        crate::logger::log_error(
+            crate::logger::LogCategory::Instrument,
+            Some(elapsed),
+            format!("BioLogic OLE-COM discovery rejected: {e}"),
+            Some(format!("devices={}; stderr={stderr}", payload.devices.len())),
+        );
+        e
+    })?;
+    crate::logger::log_info(
+        crate::logger::LogCategory::Instrument,
+        Some(elapsed),
+        format!(
+            "BioLogic OLE-COM discovered {} ({} real ch)",
+            caps.model,
+            caps.channels.len()
+        ),
+        None,
+    );
+    Ok(caps)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn query_biologic_olecom_capabilities() -> std::result::Result<DeviceCapabilities, String> {
+    crate::logger::log_warn(
+        crate::logger::LogCategory::Instrument,
+        None,
+        "BioLogic OLE-COM discovery rejected on non-Windows host".to_string(),
+        None,
+    );
+    Err("instErr.OLECOM_WINDOWS_ONLY".to_string())
+}
+
+/// Dispatch an EC-Lab 11.61 OLE-COM command (`start` | `stop`) to a specific real
+/// `(device_index, hardware_channel_index)` via `EClabCOM.EClabExe`.
+/// Uses `SelectChannel -> LoadSettings -> SelectChannel -> RunChannel(dev, ch, outputMprPath)`
+/// for `start`, and `StopChannel(dev, ch)` for `stop`. Paths are passed via env vars (zero injection).
+#[cfg(target_os = "windows")]
+pub fn dispatch_biologic_olecom_action(
+    action: &str,
+    device_index: u32,
+    hardware_channel_index: u32,
+    mps_path: Option<&Path>,
+    output_mpr_path: Option<&Path>,
+) -> std::result::Result<(), String> {
+    use std::process::Command;
+    let mps_str = mps_path
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let out_mpr_str = output_mpr_path
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$action = $env:ECS_OLECOM_ACTION
+$devIdx = [int]$env:ECS_OLECOM_DEV
+$chIdx = [int]$env:ECS_OLECOM_CH
+$mpsPath = $env:ECS_OLECOM_MPS
+$outMpr = $env:ECS_OLECOM_OUT_MPR
+$progId = 'EClabCOM.EClabExe'
+
+try {
+    $srv = [System.Runtime.InteropServices.Marshal]::GetActiveObject($progId)
+} catch {
+    try {
+        $t = [System.Type]::GetTypeFromProgID($progId, $true)
+        $srv = [System.Activator]::CreateInstance($t)
+    } catch {
+        Write-Error ('instErr.OLECOM_UNAVAILABLE|' + $_.Exception.Message)
+        exit 2
+    }
+}
+
+try { $null = $srv.EnableMessagesWindows(0) } catch { }
+
+function Invoke-Checked($name, [scriptblock]$call) {
+    $rc = & $call
+    if ([int]$rc -ne 1) {
+        Start-Sleep -Milliseconds 200
+        $rc = & $call
+    }
+    if ([int]$rc -ne 1) {
+        Write-Error ("instErr.OLECOM_UNAVAILABLE|$name returned code $rc (dev=$devIdx, ch=$chIdx)")
+        exit 3
+    }
+}
+
+switch ($action) {
+    'start' {
+        if ([string]::IsNullOrWhiteSpace($mpsPath) -or [string]::IsNullOrWhiteSpace($outMpr)) {
+            Write-Error 'instErr.OLECOM_UNAVAILABLE|missing mpsPath or outputMprPath'
+            exit 4
+        }
+        Invoke-Checked 'SelectChannel' { $srv.SelectChannel($devIdx, $chIdx) }
+        Invoke-Checked 'LoadSettings' { $srv.LoadSettings($devIdx, $chIdx, $mpsPath) }
+        Invoke-Checked 'SelectChannel' { $srv.SelectChannel($devIdx, $chIdx) }
+        Invoke-Checked 'RunChannel' { $srv.RunChannel($devIdx, $chIdx, $outMpr) }
+    }
+    'stop' {
+        Invoke-Checked 'StopChannel' { $srv.StopChannel($devIdx, $chIdx) }
+    }
+    default {
+        Write-Error ("instErr.OLECOM_UNAVAILABLE|unsupported action: $action")
+        exit 5
+    }
+}
+"#;
+    let t0 = Instant::now();
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("ECS_OLECOM_ACTION", action)
+        .env("ECS_OLECOM_DEV", device_index.to_string())
+        .env("ECS_OLECOM_CH", hardware_channel_index.to_string())
+        .env("ECS_OLECOM_MPS", &mps_str)
+        .env("ECS_OLECOM_OUT_MPR", &out_mpr_str)
+        .output()
+        .map_err(|e| {
+            crate::logger::log_error(
+                crate::logger::LogCategory::Instrument,
+                Some(t0.elapsed().as_secs_f64() * 1e3),
+                format!(
+                    "BioLogic OLECOM PowerShell spawn failed (action={action}, dev={device_index}, ch={hardware_channel_index})"
+                ),
+                Some(format!("mps={mps_str}; out={out_mpr_str}; error={e}")),
             );
             format!("instErr.WORKER_SPAWN_FAILED|{e}")
         })?;
@@ -321,22 +1142,29 @@ switch ('{action}') {{
         crate::logger::log_error(
             crate::logger::LogCategory::Instrument,
             Some(elapsed),
-            format!("BioLogic OLECOM '{action}' failed on Ch{channel_id}"),
-            Some(format!("mps={mps_str}; exit={:?}; stderr={stderr}", out.status.code())),
+            format!(
+                "BioLogic OLECOM '{action}' failed on dev={device_index} ch={hardware_channel_index}"
+            ),
+            Some(format!(
+                "mps={mps_str}; out={out_mpr_str}; exit={:?}; stderr={stderr}",
+                out.status.code()
+            )),
         );
-        if stderr.contains("instErr.") {
-            return Err(stderr);
+        if let Some(idx) = stderr.find("instErr.") {
+            return Err(stderr[idx..].lines().next().unwrap_or(&stderr).trim().to_string());
         }
         return Err(format!("instErr.OLECOM_UNAVAILABLE|{stderr}"));
     }
     crate::logger::log_info(
         crate::logger::LogCategory::Instrument,
         Some(elapsed),
-        format!("BioLogic OLECOM '{action}' dispatched to Ch{channel_id}"),
-        if mps_str.is_empty() {
+        format!(
+            "BioLogic OLECOM '{action}' dispatched to dev={device_index} ch={hardware_channel_index}"
+        ),
+        if mps_str.is_empty() && out_mpr_str.is_empty() {
             None
         } else {
-            Some(format!("mps={mps_str}"))
+            Some(format!("mps={mps_str}; out={out_mpr_str}"))
         },
     );
     Ok(())
@@ -345,14 +1173,22 @@ switch ('{action}') {{
 #[cfg(not(target_os = "windows"))]
 pub fn dispatch_biologic_olecom_action(
     action: &str,
-    channel_id: u32,
+    device_index: u32,
+    hardware_channel_index: u32,
     mps_path: Option<&Path>,
+    output_mpr_path: Option<&Path>,
 ) -> std::result::Result<(), String> {
     crate::logger::log_warn(
         crate::logger::LogCategory::Instrument,
         None,
-        format!("BioLogic OLECOM '{action}' rejected on non-Windows host (Ch{channel_id})"),
-        mps_path.map(|p| format!("mps={}", p.display())),
+        format!(
+            "BioLogic OLECOM '{action}' rejected on non-Windows host (dev={device_index}, ch={hardware_channel_index})"
+        ),
+        Some(format!(
+            "mps={:?}; out={:?}",
+            mps_path.map(|p| p.display().to_string()),
+            output_mpr_path.map(|p| p.display().to_string())
+        )),
     );
     Err("instErr.OLECOM_WINDOWS_ONLY".to_string())
 }
@@ -502,23 +1338,26 @@ pub mod eclib_ffi {
                         current_step_index: None,
                         points_streamed: 0,
                         progress_pct: 0.0,
+                        device_index: Some(0),
+                        hardware_channel_index: Some(idx as u32),
+                        device_model: None,
+                        device_serial: Some(format!("DEV-{}", dev_info.device_code)),
+                        channel_serial: None,
+                        is_online: Some(true),
                     });
                 }
             }
             if channels.is_empty() {
-                channels.push(ChannelCapabilities {
-                    channel_id: 1,
-                    label: "C01".to_string(),
-                    e_min_v: -10.0,
-                    e_max_v: 10.0,
-                    i_max_a: 1.0,
-                    has_eis: true,
-                    state: InstrumentState::Idle,
-                    active_dataset_id: None,
-                    current_step_index: None,
-                    points_streamed: 0,
-                    progress_pct: 0.0,
-                });
+                if let Ok(bl_disc) = unsafe { lib.get::<FnBlDisconnect>(b"BL_Disconnect\0") } {
+                    let _ = unsafe { bl_disc(conn_id) };
+                }
+                crate::logger::log_error(
+                    crate::logger::LogCategory::Instrument,
+                    None,
+                    format!("BioLogic EClib64 ({address}) reported 0 plugged channels"),
+                    None,
+                );
+                return Err("instErr.ECLIB_NO_CHANNELS|0 plugged channels detected".to_string());
             }
 
             let caps = DeviceCapabilities {
@@ -618,13 +1457,13 @@ pub fn connect_biologic_eclib_probe(
 pub fn virtual_potentiostat_capabilities() -> DeviceCapabilities {
     DeviceCapabilities {
         driver_id: "virtual_potentiostat".to_string(),
-        model: "ElectroChem Virtual Dual-Channel Potentiostat".to_string(),
-        vendor: "ElectroChem Studio Open HAL".to_string(),
-        serial_number: Some("ECS-VIRT-2CH".to_string()),
+        model: "Offline Demo Simulator (Built-in Software, 2-Ch)".to_string(),
+        vendor: "ElectroChem Studio (Offline Demo — No Hardware)".to_string(),
+        serial_number: Some("DEMO-SIM-2CH".to_string()),
         channels: vec![
             ChannelCapabilities {
                 channel_id: 1,
-                label: "Ch1 (Full + EIS)".to_string(),
+                label: "Demo Ch1 (Full + EIS)".to_string(),
                 e_min_v: -5.0,
                 e_max_v: 5.0,
                 i_max_a: 1.0,
@@ -634,10 +1473,16 @@ pub fn virtual_potentiostat_capabilities() -> DeviceCapabilities {
                 current_step_index: None,
                 points_streamed: 0,
                 progress_pct: 0.0,
+                device_index: None,
+                hardware_channel_index: None,
+                device_model: Some("Offline Demo Simulator".to_string()),
+                device_serial: Some("DEMO-SIM-2CH".to_string()),
+                channel_serial: None,
+                is_online: Some(true),
             },
             ChannelCapabilities {
                 channel_id: 2,
-                label: "Ch2 (DC Only)".to_string(),
+                label: "Demo Ch2 (DC Only)".to_string(),
                 e_min_v: -2.5,
                 e_max_v: 2.5,
                 i_max_a: 0.5,
@@ -647,6 +1492,12 @@ pub fn virtual_potentiostat_capabilities() -> DeviceCapabilities {
                 current_step_index: None,
                 points_streamed: 0,
                 progress_pct: 0.0,
+                device_index: None,
+                hardware_channel_index: None,
+                device_model: Some("Offline Demo Simulator".to_string()),
+                device_serial: Some("DEMO-SIM-2CH".to_string()),
+                channel_serial: None,
+                is_online: Some(true),
             },
         ],
         supports_sequence: true,
@@ -699,7 +1550,7 @@ where
         );
 
         let mut ds = ElectrochemDataset::new(ds_id.clone(), ds_name);
-        ds.metadata.instrument = "ElectroChem Virtual Dual-Channel Potentiostat".to_string();
+        ds.metadata.instrument = "Offline Demo Simulator (Built-in Software, 2-Ch)".to_string();
         ds.metadata.source_format = "virtual_potentiostat_live".to_string();
         ds.metadata.active_mass_g = Some(2e-3);
         ds.metadata.electrode_area_cm2 = Some(1.0);

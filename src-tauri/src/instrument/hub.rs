@@ -11,8 +11,8 @@ use crate::instrument::autolab_bridge::{
     AutolabBridgeManager, ConnectionMode, InstrumentBridgeStatus, LiveMeasurementConfig,
 };
 use crate::instrument::biologic_bridge::{
-    biologic_olecom_capabilities, connect_biologic_eclib_probe, dispatch_biologic_olecom_action,
-    generate_biologic_mps, probe_biologic_environment, run_virtual_sequence,
+    connect_biologic_eclib_probe, dispatch_biologic_olecom_action, generate_biologic_mps,
+    probe_biologic_environment, query_biologic_olecom_capabilities, run_virtual_sequence,
     virtual_potentiostat_capabilities, BioLogicProbeResult,
 };
 use crate::instrument::hal::{
@@ -143,13 +143,20 @@ impl InstrumentHubManager {
                 if !probe.olecom_supported_platform {
                     return self.fail_and_err("instErr.OLECOM_WINDOWS_ONLY");
                 }
-                let Some(exe) = probe.detected_eclab_exe else {
+                if !probe.olecom_registered {
                     return self.fail_and_err(&format!(
-                        "instErr.OLECOM_ECLAB_NOT_FOUND|custom={:?}",
-                        req.eclab_path
+                        "instErr.OLECOM_NOT_REGISTERED|64bit={},32bit={}",
+                        probe.olecom_registered_64bit, probe.olecom_registered_32bit
                     ));
+                }
+                if !probe.eclab_process_running {
+                    return self.fail_and_err("instErr.OLECOM_ECLAB_NOT_RUNNING");
+                }
+                let caps = match query_biologic_olecom_capabilities() {
+                    Ok(c) => c,
+                    Err(e) => return self.fail_and_err(&e),
                 };
-                (biologic_olecom_capabilities(&exe), None, None)
+                (caps, None, None)
             }
             DriverKind::BioLogicEcLib => {
                 let probe = probe_biologic_environment(None, req.eclib_dll_path.as_deref());
@@ -204,6 +211,12 @@ impl InstrumentHubManager {
                         current_step_index: None,
                         points_streamed: 0,
                         progress_pct: 0.0,
+                        device_index: None,
+                        hardware_channel_index: None,
+                        device_model: None,
+                        device_serial: None,
+                        channel_serial: None,
+                        is_online: Some(true),
                     }],
                     supports_sequence: false,
                     supports_pause: false,
@@ -321,7 +334,7 @@ impl InstrumentHubManager {
     where
         F: Fn(HalStreamUpdate) + Send + Sync + 'static,
     {
-        let (driver_kind, plugin_client, _eclib_dll, stop_flag) = {
+        let (driver_kind, plugin_client, _eclib_dll, dev_idx_opt, hw_ch_idx_opt, stop_flag) = {
             let mut guard = lock_unpoisoned(&self.inner);
             if !guard.connected {
                 return Err("instErr.CONNECT_FIRST".to_string());
@@ -334,6 +347,8 @@ impl InstrumentHubManager {
                 return Err(format!("instErr.CHANNEL_NOT_FOUND|Ch{channel_id}"));
             };
             SafetyInterlock::enforce(ch, &sequence, estop_latched)?;
+            let dev_idx_opt = ch.device_index;
+            let hw_ch_idx_opt = ch.hardware_channel_index;
             ch.state = InstrumentState::Running;
             ch.current_step_index = Some(0);
             ch.points_streamed = 0;
@@ -346,6 +361,8 @@ impl InstrumentHubManager {
                 guard.driver_kind,
                 guard.active_plugin.clone(),
                 guard.eclib_dll_path.clone(),
+                dev_idx_opt,
+                hw_ch_idx_opt,
                 stop_flag,
             )
         };
@@ -424,14 +441,52 @@ impl InstrumentHubManager {
                 Ok(initial_status)
             }
             Some(DriverKind::BioLogicOleCom) => {
+                let (Some(dev_idx), Some(hw_ch_idx)) = (dev_idx_opt, hw_ch_idx_opt) else {
+                    let mut g = lock_unpoisoned(&self.inner);
+                    g.channel_stop_flags.remove(&channel_id);
+                    if let Some(ref mut caps) = g.capabilities {
+                        if let Some(ch) =
+                            caps.channels.iter_mut().find(|c| c.channel_id == channel_id)
+                        {
+                            ch.state = InstrumentState::Idle;
+                        }
+                    }
+                    let err = format!(
+                        "instErr.CHANNEL_NOT_FOUND|missing EC-Lab device/channel index for Ch{channel_id}"
+                    );
+                    g.last_error = Some(err.clone());
+                    return Err(err);
+                };
                 let export_dir = olecom_export_dir.unwrap_or_else(std::env::temp_dir);
+                let stamp = Utc::now().format("%Y%m%d_%H%M%S");
                 let mps_path = export_dir.join(format!(
-                    "electrochem_ch{channel_id:02}_{}.mps",
-                    Utc::now().format("%Y%m%d_%H%M%S")
+                    "electrochem_d{dev_idx}_c{:02}_{stamp}.mps",
+                    hw_ch_idx + 1
                 ));
-                generate_biologic_mps(&sequence, channel_id, &mps_path)?;
-                if let Err(err) = dispatch_biologic_olecom_action("start", channel_id, Some(&mps_path))
-                {
+                let out_mpr_path = export_dir.join(format!(
+                    "electrochem_d{dev_idx}_c{:02}_{stamp}.mpr",
+                    hw_ch_idx + 1
+                ));
+                if let Err(err) = generate_biologic_mps(&sequence, hw_ch_idx + 1, &mps_path) {
+                    let mut g = lock_unpoisoned(&self.inner);
+                    g.channel_stop_flags.remove(&channel_id);
+                    if let Some(ref mut caps) = g.capabilities {
+                        if let Some(ch) =
+                            caps.channels.iter_mut().find(|c| c.channel_id == channel_id)
+                        {
+                            ch.state = InstrumentState::Idle;
+                        }
+                    }
+                    g.last_error = Some(err.clone());
+                    return Err(err);
+                }
+                if let Err(err) = dispatch_biologic_olecom_action(
+                    "start",
+                    dev_idx,
+                    hw_ch_idx,
+                    Some(&mps_path),
+                    Some(&out_mpr_path),
+                ) {
                     let mut g = lock_unpoisoned(&self.inner);
                     g.channel_stop_flags.remove(&channel_id);
                     if let Some(ref mut caps) = g.capabilities {
@@ -776,34 +831,44 @@ impl InstrumentHubManager {
 
     /// Gracefully stop a single channel.
     pub fn stop_channel(&self, channel_id: u32) -> HalHubStatus {
-        let driver_kind = {
+        let (driver_kind, hw_addr) = {
             let mut guard = lock_unpoisoned(&self.inner);
             if let Some(flag) = guard.channel_stop_flags.remove(&channel_id) {
                 flag.store(true, Ordering::Relaxed);
             }
+            let mut hw_addr = None;
             if let Some(ref mut caps) = guard.capabilities {
                 if let Some(ch) = caps.channels.iter_mut().find(|c| c.channel_id == channel_id) {
-                    if ch.state == InstrumentState::Running || ch.state == InstrumentState::Armed {
+                    if let (Some(d), Some(c_idx)) = (ch.device_index, ch.hardware_channel_index) {
+                        hw_addr = Some((d, c_idx));
+                    }
+                    if matches!(
+                        ch.state,
+                        InstrumentState::Running | InstrumentState::Armed | InstrumentState::Paused
+                    ) {
                         ch.state = InstrumentState::Idle;
                     }
                 }
             }
-            guard.driver_kind
+            (guard.driver_kind, hw_addr)
         };
         if driver_kind == Some(DriverKind::BioLogicOleCom) {
-            let _ = dispatch_biologic_olecom_action("stop", channel_id, None);
+            if let Some((dev_idx, hw_ch_idx)) = hw_addr {
+                let _ = dispatch_biologic_olecom_action("stop", dev_idx, hw_ch_idx, None, None);
+            }
         } else if driver_kind == Some(DriverKind::MetrohmAutolab) {
             let _ = self.autolab.stop_measurement();
         }
         self.status()
     }
 
-    /// Global hardware E-STOP: immediately aborts ALL running/armed channels, latches E-STOP
+    /// Global hardware E-STOP: immediately aborts ALL running/armed/paused channels, latches E-STOP
     /// fault state so no accidental restart occurs until explicitly reset, and logs the event.
     pub fn trigger_estop(&self, reason: &str) -> HalHubStatus {
-        let (driver_kind, plugin_client, stopped_channels) = {
+        let (driver_kind, plugin_client, stopped_channels, olecom_targets) = {
             let mut guard = lock_unpoisoned(&self.inner);
             let mut stopped = Vec::new();
+            let mut olecom_targets = Vec::new();
             for (&ch_id, flag) in &guard.channel_stop_flags {
                 flag.store(true, Ordering::Relaxed);
                 stopped.push(ch_id);
@@ -816,10 +881,17 @@ impl InstrumentHubManager {
                 .unwrap_or_else(|| "none".to_string());
             if let Some(ref mut caps) = guard.capabilities {
                 for ch in &mut caps.channels {
-                    if (ch.state == InstrumentState::Running || ch.state == InstrumentState::Armed)
-                        && !stopped.contains(&ch.channel_id)
-                    {
+                    let was_active = matches!(
+                        ch.state,
+                        InstrumentState::Running | InstrumentState::Armed | InstrumentState::Paused
+                    );
+                    if was_active && !stopped.contains(&ch.channel_id) {
                         stopped.push(ch.channel_id);
+                    }
+                    if was_active {
+                        if let (Some(d), Some(c_idx)) = (ch.device_index, ch.hardware_channel_index) {
+                            olecom_targets.push((d, c_idx));
+                        }
                     }
                     ch.state = InstrumentState::Fault;
                 }
@@ -838,15 +910,20 @@ impl InstrumentHubManager {
             if guard.estop_log.len() > 50 {
                 guard.estop_log.truncate(50);
             }
-            (guard.driver_kind, guard.active_plugin.clone(), stopped)
+            (
+                guard.driver_kind,
+                guard.active_plugin.clone(),
+                stopped,
+                olecom_targets,
+            )
         };
 
         if let Some(p) = plugin_client {
             p.send_estop(reason);
         }
         if driver_kind == Some(DriverKind::BioLogicOleCom) {
-            for ch in &stopped_channels {
-                let _ = dispatch_biologic_olecom_action("stop", *ch, None);
+            for (dev_idx, hw_ch_idx) in olecom_targets {
+                let _ = dispatch_biologic_olecom_action("stop", dev_idx, hw_ch_idx, None, None);
             }
         } else if driver_kind == Some(DriverKind::MetrohmAutolab) {
             let _ = self.autolab.stop_measurement();
@@ -903,9 +980,12 @@ impl InstrumentHubManager {
 
 fn snapshot_hub(g: &HubInner) -> HalHubStatus {
     let any_running = g.capabilities.as_ref().is_some_and(|c| {
-        c.channels
-            .iter()
-            .any(|ch| ch.state == InstrumentState::Running || ch.state == InstrumentState::Armed)
+        c.channels.iter().any(|ch| {
+            matches!(
+                ch.state,
+                InstrumentState::Running | InstrumentState::Armed | InstrumentState::Paused
+            )
+        })
     });
     HalHubStatus {
         connected: g.connected,
