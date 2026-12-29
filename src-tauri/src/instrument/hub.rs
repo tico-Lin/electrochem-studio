@@ -76,6 +76,7 @@ struct HubInner {
     channel_stop_flags: BTreeMap<u32, Arc<AtomicBool>>,
     active_plugin: Option<Arc<PluginSidecarClient>>,
     eclib_dll_path: Option<PathBuf>,
+    olecom_eclab_exe: Option<String>,
     address: Option<String>,
 }
 
@@ -106,6 +107,7 @@ impl InstrumentHubManager {
                 channel_stop_flags: BTreeMap::new(),
                 active_plugin: None,
                 eclib_dll_path: None,
+                olecom_eclab_exe: None,
                 address: None,
             })),
             autolab,
@@ -136,8 +138,10 @@ impl InstrumentHubManager {
         self.disconnect();
         let t0 = std::time::Instant::now();
 
-        let (caps, plugin_client, eclib_path) = match kind {
-            DriverKind::VirtualPotentiostat => (virtual_potentiostat_capabilities(), None, None),
+        let (caps, plugin_client, eclib_path, olecom_exe) = match kind {
+            DriverKind::VirtualPotentiostat => {
+                (virtual_potentiostat_capabilities(), None, None, None)
+            }
             DriverKind::BioLogicOleCom => {
                 let probe = probe_biologic_environment(req.eclab_path.as_deref(), None);
                 if !probe.olecom_supported_platform {
@@ -152,11 +156,16 @@ impl InstrumentHubManager {
                 if !probe.eclab_process_running {
                     return self.fail_and_err("instErr.OLECOM_ECLAB_NOT_RUNNING");
                 }
-                let caps = match query_biologic_olecom_capabilities() {
+                let exe_opt = probe
+                    .detected_eclab_exe
+                    .clone()
+                    .or_else(|| probe.olecom_registered_server_path.clone())
+                    .or_else(|| req.eclab_path.clone());
+                let caps = match query_biologic_olecom_capabilities(exe_opt.as_deref()) {
                     Ok(c) => c,
                     Err(e) => return self.fail_and_err(&e),
                 };
-                (caps, None, None)
+                (caps, None, None, exe_opt)
             }
             DriverKind::BioLogicEcLib => {
                 let probe = probe_biologic_environment(None, req.eclib_dll_path.as_deref());
@@ -175,7 +184,7 @@ impl InstrumentHubManager {
                     Ok(c) => c,
                     Err(e) => return self.fail_and_err(&e),
                 };
-                (caps, None, Some(dll_pb))
+                (caps, None, Some(dll_pb), None)
             }
             DriverKind::MetrohmAutolab => {
                 let probe = AutolabBridgeManager::probe_sdk(req.autolab_sdk_path.as_deref());
@@ -221,7 +230,7 @@ impl InstrumentHubManager {
                     supports_sequence: false,
                     supports_pause: false,
                 };
-                (caps, None, None)
+                (caps, None, None, None)
             }
             DriverKind::ExternalPlugin => {
                 let Some(target_id) = req
@@ -245,7 +254,7 @@ impl InstrumentHubManager {
                     Ok(c) => c,
                     Err(e) => return self.fail_and_err(&e),
                 };
-                (caps, Some(Arc::new(client)), None)
+                (caps, Some(Arc::new(client)), None, None)
             }
         };
 
@@ -269,6 +278,7 @@ impl InstrumentHubManager {
         guard.last_error = None;
         guard.active_plugin = plugin_client;
         guard.eclib_dll_path = eclib_path;
+        guard.olecom_eclab_exe = olecom_exe;
         guard.address = req.address.clone();
         Ok(snapshot_hub(&guard))
     }
@@ -288,6 +298,7 @@ impl InstrumentHubManager {
             guard.capabilities = None;
             guard.estop_latched = false;
             guard.last_error = None;
+            guard.olecom_eclab_exe = None;
         }
         if let Some(p) = plugin_to_stop {
             p.shutdown();
@@ -334,7 +345,15 @@ impl InstrumentHubManager {
     where
         F: Fn(HalStreamUpdate) + Send + Sync + 'static,
     {
-        let (driver_kind, plugin_client, _eclib_dll, dev_idx_opt, hw_ch_idx_opt, stop_flag) = {
+        let (
+            driver_kind,
+            plugin_client,
+            _eclib_dll,
+            olecom_exe,
+            dev_idx_opt,
+            hw_ch_idx_opt,
+            stop_flag,
+        ) = {
             let mut guard = lock_unpoisoned(&self.inner);
             if !guard.connected {
                 return Err("instErr.CONNECT_FIRST".to_string());
@@ -361,6 +380,7 @@ impl InstrumentHubManager {
                 guard.driver_kind,
                 guard.active_plugin.clone(),
                 guard.eclib_dll_path.clone(),
+                guard.olecom_eclab_exe.clone(),
                 dev_idx_opt,
                 hw_ch_idx_opt,
                 stop_flag,
@@ -486,6 +506,7 @@ impl InstrumentHubManager {
                     hw_ch_idx,
                     Some(&mps_path),
                     Some(&out_mpr_path),
+                    olecom_exe.as_deref(),
                 ) {
                     let mut g = lock_unpoisoned(&self.inner);
                     g.channel_stop_flags.remove(&channel_id);
@@ -831,7 +852,7 @@ impl InstrumentHubManager {
 
     /// Gracefully stop a single channel.
     pub fn stop_channel(&self, channel_id: u32) -> HalHubStatus {
-        let (driver_kind, hw_addr) = {
+        let (driver_kind, hw_addr, olecom_exe) = {
             let mut guard = lock_unpoisoned(&self.inner);
             if let Some(flag) = guard.channel_stop_flags.remove(&channel_id) {
                 flag.store(true, Ordering::Relaxed);
@@ -850,11 +871,18 @@ impl InstrumentHubManager {
                     }
                 }
             }
-            (guard.driver_kind, hw_addr)
+            (guard.driver_kind, hw_addr, guard.olecom_eclab_exe.clone())
         };
         if driver_kind == Some(DriverKind::BioLogicOleCom) {
             if let Some((dev_idx, hw_ch_idx)) = hw_addr {
-                let _ = dispatch_biologic_olecom_action("stop", dev_idx, hw_ch_idx, None, None);
+                let _ = dispatch_biologic_olecom_action(
+                    "stop",
+                    dev_idx,
+                    hw_ch_idx,
+                    None,
+                    None,
+                    olecom_exe.as_deref(),
+                );
             }
         } else if driver_kind == Some(DriverKind::MetrohmAutolab) {
             let _ = self.autolab.stop_measurement();
@@ -865,7 +893,7 @@ impl InstrumentHubManager {
     /// Global hardware E-STOP: immediately aborts ALL running/armed/paused channels, latches E-STOP
     /// fault state so no accidental restart occurs until explicitly reset, and logs the event.
     pub fn trigger_estop(&self, reason: &str) -> HalHubStatus {
-        let (driver_kind, plugin_client, stopped_channels, olecom_targets) = {
+        let (driver_kind, plugin_client, stopped_channels, olecom_targets, olecom_exe) = {
             let mut guard = lock_unpoisoned(&self.inner);
             let mut stopped = Vec::new();
             let mut olecom_targets = Vec::new();
@@ -915,6 +943,7 @@ impl InstrumentHubManager {
                 guard.active_plugin.clone(),
                 stopped,
                 olecom_targets,
+                guard.olecom_eclab_exe.clone(),
             )
         };
 
@@ -923,7 +952,14 @@ impl InstrumentHubManager {
         }
         if driver_kind == Some(DriverKind::BioLogicOleCom) {
             for (dev_idx, hw_ch_idx) in olecom_targets {
-                let _ = dispatch_biologic_olecom_action("stop", dev_idx, hw_ch_idx, None, None);
+                let _ = dispatch_biologic_olecom_action(
+                    "stop",
+                    dev_idx,
+                    hw_ch_idx,
+                    None,
+                    None,
+                    olecom_exe.as_deref(),
+                );
             }
         } else if driver_kind == Some(DriverKind::MetrohmAutolab) {
             let _ = self.autolab.stop_measurement();

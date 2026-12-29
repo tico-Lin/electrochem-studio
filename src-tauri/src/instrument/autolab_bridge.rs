@@ -821,7 +821,10 @@ fn update_stream_progress(
 fn verify_windows_sdk_dll(ps_exe: &str, dll_path: &str) -> Result<(), String> {
     use std::process::Command;
     let escaped = dll_path.replace('\'', "''");
-    let script = format!("Add-Type -Path '{escaped}'; [Console]::WriteLine('AUTOLAB_SDK_OK')");
+    let script = format!(
+        "{}Add-Type -Path '{escaped}'; [Console]::WriteLine('AUTOLAB_SDK_OK')",
+        crate::instrument::biologic_bridge::POWERSHELL_UTF8_PREFIX
+    );
     let out = Command::new(ps_exe)
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
@@ -900,9 +903,9 @@ fn run_windows_sdk_worker<F>(
 
     // Isolated .NET child process (x86 SysWOW64 or x64 PowerShell auto-matched to DLL bitness).
     // Supports BOTH CV (Time/E/I) and EIS (Frequency/Zreal/Zimaginary) NOVA procedure commands.
+    let utf8 = crate::instrument::biologic_bridge::POWERSHELL_UTF8_PREFIX;
     let ps_script = format!(
-        r#"
-$ErrorActionPreference = 'Stop'
+        r#"{utf8}$ErrorActionPreference = 'Stop'
 Add-Type -Path '{dll_esc}'
 $inst = New-Object EcoChemie.Autolab.Sdk.Instrument
 $inst.HardwareSetupFile = '{hw_esc}'

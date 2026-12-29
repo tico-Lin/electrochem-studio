@@ -74,12 +74,16 @@ struct OleComPreflightSnapshot {
     detail: Option<String>,
 }
 
+/// Mandatory UTF-8 console/pipeline prefix for any retained Windows PowerShell helper commands
+/// so localized Windows (e.g. Traditional Chinese CP950/Big5) never produces mojibake output.
+pub const POWERSHELL_UTF8_PREFIX: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::InputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;\n";
+
 #[cfg(target_os = "windows")]
 fn check_olecom_preflight_windows() -> OleComPreflightSnapshot {
     use std::process::Command;
     // Inspect BOTH 64-bit and 32-bit (WOW6432Node) Registry views for EClabCOM.EClabExe
     // across HKLM and HKCU, plus whether EClab.exe is currently running interactively.
-    let script = r#"
+    let script_body = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $progId = 'EClabCOM.EClabExe'
 $reg64 = $false
@@ -170,8 +174,9 @@ $out = @{
 }
 Write-Output ($out | ConvertTo-Json -Compress)
 "#;
+    let script = format!("{POWERSHELL_UTF8_PREFIX}{script_body}");
     let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output();
     match output {
         Ok(out) if out.status.success() => {
@@ -433,7 +438,7 @@ pub fn register_biologic_olecom(
         };
         let t0 = Instant::now();
         // Zero shell string interpolation: pass validated exe path and fixed flag via env vars.
-        let script = r#"
+        let script_body = r#"
 $ErrorActionPreference = 'Stop'
 $exe = $env:ECS_ECLAB_EXE
 $arg = $env:ECS_ECLAB_ARG
@@ -458,8 +463,9 @@ try {
     exit 2
 }
 "#;
+        let script = format!("{POWERSHELL_UTF8_PREFIX}{script_body}");
         let out = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .env("ECS_ECLAB_EXE", &target_str)
             .env("ECS_ECLAB_ARG", flag)
             .output();
@@ -840,181 +846,990 @@ pub fn build_olecom_capabilities_from_discovery(
     })
 }
 
+/// Filter EC-Lab `GetDeviceSN` `ModuleSNArray` per BioLogic OLE-COM Manual §3.2.14:
+/// - When a real online device (`device_serial != 0`) returns a 16-slot array with unplugged
+///   slots set to `0` (and at least one non-zero channel S/N), retain only plugged slots
+///   with their exact 0-based hardware channel index.
+/// - When all channel S/Ns are `0` (e.g. EC-Lab virtual potentiostat / offline slot), retain
+///   the slots reported by EC-Lab with `channel_serial: None`.
+pub fn filter_plugged_channel_serials(
+    device_serial: i32,
+    raw_channel_sns: &[i32],
+) -> Vec<(u32, Option<String>)> {
+    if raw_channel_sns.is_empty() {
+        return Vec::new();
+    }
+    let has_nonzero = raw_channel_sns.iter().any(|&sn| sn != 0);
+    if device_serial != 0 && has_nonzero {
+        raw_channel_sns
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &sn)| {
+                if sn != 0 {
+                    Some((idx as u32, Some(sn.to_string())))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        raw_channel_sns
+            .iter()
+            .enumerate()
+            .map(|(idx, &sn)| {
+                let s = if sn != 0 { Some(sn.to_string()) } else { None };
+                (idx as u32, s)
+            })
+            .collect()
+    }
+}
+
+/// Native Rust Windows COM engine for BioLogic EC-Lab 11.61 (`EClabCOM.EClabExe` / `IEClabExe`).
+/// Runs on a dedicated STA thread using `LoadTypeLibEx` + `ITypeInfo::Invoke` (zero PowerShell,
+/// zero Python, zero `.unwrap()`). Automatically logs full `HRESULT` (hex) and enumerated
+/// `ITypeInfo` method names on any failure for rapid on-site diagnostics.
+#[cfg(target_os = "windows")]
+mod olecom_native {
+    use super::*;
+    use std::ffi::c_void;
+    use std::mem::ManuallyDrop;
+    use std::ptr;
+    use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR};
+    use windows::Win32::Foundation::{S_FALSE, S_OK, VARIANT_BOOL, VARIANT_FALSE};
+    use windows::Win32::System::Com::{
+        CLSIDFromProgID, CoCreateInstance, CoInitializeEx, CoUninitialize, ITypeInfo, ITypeLib,
+        CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, DISPATCH_METHOD, DISPPARAMS, EXCEPINFO,
+        FUNCDESC, IMPLTYPEFLAG_FDEFAULT, IMPLTYPEFLAG_FSOURCE, TKIND_COCLASS, TKIND_DISPATCH,
+        TKIND_INTERFACE, TYPEATTR, TYPEDESC,
+    };
+    use windows::Win32::System::Ole::{
+        LoadTypeLibEx, SafeArrayAccessData, SafeArrayGetDim, SafeArrayGetElement,
+        SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayUnaccessData,
+        PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, REGKIND_NONE,
+    };
+    use windows::Win32::System::Variant::{
+        VARENUM, VARIANT, VariantClear, VariantInit, VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF, VT_I2,
+        VT_I4, VT_INT, VT_PTR, VT_R4, VT_R8, VT_UI4, VT_UINT, VT_VARIANT,
+    };
+
+    const ECLAB_PROG_ID: &str = "EClabCOM.EClabExe";
+
+    struct ComStaGuard;
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+
+    struct TypeAttrGuard<'a>(&'a ITypeInfo, *mut TYPEATTR);
+    impl Drop for TypeAttrGuard<'_> {
+        fn drop(&mut self) {
+            if !self.1.is_null() {
+                unsafe {
+                    self.0.ReleaseTypeAttr(self.1);
+                }
+            }
+        }
+    }
+
+    struct FuncDescGuard<'a>(&'a ITypeInfo, *mut FUNCDESC);
+    impl Drop for FuncDescGuard<'_> {
+        fn drop(&mut self) {
+            if !self.1.is_null() {
+                unsafe {
+                    self.0.ReleaseFuncDesc(self.1);
+                }
+            }
+        }
+    }
+
+    struct SafeArrayAccessGuard(*const windows::Win32::System::Com::SAFEARRAY);
+    impl Drop for SafeArrayAccessGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = SafeArrayUnaccessData(self.0);
+                }
+            }
+        }
+    }
+
+    struct OwnedVariant(VARIANT);
+    impl OwnedVariant {
+        fn new(v: VARIANT) -> Self {
+            Self(v)
+        }
+        fn as_mut_ptr(&mut self) -> *mut VARIANT {
+            &mut self.0
+        }
+        fn get(&self) -> &VARIANT {
+            &self.0
+        }
+    }
+    impl Drop for OwnedVariant {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = VariantClear(&mut self.0);
+            }
+        }
+    }
+
+    struct ExcepInfoGuard(EXCEPINFO);
+    impl ExcepInfoGuard {
+        fn new() -> Self {
+            Self(EXCEPINFO::default())
+        }
+        fn description(&self) -> String {
+            let desc = &*self.0.bstrDescription;
+            desc.to_string()
+        }
+    }
+    impl Drop for ExcepInfoGuard {
+        fn drop(&mut self) {
+            unsafe {
+                ManuallyDrop::drop(&mut self.0.bstrSource);
+                ManuallyDrop::drop(&mut self.0.bstrDescription);
+                ManuallyDrop::drop(&mut self.0.bstrHelpFile);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct ParamMeta {
+        is_out: bool,
+        is_retval: bool,
+        pointed_vt: VARENUM,
+    }
+
+    #[derive(Debug, Clone)]
+    struct FuncMeta {
+        name: String,
+        memid: i32,
+        params: Vec<ParamMeta>,
+    }
+
+    #[derive(Debug, Clone)]
+    pub enum ComInArg {
+        Int(i32),
+        Str(String),
+    }
+
+    #[derive(Debug, Clone)]
+    pub enum ComOutVal {
+        Int(i32),
+        Float(f64),
+        Str(String),
+        Bool(bool),
+        IntArray(Vec<i32>),
+        FloatArray(Vec<f64>),
+        Empty,
+    }
+
+    impl ComOutVal {
+        pub fn as_i32(&self) -> Option<i32> {
+            match self {
+                Self::Int(v) => Some(*v),
+                Self::Float(v) if v.is_finite() => Some(*v as i32),
+                Self::Bool(b) => Some(if *b { 1 } else { 0 }),
+                _ => None,
+            }
+        }
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::Str(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+        pub fn as_i32_vec(&self) -> Option<Vec<i32>> {
+            match self {
+                Self::IntArray(v) => Some(v.clone()),
+                Self::FloatArray(v) => Some(v.iter().map(|x| *x as i32).collect()),
+                Self::Int(x) => Some(vec![*x]),
+                _ => None,
+            }
+        }
+        pub fn as_f64_vec(&self) -> Option<Vec<f64>> {
+            match self {
+                Self::FloatArray(v) => Some(v.clone()),
+                Self::IntArray(v) => Some(v.iter().map(|x| *x as f64).collect()),
+                _ => None,
+            }
+        }
+    }
+
+    pub struct ComCallResult {
+        pub retval: Option<ComOutVal>,
+        pub out_args: Vec<ComOutVal>,
+    }
+
+    enum OutSlot {
+        I4(i32),
+        I2(i16),
+        R8(f64),
+        Bool(VARIANT_BOOL),
+        Bstr(BSTR),
+        Var(VARIANT),
+    }
+    impl Drop for OutSlot {
+        fn drop(&mut self) {
+            if let Self::Var(ref mut v) = self {
+                unsafe {
+                    let _ = VariantClear(v);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn hr_hex(hr: HRESULT) -> String {
+        format!("0x{:08X}", hr.0 as u32)
+    }
+
+    pub fn run_on_sta_thread<T, F>(f: F) -> std::result::Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> std::result::Result<T, String> + Send + 'static,
+    {
+        let handle = std::thread::Builder::new()
+            .name("eclab-com-sta".to_string())
+            .spawn(move || {
+                let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                if hr != S_OK && hr != S_FALSE {
+                    let msg = format!(
+                        "instErr.OLECOM_UNAVAILABLE|CoInitializeEx(STA) failed (HRESULT={})",
+                        hr_hex(hr)
+                    );
+                    crate::logger::log_error(
+                        crate::logger::LogCategory::Instrument,
+                        None,
+                        msg.clone(),
+                        None,
+                    );
+                    return Err(msg);
+                }
+                let _guard = ComStaGuard;
+                f()
+            })
+            .map_err(|e| format!("instErr.WORKER_SPAWN_FAILED|STA thread spawn failed: {e}"))?;
+        handle
+            .join()
+            .map_err(|_| "instErr.OLECOM_UNAVAILABLE|STA COM thread panicked".to_string())?
+    }
+
+    unsafe fn unwrap_pointed_vt(td: &TYPEDESC) -> VARENUM {
+        let mut cur = td;
+        for _ in 0..4 {
+            if cur.vt == VT_PTR && !unsafe { cur.Anonymous.lptdesc }.is_null() {
+                cur = unsafe { &*cur.Anonymous.lptdesc };
+            } else {
+                break;
+            }
+        }
+        cur.vt
+    }
+
+    unsafe fn extract_safearray(psa: *const windows::Win32::System::Com::SAFEARRAY) -> ComOutVal {
+        if psa.is_null() {
+            return ComOutVal::Empty;
+        }
+        let dims = unsafe { SafeArrayGetDim(psa) };
+        if dims == 0 {
+            return ComOutVal::Empty;
+        }
+        let Ok(lb) = (unsafe { SafeArrayGetLBound(psa, 1) }) else {
+            return ComOutVal::Empty;
+        };
+        let Ok(ub) = (unsafe { SafeArrayGetUBound(psa, 1) }) else {
+            return ComOutVal::Empty;
+        };
+        if ub < lb {
+            return ComOutVal::IntArray(Vec::new());
+        }
+        let len = (ub - lb + 1) as usize;
+        let vt = unsafe { SafeArrayGetVartype(psa) }.unwrap_or(VT_VARIANT);
+
+        if vt == VT_I4 || vt == VT_UI4 || vt == VT_INT || vt == VT_UINT {
+            let mut data_ptr: *mut c_void = ptr::null_mut();
+            if unsafe { SafeArrayAccessData(psa, &mut data_ptr) }.is_ok() && !data_ptr.is_null() {
+                let _guard = SafeArrayAccessGuard(psa);
+                let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const i32, len) };
+                return ComOutVal::IntArray(slice.to_vec());
+            }
+            let mut out = Vec::with_capacity(len);
+            for i in lb..=ub {
+                let mut val = 0i32;
+                let _ = unsafe { SafeArrayGetElement(psa, &i, &mut val as *mut i32 as *mut c_void) };
+                out.push(val);
+            }
+            return ComOutVal::IntArray(out);
+        }
+
+        if vt == VT_I2 {
+            let mut data_ptr: *mut c_void = ptr::null_mut();
+            if unsafe { SafeArrayAccessData(psa, &mut data_ptr) }.is_ok() && !data_ptr.is_null() {
+                let _guard = SafeArrayAccessGuard(psa);
+                let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const i16, len) };
+                return ComOutVal::IntArray(slice.iter().map(|&x| i32::from(x)).collect());
+            }
+            return ComOutVal::Empty;
+        }
+
+        if vt == VT_R8 {
+            let mut data_ptr: *mut c_void = ptr::null_mut();
+            if unsafe { SafeArrayAccessData(psa, &mut data_ptr) }.is_ok() && !data_ptr.is_null() {
+                let _guard = SafeArrayAccessGuard(psa);
+                let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const f64, len) };
+                return ComOutVal::FloatArray(slice.to_vec());
+            }
+            let mut out = Vec::with_capacity(len);
+            for i in lb..=ub {
+                let mut val = 0f64;
+                let _ = unsafe { SafeArrayGetElement(psa, &i, &mut val as *mut f64 as *mut c_void) };
+                out.push(val);
+            }
+            return ComOutVal::FloatArray(out);
+        }
+
+        if vt == VT_R4 {
+            let mut data_ptr: *mut c_void = ptr::null_mut();
+            if unsafe { SafeArrayAccessData(psa, &mut data_ptr) }.is_ok() && !data_ptr.is_null() {
+                let _guard = SafeArrayAccessGuard(psa);
+                let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const f32, len) };
+                return ComOutVal::FloatArray(slice.iter().map(|&x| f64::from(x)).collect());
+            }
+            return ComOutVal::Empty;
+        }
+
+        // Default: VT_VARIANT (or mixed numeric array)
+        let mut floats = Vec::with_capacity(len);
+        let mut all_ints = true;
+        for i in lb..=ub {
+            let mut v = OwnedVariant::new(unsafe { VariantInit() });
+            if unsafe { SafeArrayGetElement(psa, &i, v.as_mut_ptr() as *mut c_void) }.is_ok() {
+                match unsafe { extract_variant(v.get()) } {
+                    ComOutVal::Int(x) => floats.push(f64::from(x)),
+                    ComOutVal::Float(x) => {
+                        all_ints = false;
+                        floats.push(x);
+                    }
+                    ComOutVal::Bool(b) => floats.push(if b { 1.0 } else { 0.0 }),
+                    _ => floats.push(0.0),
+                }
+            }
+        }
+        if all_ints {
+            ComOutVal::IntArray(floats.into_iter().map(|x| x as i32).collect())
+        } else {
+            ComOutVal::FloatArray(floats)
+        }
+    }
+
+    unsafe fn extract_variant(var: &VARIANT) -> ComOutVal {
+        let inner = unsafe { &*var.Anonymous.Anonymous };
+        let vt = inner.vt;
+        let is_byref = (vt.0 & VT_BYREF.0) != 0;
+        let is_array = (vt.0 & VT_ARRAY.0) != 0;
+        let base_vt = VARENUM(vt.0 & !(VT_BYREF.0 | VT_ARRAY.0));
+
+        if is_array {
+            let psa = if is_byref {
+                let pp = unsafe { inner.Anonymous.pparray };
+                if pp.is_null() {
+                    ptr::null()
+                } else {
+                    unsafe { *pp as *const _ }
+                }
+            } else {
+                unsafe { inner.Anonymous.parray as *const _ }
+            };
+            return unsafe { extract_safearray(psa) };
+        }
+
+        if is_byref {
+            let ptr_val = unsafe { inner.Anonymous.byref };
+            if ptr_val.is_null() {
+                return ComOutVal::Empty;
+            }
+            return match base_vt {
+                VT_I4 | VT_UI4 | VT_INT | VT_UINT => {
+                    ComOutVal::Int(unsafe { *(ptr_val as *const i32) })
+                }
+                VT_I2 => ComOutVal::Int(i32::from(unsafe { *(ptr_val as *const i16) })),
+                VT_R8 => ComOutVal::Float(unsafe { *(ptr_val as *const f64) }),
+                VT_R4 => ComOutVal::Float(f64::from(unsafe { *(ptr_val as *const f32) })),
+                VT_BOOL => ComOutVal::Bool(unsafe { *(ptr_val as *const VARIANT_BOOL) } != VARIANT_FALSE),
+                VT_BSTR => {
+                    let pb = unsafe { &*(ptr_val as *const BSTR) };
+                    ComOutVal::Str(pb.to_string())
+                }
+                VT_VARIANT => unsafe { extract_variant(&*(ptr_val as *const VARIANT)) },
+                _ => ComOutVal::Empty,
+            };
+        }
+
+        match base_vt {
+            VT_I4 | VT_UI4 | VT_INT | VT_UINT => ComOutVal::Int(unsafe { inner.Anonymous.lVal }),
+            VT_I2 => ComOutVal::Int(i32::from(unsafe { inner.Anonymous.iVal })),
+            VT_R8 => ComOutVal::Float(unsafe { inner.Anonymous.dblVal }),
+            VT_R4 => ComOutVal::Float(f64::from(unsafe { inner.Anonymous.fltVal })),
+            VT_BOOL => ComOutVal::Bool(unsafe { inner.Anonymous.boolVal } != VARIANT_FALSE),
+            VT_BSTR => ComOutVal::Str(unsafe { (&*inner.Anonymous.bstrVal).to_string() }),
+            _ => ComOutVal::Empty,
+        }
+    }
+
+    fn inspect_type_info(ti: &ITypeInfo) -> std::result::Result<(GUID, Vec<FuncMeta>), String> {
+        let attr_ptr = unsafe { ti.GetTypeAttr() }
+            .map_err(|e| format!("GetTypeAttr failed (HRESULT={})", hr_hex(e.code())))?;
+        let _attr_guard = TypeAttrGuard(ti, attr_ptr);
+        let attr = unsafe { &*attr_ptr };
+        let iid = attr.guid;
+        let mut funcs = Vec::with_capacity(usize::from(attr.cFuncs));
+
+        for idx in 0..attr.cFuncs {
+            let Ok(fd_ptr) = (unsafe { ti.GetFuncDesc(u32::from(idx)) }) else {
+                continue;
+            };
+            let _fd_guard = FuncDescGuard(ti, fd_ptr);
+            let fd = unsafe { &*fd_ptr };
+            let mut bname = BSTR::default();
+            let mut help_ctx = 0u32;
+            if unsafe { ti.GetDocumentation(fd.memid, Some(&mut bname), None, &mut help_ctx, None) }
+                .is_err()
+            {
+                continue;
+            }
+            let name = bname.to_string();
+            let param_count = fd.cParams.max(0) as usize;
+            let mut params = Vec::with_capacity(param_count);
+            if param_count > 0 && !fd.lprgelemdescParam.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(fd.lprgelemdescParam, param_count) };
+                for elem in slice {
+                    let pflags = unsafe { elem.Anonymous.paramdesc.wParamFlags.0 };
+                    let is_out = (pflags & PARAMFLAG_FOUT.0) != 0;
+                    let is_retval = (pflags & PARAMFLAG_FRETVAL.0) != 0;
+                    let pointed_vt = unsafe { unwrap_pointed_vt(&elem.tdesc) };
+                    params.push(ParamMeta {
+                        is_out,
+                        is_retval,
+                        pointed_vt,
+                    });
+                }
+            }
+            funcs.push(FuncMeta {
+                name,
+                memid: fd.memid,
+                params,
+            });
+        }
+        Ok((iid, funcs))
+    }
+
+    fn resolve_interface_type_info(
+        typelib: &ITypeLib,
+        clsid: &GUID,
+    ) -> std::result::Result<(ITypeInfo, GUID, Vec<FuncMeta>), String> {
+        let count = unsafe { typelib.GetTypeInfoCount() };
+
+        // Pass 1: locate coclass matching CLSID (or name containing "EClabExe") -> default interface
+        for i in 0..count {
+            let Ok(ti) = (unsafe { typelib.GetTypeInfo(i) }) else {
+                continue;
+            };
+            let Ok(attr_ptr) = (unsafe { ti.GetTypeAttr() }) else {
+                continue;
+            };
+            let _attr_guard = TypeAttrGuard(&ti, attr_ptr);
+            let attr = unsafe { &*attr_ptr };
+            if attr.typekind != TKIND_COCLASS {
+                continue;
+            }
+            let mut cname = BSTR::default();
+            let mut help_ctx = 0u32;
+            let _ = unsafe { ti.GetDocumentation(-1, Some(&mut cname), None, &mut help_ctx, None) };
+            let name_matches = cname.to_string().to_ascii_lowercase().contains("eclabexe");
+            if attr.guid != *clsid && !name_matches {
+                continue;
+            }
+            for j in 0..attr.cImplTypes {
+                let flags = unsafe { ti.GetImplTypeFlags(u32::from(j)) }
+                    .map(|f| f.0)
+                    .unwrap_or(0);
+                if (flags & IMPLTYPEFLAG_FDEFAULT.0) != 0 && (flags & IMPLTYPEFLAG_FSOURCE.0) == 0 {
+                    if let Ok(href) = unsafe { ti.GetRefTypeOfImplType(u32::from(j)) } {
+                        if let Ok(ref_ti) = unsafe { ti.GetRefTypeInfo(href) } {
+                            if let Ok((iid, funcs)) = inspect_type_info(&ref_ti) {
+                                if !funcs.is_empty() {
+                                    return Ok((ref_ti, iid, funcs));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: locate interface/dispinterface named IEClabExe or exposing GetDeviceSN
+        let mut fallback_hit: Option<(ITypeInfo, GUID, Vec<FuncMeta>)> = None;
+        for i in 0..count {
+            let Ok(ti) = (unsafe { typelib.GetTypeInfo(i) }) else {
+                continue;
+            };
+            let Ok(attr_ptr) = (unsafe { ti.GetTypeAttr() }) else {
+                continue;
+            };
+            let kind = unsafe { (*attr_ptr).typekind };
+            unsafe {
+                ti.ReleaseTypeAttr(attr_ptr);
+            }
+            if kind != TKIND_INTERFACE && kind != TKIND_DISPATCH {
+                continue;
+            }
+            let mut tname = BSTR::default();
+            let mut help_ctx = 0u32;
+            let _ = unsafe { ti.GetDocumentation(-1, Some(&mut tname), None, &mut help_ctx, None) };
+            let Ok((iid, funcs)) = inspect_type_info(&ti) else {
+                continue;
+            };
+            if tname.to_string().eq_ignore_ascii_case("IEClabExe") {
+                return Ok((ti, iid, funcs));
+            }
+            if fallback_hit.is_none()
+                && funcs
+                    .iter()
+                    .any(|f| f.name.eq_ignore_ascii_case("GetDeviceSN"))
+            {
+                fallback_hit = Some((ti, iid, funcs));
+            }
+        }
+
+        fallback_hit.ok_or_else(|| {
+            "instErr.OLECOM_UNAVAILABLE|IEClabExe interface with GetDeviceSN not found in EC-Lab TypeLib"
+                .to_string()
+        })
+    }
+
+    pub struct OleComSession {
+        iface: IUnknown,
+        type_info: ITypeInfo,
+        funcs: Vec<FuncMeta>,
+        pub available_methods: Vec<String>,
+    }
+
+    impl OleComSession {
+        pub fn connect(eclab_exe_path: Option<&str>) -> std::result::Result<Self, String> {
+            let prog_w = to_wide_null(ECLAB_PROG_ID);
+            let clsid = unsafe { CLSIDFromProgID(PCWSTR(prog_w.as_ptr())) }.map_err(|e| {
+                let msg = format!(
+                    "instErr.OLECOM_UNAVAILABLE|CLSIDFromProgID({ECLAB_PROG_ID}) failed (HRESULT={})",
+                    hr_hex(e.code())
+                );
+                crate::logger::log_error(
+                    crate::logger::LogCategory::Instrument,
+                    None,
+                    msg.clone(),
+                    None,
+                );
+                msg
+            })?;
+
+            // Cross-process COM marshaling attaches directly to the running 32-bit EClab.exe server.
+            let unk: IUnknown =
+                unsafe { CoCreateInstance(&clsid, None, CLSCTX_LOCAL_SERVER) }.map_err(|e| {
+                    let msg = format!(
+                        "instErr.OLECOM_UNAVAILABLE|CoCreateInstance(CLSCTX_LOCAL_SERVER) failed (HRESULT={})",
+                        hr_hex(e.code())
+                    );
+                    crate::logger::log_error(
+                        crate::logger::LogCategory::Instrument,
+                        None,
+                        msg.clone(),
+                        None,
+                    );
+                    msg
+                })?;
+
+            let exe_candidate = eclab_exe_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    let p = probe_biologic_environment(None, None);
+                    p.detected_eclab_exe.or(p.olecom_registered_server_path)
+                })
+                .ok_or_else(|| {
+                    "instErr.OLECOM_ECLAB_NOT_FOUND|EClab.exe path unavailable for LoadTypeLibEx"
+                        .to_string()
+                })?;
+
+            let validated_exe = validate_eclab_exe_path(&exe_candidate)?;
+            let exe_w = to_wide_null(&validated_exe.to_string_lossy());
+            let typelib: ITypeLib =
+                unsafe { LoadTypeLibEx(PCWSTR(exe_w.as_ptr()), REGKIND_NONE) }.map_err(|e| {
+                    let msg = format!(
+                        "instErr.OLECOM_UNAVAILABLE|LoadTypeLibEx({}) failed (HRESULT={})",
+                        validated_exe.display(),
+                        hr_hex(e.code())
+                    );
+                    crate::logger::log_error(
+                        crate::logger::LogCategory::Instrument,
+                        None,
+                        msg.clone(),
+                        None,
+                    );
+                    msg
+                })?;
+
+            let (type_info, iid, funcs) = resolve_interface_type_info(&typelib, &clsid)?;
+            let available_methods: Vec<String> = funcs.iter().map(|f| f.name.clone()).collect();
+
+            let mut raw_iface: *mut c_void = ptr::null_mut();
+            let qi_hr = unsafe { unk.query(&iid, &mut raw_iface) };
+            let iface = if qi_hr.is_ok() && !raw_iface.is_null() {
+                unsafe { IUnknown::from_raw(raw_iface) }
+            } else {
+                crate::logger::log_warn(
+                    crate::logger::LogCategory::Instrument,
+                    None,
+                    format!(
+                        "QueryInterface(IEClabExe {:?}) returned HRESULT={}, falling back to IUnknown pointer",
+                        iid,
+                        hr_hex(qi_hr)
+                    ),
+                    Some(format!("ITypeInfo methods=[{}]", available_methods.join(", "))),
+                );
+                unk
+            };
+
+            Ok(Self {
+                iface,
+                type_info,
+                funcs,
+                available_methods,
+            })
+        }
+
+        pub fn invoke_method(
+            &self,
+            name: &str,
+            in_args: &[ComInArg],
+        ) -> std::result::Result<ComCallResult, String> {
+            let Some(meta) = self.funcs.iter().find(|f| f.name.eq_ignore_ascii_case(name)) else {
+                let methods_str = self.available_methods.join(", ");
+                crate::logger::log_error(
+                    crate::logger::LogCategory::Instrument,
+                    None,
+                    format!("EC-Lab OLE-COM method '{name}' not found in ITypeInfo"),
+                    Some(format!("ITypeInfo methods=[{methods_str}]")),
+                );
+                return Err(format!(
+                    "instErr.OLECOM_UNAVAILABLE|method '{name}' not found in ITypeInfo"
+                ));
+            };
+
+            let mut out_slots: Vec<Box<OutSlot>> = Vec::new();
+            let mut out_slot_indices: Vec<usize> = Vec::new();
+            let mut raw_args: Vec<VARIANT> = Vec::new();
+            let mut in_cursor = 0usize;
+
+            struct OwnedVariantVec(Vec<VARIANT>);
+            impl Drop for OwnedVariantVec {
+                fn drop(&mut self) {
+                    for v in &mut self.0 {
+                        unsafe {
+                            let _ = VariantClear(v);
+                        }
+                    }
+                }
+            }
+
+            for pm in &meta.params {
+                if pm.is_retval {
+                    continue;
+                }
+                if pm.is_out {
+                    let slot_idx = out_slots.len();
+                    let mut v = unsafe { VariantInit() };
+                    let inner = unsafe { &mut *v.Anonymous.Anonymous };
+                    match pm.pointed_vt {
+                        VT_I4 | VT_UI4 | VT_INT | VT_UINT => {
+                            let mut b = Box::new(OutSlot::I4(0));
+                            let OutSlot::I4(ref mut x) = *b else {
+                                return Err("instErr.OLECOM_UNAVAILABLE|internal slot error".to_string());
+                            };
+                            inner.vt = VARENUM(VT_BYREF.0 | VT_I4.0);
+                            inner.Anonymous.plVal = x as *mut i32;
+                            out_slots.push(b);
+                        }
+                        VT_I2 => {
+                            let mut b = Box::new(OutSlot::I2(0));
+                            let OutSlot::I2(ref mut x) = *b else {
+                                return Err("instErr.OLECOM_UNAVAILABLE|internal slot error".to_string());
+                            };
+                            inner.vt = VARENUM(VT_BYREF.0 | VT_I2.0);
+                            inner.Anonymous.piVal = x as *mut i16;
+                            out_slots.push(b);
+                        }
+                        VT_R8 => {
+                            let mut b = Box::new(OutSlot::R8(0.0));
+                            let OutSlot::R8(ref mut x) = *b else {
+                                return Err("instErr.OLECOM_UNAVAILABLE|internal slot error".to_string());
+                            };
+                            inner.vt = VARENUM(VT_BYREF.0 | VT_R8.0);
+                            inner.Anonymous.pdblVal = x as *mut f64;
+                            out_slots.push(b);
+                        }
+                        VT_BOOL => {
+                            let mut b = Box::new(OutSlot::Bool(VARIANT_FALSE));
+                            let OutSlot::Bool(ref mut x) = *b else {
+                                return Err("instErr.OLECOM_UNAVAILABLE|internal slot error".to_string());
+                            };
+                            inner.vt = VARENUM(VT_BYREF.0 | VT_BOOL.0);
+                            inner.Anonymous.pboolVal = x as *mut VARIANT_BOOL;
+                            out_slots.push(b);
+                        }
+                        VT_BSTR => {
+                            let mut b = Box::new(OutSlot::Bstr(BSTR::default()));
+                            let OutSlot::Bstr(ref mut x) = *b else {
+                                return Err("instErr.OLECOM_UNAVAILABLE|internal slot error".to_string());
+                            };
+                            inner.vt = VARENUM(VT_BYREF.0 | VT_BSTR.0);
+                            inner.Anonymous.pbstrVal = x as *mut BSTR;
+                            out_slots.push(b);
+                        }
+                        _ => {
+                            let mut b = Box::new(OutSlot::Var(unsafe { VariantInit() }));
+                            let OutSlot::Var(ref mut x) = *b else {
+                                return Err("instErr.OLECOM_UNAVAILABLE|internal slot error".to_string());
+                            };
+                            inner.vt = VARENUM(VT_BYREF.0 | VT_VARIANT.0);
+                            inner.Anonymous.pvarVal = x as *mut VARIANT;
+                            out_slots.push(b);
+                        }
+                    }
+                    out_slot_indices.push(slot_idx);
+                    raw_args.push(v);
+                } else {
+                    let arg = in_args.get(in_cursor).ok_or_else(|| {
+                        format!(
+                            "instErr.OLECOM_UNAVAILABLE|missing input arg #{in_cursor} for {name}"
+                        )
+                    })?;
+                    in_cursor += 1;
+                    let mut v = unsafe { VariantInit() };
+                    let inner = unsafe { &mut *v.Anonymous.Anonymous };
+                    match arg {
+                        ComInArg::Int(val) => {
+                            inner.vt = VT_I4;
+                            inner.Anonymous.lVal = *val;
+                        }
+                        ComInArg::Str(s) => {
+                            inner.vt = VT_BSTR;
+                            inner.Anonymous.bstrVal = ManuallyDrop::new(BSTR::from(s.as_str()));
+                        }
+                    }
+                    raw_args.push(v);
+                }
+            }
+
+            // COM DISPPARAMS expects arguments in reverse declaration order.
+            raw_args.reverse();
+            let mut rgvarg = OwnedVariantVec(raw_args);
+            let mut dispparams = DISPPARAMS {
+                rgvarg: if rgvarg.0.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    rgvarg.0.as_mut_ptr()
+                },
+                rgdispidNamedArgs: ptr::null_mut(),
+                cArgs: rgvarg.0.len() as u32,
+                cNamedArgs: 0,
+            };
+
+            let mut var_result = OwnedVariant::new(unsafe { VariantInit() });
+            let mut excep = ExcepInfoGuard::new();
+            let mut arg_err = 0u32;
+
+            let call_res = unsafe {
+                self.type_info.Invoke(
+                    self.iface.as_raw(),
+                    meta.memid,
+                    DISPATCH_METHOD,
+                    &mut dispparams,
+                    var_result.as_mut_ptr(),
+                    &mut excep.0,
+                    &mut arg_err,
+                )
+            };
+
+            if let Err(e) = call_res {
+                let hr = hr_hex(e.code());
+                let desc = excep.description();
+                let methods_str = self.available_methods.join(", ");
+                crate::logger::log_error(
+                    crate::logger::LogCategory::Instrument,
+                    None,
+                    format!(
+                        "EC-Lab OLE-COM '{name}' failed (HRESULT={hr}, argErr={arg_err})"
+                    ),
+                    Some(format!(
+                        "excep_desc={desc}; scode=0x{:08X}; ITypeInfo methods=[{methods_str}]",
+                        excep.0.scode as u32
+                    )),
+                );
+                return Err(format!(
+                    "instErr.OLECOM_UNAVAILABLE|{name} failed (HRESULT={hr}, argErr={arg_err})"
+                ));
+            }
+
+            let retval_val = unsafe { extract_variant(var_result.get()) };
+            let retval = if matches!(retval_val, ComOutVal::Empty) {
+                None
+            } else {
+                Some(retval_val)
+            };
+
+            let mut out_args = Vec::with_capacity(out_slot_indices.len());
+            for idx in out_slot_indices {
+                if let Some(slot) = out_slots.get(idx) {
+                    let val = match &**slot {
+                        OutSlot::I4(x) => ComOutVal::Int(*x),
+                        OutSlot::I2(x) => ComOutVal::Int(i32::from(*x)),
+                        OutSlot::R8(x) => ComOutVal::Float(*x),
+                        OutSlot::Bool(b) => ComOutVal::Bool(*b != VARIANT_FALSE),
+                        OutSlot::Bstr(b) => ComOutVal::Str(b.to_string()),
+                        OutSlot::Var(v) => unsafe { extract_variant(v) },
+                    };
+                    out_args.push(val);
+                }
+            }
+
+            Ok(ComCallResult { retval, out_args })
+        }
+    }
+}
+
 /// Attach to the running interactive BioLogic EC-Lab 11.61 COM server (`EClabCOM.EClabExe`)
+/// via native Rust Windows COM (`LoadTypeLibEx` + `ITypeInfo::Invoke` on a dedicated STA thread)
 /// and query real devices, serial numbers, exact channel counts, and live status.
 #[cfg(target_os = "windows")]
-pub fn query_biologic_olecom_capabilities() -> std::result::Result<DeviceCapabilities, String> {
-    use std::process::Command;
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$progId = 'EClabCOM.EClabExe'
-$srv = $null
-try {
-    $srv = [System.Runtime.InteropServices.Marshal]::GetActiveObject($progId)
-} catch {
-    try {
-        $t = [System.Type]::GetTypeFromProgID($progId, $true)
-        $srv = [System.Activator]::CreateInstance($t)
-    } catch {
-        @{ ok = $false; error = ('Attach EClabCOM.EClabExe failed: ' + $_.Exception.Message); devices = @() } | ConvertTo-Json -Compress -Depth 6
-        exit 0
-    }
-}
-
-try { $null = $srv.EnableMessagesWindows(0) } catch { }
-
-function Normalize-IntArray($raw) {
-    if ($null -eq $raw) { return @() }
-    if ($raw -is [System.Array]) {
-        $list = @()
-        foreach ($item in $raw) {
-            try { $list += [int]$item } catch { $list += 0 }
-        }
-        return ,$list
-    }
-    try { return ,@([int]$raw) } catch { return @() }
-}
-
-$devices = @()
-$lastErr = $null
-for ($devIdx = 0; $devIdx -lt 100; $devIdx++) {
-    $devSn = 0
-    $chRaw = $null
-    $okCode = 0
-    $called = $false
-    try {
-        $okCode = [int]$srv.GetDeviceSN($devIdx, [ref]$devSn, [ref]$chRaw)
-        $called = $true
-    } catch {
-        try {
-            $okCode = 0
-            $srv.GetDeviceSN($devIdx, [ref]$devSn, [ref]$chRaw, [ref]$okCode)
-            $called = $true
-        } catch {
-            try {
-                $ret = $srv.GetDeviceSN($devIdx)
-                if ($null -ne $ret -and $ret.Count -ge 3) {
-                    $devSn = [int]$ret[0]
-                    $chRaw = $ret[1]
-                    $okCode = [int]$ret[2]
-                    $called = $true
-                } else {
-                    $lastErr = $_.Exception.Message
-                }
-            } catch {
-                $lastErr = $_.Exception.Message
-            }
-        }
-    }
-    if (-not $called) {
-        if ($devices.Count -eq 0) {
-            @{ ok = $false; error = ("GetDeviceSN invocation failed: " + $lastErr); devices = @() } | ConvertTo-Json -Compress -Depth 6
-            exit 0
-        }
-        break
-    }
-    if ($okCode -ne 1) { break }
-
-    $devType = $null
-    try {
-        $dt = ''
-        $dtOk = [int]$srv.GetDeviceType($devIdx, [ref]$dt)
-        if ($dtOk -eq 1 -and -not [string]::IsNullOrWhiteSpace($dt)) { $devType = $dt.Trim() }
-    } catch {
-        try {
-            $dtRet = $srv.GetDeviceType($devIdx)
-            if ($null -ne $dtRet -and $dtRet.Count -ge 1 -and $dtRet[0]) {
-                $devType = ([string]$dtRet[0]).Trim()
-            }
-        } catch { }
-    }
-
-    $chSns = Normalize-IntArray $chRaw
-    $isOnline = ($devSn -ne 0)
-    $chList = @()
-    for ($chIdx = 0; $chIdx -lt $chSns.Count; $chIdx++) {
-        $stCode = $null
-        $eisCode = $null
-        $connCode = $null
-        try {
-            $ms = $srv.MeasureStatus($devIdx, $chIdx)
-            if ($null -ne $ms -and $ms.Count -ge 32) {
-                $allZero = $true
-                foreach ($v in $ms) {
-                    if ([double]$v -ne 0.0) { $allZero = $false; break }
-                }
-                if (-not $allZero) {
-                    $stCode = [int]$ms[0]
-                    $eisCode = [int]$ms[3]
-                    $connCode = [int]$ms[31]
-                }
-            }
-        } catch { }
-        $chList += @{
-            channel_index = $chIdx
-            channel_serial = if ($chSns[$chIdx] -ne 0) { [string]$chSns[$chIdx] } else { $null }
-            status_code = $stCode
-            eis_code = $eisCode
-            connection_code = $connCode
-        }
-    }
-
-    $devices += @{
-        device_index = $devIdx
-        device_type = $devType
-        device_serial = if ($devSn -ne 0) { [string]$devSn } else { $null }
-        is_online = $isOnline
-        channels = $chList
-    }
-}
-
-@{ ok = $true; error = $null; devices = $devices } | ConvertTo-Json -Compress -Depth 6
-"#;
+pub fn query_biologic_olecom_capabilities(
+    eclab_exe_path: Option<&str>,
+) -> std::result::Result<DeviceCapabilities, String> {
+    let exe_owned = eclab_exe_path.map(String::from);
     let t0 = Instant::now();
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-        .map_err(|e| {
-            crate::logger::log_error(
-                crate::logger::LogCategory::Instrument,
-                Some(t0.elapsed().as_secs_f64() * 1e3),
-                "BioLogic OLE-COM discovery PowerShell spawn failed".to_string(),
-                Some(e.to_string()),
-            );
-            format!("instErr.WORKER_SPAWN_FAILED|{e}")
-        })?;
-    let elapsed = t0.elapsed().as_secs_f64() * 1e3;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if !out.status.success() {
-        crate::logger::log_error(
-            crate::logger::LogCategory::Instrument,
-            Some(elapsed),
-            "BioLogic OLE-COM discovery exited non-zero".to_string(),
-            Some(format!("exit={:?}; stderr={stderr}", out.status.code())),
-        );
-        return Err(format!("instErr.OLECOM_UNAVAILABLE|{stderr}"));
-    }
-    let json_line = stdout
-        .lines()
-        .rev()
-        .find(|l| l.trim_start().starts_with('{'))
-        .unwrap_or("");
-    let payload: OleComDiscoveryPayload = serde_json::from_str(json_line).map_err(|e| {
-        crate::logger::log_error(
-            crate::logger::LogCategory::Instrument,
-            Some(elapsed),
-            "BioLogic OLE-COM discovery returned invalid JSON".to_string(),
-            Some(format!("err={e}; stdout={stdout}; stderr={stderr}")),
-        );
-        format!("instErr.OLECOM_UNAVAILABLE|invalid discovery payload: {e}")
+    let payload = olecom_native::run_on_sta_thread(move || {
+        let sess = olecom_native::OleComSession::connect(exe_owned.as_deref())?;
+        // Disable popup windows when supported (ignored on EC-Lab v11.50 where absent).
+        let _ = sess.invoke_method("EnableMessagesWindows", &[olecom_native::ComInArg::Int(0)]);
+
+        let mut devices = Vec::new();
+        for dev_idx in 0u32..100 {
+            let res = sess.invoke_method(
+                "GetDeviceSN",
+                &[olecom_native::ComInArg::Int(dev_idx as i32)],
+            )?;
+            let dev_sn = res.out_args.first().and_then(|v| v.as_i32()).unwrap_or(0);
+            let ch_sns = res
+                .out_args
+                .get(1)
+                .and_then(|v| v.as_i32_vec())
+                .unwrap_or_default();
+            let ok_code = res
+                .out_args
+                .get(2)
+                .and_then(|v| v.as_i32())
+                .or_else(|| res.retval.as_ref().and_then(|v| v.as_i32()))
+                .unwrap_or(0);
+            if ok_code != 1 {
+                break;
+            }
+
+            let device_type = sess
+                .invoke_method(
+                    "GetDeviceType",
+                    &[olecom_native::ComInArg::Int(dev_idx as i32)],
+                )
+                .ok()
+                .and_then(|dt| {
+                    let dt_ok = dt
+                        .out_args
+                        .get(1)
+                        .and_then(|v| v.as_i32())
+                        .or_else(|| dt.retval.as_ref().and_then(|v| v.as_i32()))
+                        .unwrap_or(1);
+                    if dt_ok == 1 {
+                        dt.out_args
+                            .first()
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    }
+                });
+
+            let is_online = dev_sn != 0;
+            let plugged = filter_plugged_channel_serials(dev_sn, &ch_sns);
+            let mut ch_list = Vec::with_capacity(plugged.len());
+            for (ch_idx, ch_sn) in plugged {
+                let (mut st_code, mut eis_code, mut conn_code) = (None, None, None);
+                if let Ok(ms_res) = sess.invoke_method(
+                    "MeasureStatus",
+                    &[
+                        olecom_native::ComInArg::Int(dev_idx as i32),
+                        olecom_native::ComInArg::Int(ch_idx as i32),
+                    ],
+                ) {
+                    if let Some(arr) = ms_res.out_args.first().and_then(|v| v.as_f64_vec()) {
+                        if arr.len() >= 32 && arr.iter().any(|&x| x != 0.0) {
+                            st_code = Some(arr[0] as i32);
+                            eis_code = Some(arr[3] as i32);
+                            conn_code = Some(arr[31] as i32);
+                        }
+                    }
+                }
+                ch_list.push(OleComDiscoveredChannel {
+                    channel_index: ch_idx,
+                    channel_serial: ch_sn,
+                    status_code: st_code,
+                    eis_code,
+                    connection_code: conn_code,
+                });
+            }
+
+            devices.push(OleComDiscoveredDevice {
+                device_index: dev_idx,
+                device_type,
+                device_serial: if dev_sn != 0 {
+                    Some(dev_sn.to_string())
+                } else {
+                    None
+                },
+                is_online,
+                channels: ch_list,
+            });
+        }
+
+        Ok(OleComDiscoveryPayload {
+            ok: true,
+            error: None,
+            devices,
+        })
     })?;
+
+    let elapsed = t0.elapsed().as_secs_f64() * 1e3;
     let caps = build_olecom_capabilities_from_discovery(&payload).map_err(|e| {
         crate::logger::log_error(
             crate::logger::LogCategory::Instrument,
             Some(elapsed),
             format!("BioLogic OLE-COM discovery rejected: {e}"),
-            Some(format!("devices={}; stderr={stderr}", payload.devices.len())),
+            Some(format!("devices={}", payload.devices.len())),
         );
         e
     })?;
@@ -1022,7 +1837,7 @@ for ($devIdx = 0; $devIdx -lt 100; $devIdx++) {
         crate::logger::LogCategory::Instrument,
         Some(elapsed),
         format!(
-            "BioLogic OLE-COM discovered {} ({} real ch)",
+            "BioLogic OLE-COM discovered {} ({} real ch via native COM)",
             caps.model,
             caps.channels.len()
         ),
@@ -1032,7 +1847,9 @@ for ($devIdx = 0; $devIdx -lt 100; $devIdx++) {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn query_biologic_olecom_capabilities() -> std::result::Result<DeviceCapabilities, String> {
+pub fn query_biologic_olecom_capabilities(
+    _eclab_exe_path: Option<&str>,
+) -> std::result::Result<DeviceCapabilities, String> {
     crate::logger::log_warn(
         crate::logger::LogCategory::Instrument,
         None,
@@ -1043,9 +1860,8 @@ pub fn query_biologic_olecom_capabilities() -> std::result::Result<DeviceCapabil
 }
 
 /// Dispatch an EC-Lab 11.61 OLE-COM command (`start` | `stop`) to a specific real
-/// `(device_index, hardware_channel_index)` via `EClabCOM.EClabExe`.
-/// Uses `SelectChannel -> LoadSettings -> SelectChannel -> RunChannel(dev, ch, outputMprPath)`
-/// for `start`, and `StopChannel(dev, ch)` for `stop`. Paths are passed via env vars (zero injection).
+/// `(device_index, hardware_channel_index)` via native Rust Windows COM (`ITypeInfo::Invoke`
+/// on a dedicated STA thread). Zero PowerShell, zero Python, zero shell injection.
 #[cfg(target_os = "windows")]
 pub fn dispatch_biologic_olecom_action(
     action: &str,
@@ -1053,121 +1869,110 @@ pub fn dispatch_biologic_olecom_action(
     hardware_channel_index: u32,
     mps_path: Option<&Path>,
     output_mpr_path: Option<&Path>,
+    eclab_exe_path: Option<&str>,
 ) -> std::result::Result<(), String> {
-    use std::process::Command;
-    let mps_str = mps_path
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let out_mpr_str = output_mpr_path
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$action = $env:ECS_OLECOM_ACTION
-$devIdx = [int]$env:ECS_OLECOM_DEV
-$chIdx = [int]$env:ECS_OLECOM_CH
-$mpsPath = $env:ECS_OLECOM_MPS
-$outMpr = $env:ECS_OLECOM_OUT_MPR
-$progId = 'EClabCOM.EClabExe'
-
-try {
-    $srv = [System.Runtime.InteropServices.Marshal]::GetActiveObject($progId)
-} catch {
-    try {
-        $t = [System.Type]::GetTypeFromProgID($progId, $true)
-        $srv = [System.Activator]::CreateInstance($t)
-    } catch {
-        Write-Error ('instErr.OLECOM_UNAVAILABLE|' + $_.Exception.Message)
-        exit 2
-    }
-}
-
-try { $null = $srv.EnableMessagesWindows(0) } catch { }
-
-function Invoke-Checked($name, [scriptblock]$call) {
-    $rc = & $call
-    if ([int]$rc -ne 1) {
-        Start-Sleep -Milliseconds 200
-        $rc = & $call
-    }
-    if ([int]$rc -ne 1) {
-        Write-Error ("instErr.OLECOM_UNAVAILABLE|$name returned code $rc (dev=$devIdx, ch=$chIdx)")
-        exit 3
-    }
-}
-
-switch ($action) {
-    'start' {
-        if ([string]::IsNullOrWhiteSpace($mpsPath) -or [string]::IsNullOrWhiteSpace($outMpr)) {
-            Write-Error 'instErr.OLECOM_UNAVAILABLE|missing mpsPath or outputMprPath'
-            exit 4
-        }
-        Invoke-Checked 'SelectChannel' { $srv.SelectChannel($devIdx, $chIdx) }
-        Invoke-Checked 'LoadSettings' { $srv.LoadSettings($devIdx, $chIdx, $mpsPath) }
-        Invoke-Checked 'SelectChannel' { $srv.SelectChannel($devIdx, $chIdx) }
-        Invoke-Checked 'RunChannel' { $srv.RunChannel($devIdx, $chIdx, $outMpr) }
-    }
-    'stop' {
-        Invoke-Checked 'StopChannel' { $srv.StopChannel($devIdx, $chIdx) }
-    }
-    default {
-        Write-Error ("instErr.OLECOM_UNAVAILABLE|unsupported action: $action")
-        exit 5
-    }
-}
-"#;
+    let action_owned = action.to_string();
+    let mps_owned = mps_path.map(|p| p.to_string_lossy().to_string());
+    let out_mpr_owned = output_mpr_path.map(|p| p.to_string_lossy().to_string());
+    let exe_owned = eclab_exe_path.map(String::from);
     let t0 = Instant::now();
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("ECS_OLECOM_ACTION", action)
-        .env("ECS_OLECOM_DEV", device_index.to_string())
-        .env("ECS_OLECOM_CH", hardware_channel_index.to_string())
-        .env("ECS_OLECOM_MPS", &mps_str)
-        .env("ECS_OLECOM_OUT_MPR", &out_mpr_str)
-        .output()
-        .map_err(|e| {
+
+    let res = olecom_native::run_on_sta_thread(move || {
+        let sess = olecom_native::OleComSession::connect(exe_owned.as_deref())?;
+        let _ = sess.invoke_method("EnableMessagesWindows", &[olecom_native::ComInArg::Int(0)]);
+
+        let invoke_checked = |method: &str,
+                              args: &[olecom_native::ComInArg]|
+         -> std::result::Result<(), String> {
+            let mut last_code = 0i32;
+            for attempt in 0..2 {
+                let r = sess.invoke_method(method, args)?;
+                let rc = r
+                    .retval
+                    .as_ref()
+                    .and_then(|v| v.as_i32())
+                    .or_else(|| r.out_args.last().and_then(|v| v.as_i32()))
+                    .unwrap_or(0);
+                if rc == 1 {
+                    return Ok(());
+                }
+                last_code = rc;
+                if attempt == 0 {
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+            let methods_str = sess.available_methods.join(", ");
             crate::logger::log_error(
                 crate::logger::LogCategory::Instrument,
-                Some(t0.elapsed().as_secs_f64() * 1e3),
+                None,
                 format!(
-                    "BioLogic OLECOM PowerShell spawn failed (action={action}, dev={device_index}, ch={hardware_channel_index})"
+                    "BioLogic OLE-COM '{method}' returned code {last_code} (dev={device_index}, ch={hardware_channel_index})"
                 ),
-                Some(format!("mps={mps_str}; out={out_mpr_str}; error={e}")),
+                Some(format!("ITypeInfo methods=[{methods_str}]")),
             );
-            format!("instErr.WORKER_SPAWN_FAILED|{e}")
-        })?;
+            Err(format!(
+                "instErr.OLECOM_UNAVAILABLE|{method} returned code {last_code} (dev={device_index}, ch={hardware_channel_index})"
+            ))
+        };
+
+        let dev_arg = olecom_native::ComInArg::Int(device_index as i32);
+        let ch_arg = olecom_native::ComInArg::Int(hardware_channel_index as i32);
+
+        match action_owned.as_str() {
+            "start" => {
+                let (Some(mps), Some(out_mpr)) = (mps_owned.as_deref(), out_mpr_owned.as_deref())
+                else {
+                    return Err(
+                        "instErr.OLECOM_UNAVAILABLE|missing mpsPath or outputMprPath".to_string(),
+                    );
+                };
+                invoke_checked("SelectChannel", &[dev_arg.clone(), ch_arg.clone()])?;
+                invoke_checked(
+                    "LoadSettings",
+                    &[
+                        dev_arg.clone(),
+                        ch_arg.clone(),
+                        olecom_native::ComInArg::Str(mps.to_string()),
+                    ],
+                )?;
+                invoke_checked("SelectChannel", &[dev_arg.clone(), ch_arg.clone()])?;
+                invoke_checked(
+                    "RunChannel",
+                    &[
+                        dev_arg,
+                        ch_arg,
+                        olecom_native::ComInArg::Str(out_mpr.to_string()),
+                    ],
+                )?;
+                Ok(())
+            }
+            "stop" => invoke_checked("StopChannel", &[dev_arg, ch_arg]),
+            other => Err(format!(
+                "instErr.OLECOM_UNAVAILABLE|unsupported action: {other}"
+            )),
+        }
+    });
+
     let elapsed = t0.elapsed().as_secs_f64() * 1e3;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        crate::logger::log_error(
+    match &res {
+        Ok(()) => crate::logger::log_info(
             crate::logger::LogCategory::Instrument,
             Some(elapsed),
             format!(
-                "BioLogic OLECOM '{action}' failed on dev={device_index} ch={hardware_channel_index}"
+                "BioLogic OLE-COM '{action}' dispatched via native COM (dev={device_index}, ch={hardware_channel_index})"
             ),
-            Some(format!(
-                "mps={mps_str}; out={out_mpr_str}; exit={:?}; stderr={stderr}",
-                out.status.code()
-            )),
-        );
-        if let Some(idx) = stderr.find("instErr.") {
-            return Err(stderr[idx..].lines().next().unwrap_or(&stderr).trim().to_string());
-        }
-        return Err(format!("instErr.OLECOM_UNAVAILABLE|{stderr}"));
-    }
-    crate::logger::log_info(
-        crate::logger::LogCategory::Instrument,
-        Some(elapsed),
-        format!(
-            "BioLogic OLECOM '{action}' dispatched to dev={device_index} ch={hardware_channel_index}"
+            None,
         ),
-        if mps_str.is_empty() && out_mpr_str.is_empty() {
-            None
-        } else {
-            Some(format!("mps={mps_str}; out={out_mpr_str}"))
-        },
-    );
-    Ok(())
+        Err(e) => crate::logger::log_error(
+            crate::logger::LogCategory::Instrument,
+            Some(elapsed),
+            format!(
+                "BioLogic OLE-COM '{action}' failed (dev={device_index}, ch={hardware_channel_index}): {e}"
+            ),
+            None,
+        ),
+    }
+    res
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1177,6 +1982,7 @@ pub fn dispatch_biologic_olecom_action(
     hardware_channel_index: u32,
     mps_path: Option<&Path>,
     output_mpr_path: Option<&Path>,
+    _eclab_exe_path: Option<&str>,
 ) -> std::result::Result<(), String> {
     crate::logger::log_warn(
         crate::logger::LogCategory::Instrument,
