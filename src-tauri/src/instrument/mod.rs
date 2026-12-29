@@ -11,11 +11,11 @@ pub use autolab_bridge::{
 };
 pub use biologic_bridge::{
     build_olecom_capabilities_from_discovery, extract_server_exe_path,
-    filter_plugged_channel_serials, generate_biologic_mps, probe_biologic_environment,
-    query_biologic_olecom_capabilities, register_biologic_olecom, validate_eclab_exe_path,
-    virtual_potentiostat_capabilities, BioLogicProbeResult, OleComDiscoveredChannel,
-    OleComDiscoveredDevice, OleComDiscoveryPayload, OleComRegistrationResult,
-    POWERSHELL_UTF8_PREFIX,
+    filter_plugged_channel_serials, generate_biologic_mps, is_virtual_eclab_device,
+    probe_biologic_environment, push_executable_candidates, query_biologic_olecom_capabilities,
+    register_biologic_olecom, validate_eclab_exe_path, virtual_potentiostat_capabilities,
+    BioLogicProbeResult, OleComDiscoveredChannel, OleComDiscoveredDevice, OleComDiscoveryPayload,
+    OleComRegistrationResult, POWERSHELL_UTF8_PREFIX,
 };
 pub use hal::{
     builtin_recipe_presets, load_recipe_file, save_recipe_file, ChannelCapabilities,

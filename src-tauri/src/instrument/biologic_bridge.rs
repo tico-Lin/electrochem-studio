@@ -268,6 +268,32 @@ pub fn validate_eclab_exe_path(raw_path: &str) -> std::result::Result<PathBuf, S
     Ok(fs::canonicalize(&path).unwrap_or(path))
 }
 
+/// Append an executable path candidate without duplicating the filename when `raw`
+/// already ends with the expected extension (e.g. `.exe` or `.dll`).
+pub fn push_executable_candidates(
+    candidates: &mut Vec<PathBuf>,
+    raw: &str,
+    default_filename: &str,
+) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let pb = PathBuf::from(trimmed);
+    let expected_ext = Path::new(default_filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let has_matching_ext = pb
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| !expected_ext.is_empty() && e.eq_ignore_ascii_case(expected_ext));
+    candidates.push(pb.clone());
+    if !has_matching_ext {
+        candidates.push(pb.join(default_filename));
+    }
+}
+
 /// Detect local BioLogic EC-Lab (OLECOM) and BYO-DLL `EClib64.dll` installations at runtime,
 /// including Windows 64-bit / 32-bit (`WOW6432Node`) Registry pre-flight and running process check.
 /// On non-Windows platforms (macOS / iOS / Linux), gracefully reports unavailable with zero errors.
@@ -284,10 +310,8 @@ pub fn probe_biologic_environment(
         .and_then(extract_server_exe_path);
 
     let mut eclab_candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = custom_eclab_path.filter(|s| !s.trim().is_empty()) {
-        let pb = PathBuf::from(p.trim());
-        eclab_candidates.push(pb.clone());
-        eclab_candidates.push(pb.join("EClab.exe"));
+    if let Some(p) = custom_eclab_path {
+        push_executable_candidates(&mut eclab_candidates, p, "EClab.exe");
     }
     if let Some(ref reg_exe) = reg_exe_candidate {
         eclab_candidates.push(PathBuf::from(reg_exe));
@@ -310,10 +334,8 @@ pub fn probe_biologic_environment(
         .map(|p| p.to_string_lossy().to_string());
 
     let mut eclib_candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = custom_eclib_path.filter(|s| !s.trim().is_empty()) {
-        let pb = PathBuf::from(p.trim());
-        eclib_candidates.push(pb.clone());
-        eclib_candidates.push(pb.join("EClib64.dll"));
+    if let Some(p) = custom_eclib_path {
+        push_executable_candidates(&mut eclib_candidates, p, "EClib64.dll");
     }
     if is_windows {
         eclib_candidates.push(PathBuf::from(
@@ -763,11 +785,16 @@ pub fn build_olecom_capabilities_from_discovery(
                 models.push(m.clone());
             }
         }
+        let dev_valid_sn = dev
+            .device_serial
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.parse::<i64>().is_ok_and(|n| n > 0))
+            .map(String::from);
         if dev.is_online {
-            if let Some(ref sn) = dev.device_serial {
-                let s = sn.trim();
-                if !s.is_empty() && s != "0" && !serials.contains(&s.to_string()) {
-                    serials.push(s.to_string());
+            if let Some(ref s) = dev_valid_sn {
+                if !serials.contains(s) {
+                    serials.push(s.clone());
                 }
             }
         }
@@ -781,7 +808,15 @@ pub fn build_olecom_capabilities_from_discovery(
                 (false, None) => format!("C{hw_ch_num:02}"),
             };
 
-            let state = if !dev.is_online || ch.connection_code == Some(1) {
+            let ch_valid_sn = ch
+                .channel_serial
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.parse::<i64>().is_ok_and(|n| n > 0))
+                .map(String::from);
+
+            let ch_online = (dev.is_online || ch_valid_sn.is_some()) && ch.connection_code != Some(1);
+            let state = if !ch_online {
                 InstrumentState::Disconnected
             } else {
                 match ch.status_code {
@@ -791,6 +826,14 @@ pub fn build_olecom_capabilities_from_discovery(
                     _ => InstrumentState::Idle,
                 }
             };
+
+            if ch_online && dev_valid_sn.is_none() {
+                if let Some(ref s) = ch_valid_sn {
+                    if !serials.contains(s) {
+                        serials.push(s.clone());
+                    }
+                }
+            }
 
             // MeasureStatus[3]: 0 = EIS, 1 = No EIS
             let has_eis = ch.eis_code != Some(1);
@@ -810,9 +853,9 @@ pub fn build_olecom_capabilities_from_discovery(
                 device_index: Some(dev.device_index),
                 hardware_channel_index: Some(ch.channel_index),
                 device_model: model_label.clone(),
-                device_serial: dev.device_serial.clone().filter(|s| !s.trim().is_empty() && s != "0"),
-                channel_serial: ch.channel_serial.clone().filter(|s| !s.trim().is_empty() && s != "0"),
-                is_online: Some(dev.is_online && ch.connection_code != Some(1)),
+                device_serial: dev_valid_sn.clone(),
+                channel_serial: ch_valid_sn,
+                is_online: Some(ch_online),
             });
             next_ui_id += 1;
         }
@@ -846,42 +889,30 @@ pub fn build_olecom_capabilities_from_discovery(
     })
 }
 
-/// Filter EC-Lab `GetDeviceSN` `ModuleSNArray` per BioLogic OLE-COM Manual §3.2.14:
-/// - When a real online device (`device_serial != 0`) returns a 16-slot array with unplugged
-///   slots set to `0` (and at least one non-zero channel S/N), retain only plugged slots
-///   with their exact 0-based hardware channel index.
-/// - When all channel S/Ns are `0` (e.g. EC-Lab virtual potentiostat / offline slot), retain
-///   the slots reported by EC-Lab with `channel_serial: None`.
-pub fn filter_plugged_channel_serials(
-    device_serial: i32,
-    raw_channel_sns: &[i32],
-) -> Vec<(u32, Option<String>)> {
-    if raw_channel_sns.is_empty() {
-        return Vec::new();
-    }
-    let has_nonzero = raw_channel_sns.iter().any(|&sn| sn != 0);
-    if device_serial != 0 && has_nonzero {
-        raw_channel_sns
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &sn)| {
-                if sn != 0 {
-                    Some((idx as u32, Some(sn.to_string())))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    } else {
-        raw_channel_sns
-            .iter()
-            .enumerate()
-            .map(|(idx, &sn)| {
-                let s = if sn != 0 { Some(sn.to_string()) } else { None };
-                (idx as u32, s)
-            })
-            .collect()
-    }
+/// Unconditionally filter EC-Lab `GetDeviceSN` `ModuleSNArray` to only plugged channels
+/// (`sn > 0`), preserving their exact 0-based hardware channel index regardless of whether
+/// `DeviceSN` itself is `0` (single-channel instruments such as SP-50e report their board
+/// S/N in `ModuleSNArray[0]` while `DeviceSN` may be `0`).
+pub fn filter_plugged_channel_serials(raw_channel_sns: &[i32]) -> Vec<(u32, String)> {
+    raw_channel_sns
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &sn)| {
+            if sn > 0 {
+                Some((idx as u32, sn.to_string()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Return `true` when `GetDeviceType` identifies a software-simulated EC-Lab virtual device.
+pub fn is_virtual_eclab_device(device_type: Option<&str>) -> bool {
+    device_type.is_some_and(|dt| {
+        let lower = dt.trim().to_ascii_lowercase();
+        lower.contains("virtual") || lower.contains("demo") || lower.contains("sim")
+    })
 }
 
 /// Native Rust Windows COM engine for BioLogic EC-Lab 11.61 (`EClabCOM.EClabExe` / `IEClabExe`).
@@ -1774,39 +1805,131 @@ pub fn query_biologic_olecom_capabilities(
                     }
                 });
 
-            let is_online = dev_sn != 0;
-            let plugged = filter_plugged_channel_serials(dev_sn, &ch_sns);
+            let test_conn_ok = sess
+                .invoke_method(
+                    "TestConnection",
+                    &[olecom_native::ComInArg::Int(dev_idx as i32)],
+                )
+                .ok()
+                .and_then(|tc| {
+                    tc.retval
+                        .as_ref()
+                        .and_then(|v| v.as_i32())
+                        .or_else(|| tc.out_args.last().and_then(|v| v.as_i32()))
+                });
+
+            let _ = crate::logger::log_debug(
+                crate::logger::LogCategory::Instrument,
+                None,
+                format!(
+                    "OLE-COM GetDeviceSN(dev={dev_idx}): ok={ok_code}, dev_sn={dev_sn}, type={device_type:?}, test_conn={test_conn_ok:?}, raw_slots={}",
+                    ch_sns.len()
+                ),
+                Some(format!("ModuleSNArray={ch_sns:?}")),
+            );
+
+            // Always filter out empty slots (<= 0) BEFORE calling MeasureStatus to avoid ~15s timeouts.
+            let plugged = filter_plugged_channel_serials(&ch_sns);
             let mut ch_list = Vec::with_capacity(plugged.len());
-            for (ch_idx, ch_sn) in plugged {
-                let (mut st_code, mut eis_code, mut conn_code) = (None, None, None);
+
+            if !plugged.is_empty() {
+                for (ch_idx, sn_str) in plugged {
+                    let (mut st_code, mut eis_code, mut conn_code) = (None, None, None);
+                    if let Ok(ms_res) = sess.invoke_method(
+                        "MeasureStatus",
+                        &[
+                            olecom_native::ComInArg::Int(dev_idx as i32),
+                            olecom_native::ComInArg::Int(ch_idx as i32),
+                        ],
+                    ) {
+                        let ms_ok = ms_res
+                            .retval
+                            .as_ref()
+                            .and_then(|v| v.as_i32())
+                            .or_else(|| ms_res.out_args.get(1).and_then(|v| v.as_i32()));
+                        if let Some(arr) = ms_res.out_args.first().and_then(|v| v.as_f64_vec()) {
+                            let valid_ms = arr.len() >= 32
+                                && (ms_ok == Some(1) || arr.iter().any(|&x| x != 0.0));
+                            if valid_ms {
+                                st_code = Some(arr[0] as i32);
+                                eis_code = Some(arr[3] as i32);
+                                conn_code = Some(arr[31] as i32);
+                            }
+                            let _ = crate::logger::log_debug(
+                                crate::logger::LogCategory::Instrument,
+                                None,
+                                format!(
+                                    "OLE-COM MeasureStatus(dev={dev_idx}, ch={ch_idx}, sn={sn_str}): ok={ms_ok:?}, len={}, status={st_code:?}, eis={eis_code:?}, conn={conn_code:?}",
+                                    arr.len()
+                                ),
+                                if arr.len() >= 32 {
+                                    Some(format!(
+                                        "idx0_status={}, idx1_oxred={}, idx2_ocv={}, idx3_eis={}, idx30_safety={}, idx31_conn={}",
+                                        arr[0], arr[1], arr[2], arr[3], arr[30], arr[31]
+                                    ))
+                                } else {
+                                    None
+                                },
+                            );
+                        }
+                    }
+                    ch_list.push(OleComDiscoveredChannel {
+                        channel_index: ch_idx,
+                        channel_serial: Some(sn_str),
+                        status_code: st_code,
+                        eis_code,
+                        connection_code: conn_code,
+                    });
+                }
+            } else if is_virtual_eclab_device(device_type.as_deref()) {
+                // Only probe slot 0 for software-simulated virtual EC-Lab devices with all-zero S/Ns.
                 if let Ok(ms_res) = sess.invoke_method(
                     "MeasureStatus",
                     &[
                         olecom_native::ComInArg::Int(dev_idx as i32),
-                        olecom_native::ComInArg::Int(ch_idx as i32),
+                        olecom_native::ComInArg::Int(0),
                     ],
                 ) {
+                    let ms_ok = ms_res
+                        .retval
+                        .as_ref()
+                        .and_then(|v| v.as_i32())
+                        .or_else(|| ms_res.out_args.get(1).and_then(|v| v.as_i32()));
                     if let Some(arr) = ms_res.out_args.first().and_then(|v| v.as_f64_vec()) {
-                        if arr.len() >= 32 && arr.iter().any(|&x| x != 0.0) {
-                            st_code = Some(arr[0] as i32);
-                            eis_code = Some(arr[3] as i32);
-                            conn_code = Some(arr[31] as i32);
+                        let valid_ms = arr.len() >= 32
+                            && (ms_ok == Some(1) || arr.iter().any(|&x| x != 0.0));
+                        let conn = if valid_ms { Some(arr[31] as i32) } else { Some(1) };
+                        let _ = crate::logger::log_debug(
+                            crate::logger::LogCategory::Instrument,
+                            None,
+                            format!(
+                                "OLE-COM virtual MeasureStatus(dev={dev_idx}, ch=0): ok={ms_ok:?}, len={}, conn={conn:?}",
+                                arr.len()
+                            ),
+                            None,
+                        );
+                        if valid_ms && conn != Some(1) {
+                            ch_list.push(OleComDiscoveredChannel {
+                                channel_index: 0,
+                                channel_serial: None,
+                                status_code: Some(arr[0] as i32),
+                                eis_code: Some(arr[3] as i32),
+                                connection_code: conn,
+                            });
                         }
                     }
                 }
-                ch_list.push(OleComDiscoveredChannel {
-                    channel_index: ch_idx,
-                    channel_serial: ch_sn,
-                    status_code: st_code,
-                    eis_code,
-                    connection_code: conn_code,
-                });
             }
 
+            if ch_list.is_empty() {
+                continue;
+            }
+
+            let is_online = dev_sn > 0 || test_conn_ok == Some(1) || !ch_list.is_empty();
             devices.push(OleComDiscoveredDevice {
                 device_index: dev_idx,
                 device_type,
-                device_serial: if dev_sn != 0 {
+                device_serial: if dev_sn > 0 {
                     Some(dev_sn.to_string())
                 } else {
                     None

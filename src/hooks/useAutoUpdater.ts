@@ -12,7 +12,7 @@ export function useAutoUpdater() {
     has_token: false,
     auto_check_on_startup: true,
     repo: "tico-Lin/electrochem-studio",
-    current_version: "1.6.3",
+    current_version: "1.6.4",
   });
   const [checkResult, setCheckResult] = useState<UpdateCheckResult | null>(null);
   const [checking, setChecking] = useState(false);

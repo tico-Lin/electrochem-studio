@@ -11,33 +11,30 @@ fn filter_plugged_channel_serials_handles_sp50e_16slot_array_and_virtual_potenti
     let mut sp50_16 = [0i32; 16];
     sp50_16[0] = 9001;
     assert_eq!(
-        filter_plugged_channel_serials(4201, &sp50_16),
-        vec![(0u32, Some("9001".to_string()))]
+        filter_plugged_channel_serials(&sp50_16),
+        vec![(0u32, "9001".to_string())]
     );
 
     // Online multi-channel VMP-300 returning sparse slots -> preserves real 0-based hardware indices.
     assert_eq!(
-        filter_plugged_channel_serials(1001, &[2001, 0, 2003, 0]),
+        filter_plugged_channel_serials(&[2001, 0, 2003, 0]),
         vec![
-            (0u32, Some("2001".to_string())),
-            (2u32, Some("2003".to_string())),
+            (0u32, "2001".to_string()),
+            (2u32, "2003".to_string()),
         ]
     );
 
     // Online single-element array.
     assert_eq!(
-        filter_plugged_channel_serials(4201, &[9001]),
-        vec![(0u32, Some("9001".to_string()))]
+        filter_plugged_channel_serials(&[9001]),
+        vec![(0u32, "9001".to_string())]
     );
 
-    // Offline / EC-Lab virtual potentiostat (device_serial == 0, all channel S/Ns == 0).
-    assert_eq!(
-        filter_plugged_channel_serials(0, &[0, 0]),
-        vec![(0u32, None), (1u32, None)]
-    );
+    // All-zero slots are unconditionally filtered out (handled separately only for virtual devices).
+    assert!(filter_plugged_channel_serials(&[0, 0]).is_empty());
 
     // Empty array returns empty vec.
-    assert!(filter_plugged_channel_serials(4201, &[]).is_empty());
+    assert!(filter_plugged_channel_serials(&[]).is_empty());
 }
 
 #[test]
