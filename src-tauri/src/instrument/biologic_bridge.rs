@@ -1971,7 +1971,7 @@ pub fn dispatch_biologic_olecom_action(
             ),
             None,
         ),
-    }
+    };
     res
 }
 
