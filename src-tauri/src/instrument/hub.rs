@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -11,21 +11,27 @@ use crate::instrument::autolab_bridge::{
     AutolabBridgeManager, ConnectionMode, InstrumentBridgeStatus, LiveMeasurementConfig,
 };
 use crate::instrument::biologic_bridge::{
-    connect_biologic_eclib_probe, dispatch_biologic_olecom_action,
-    generate_biologic_mps_for_device, probe_biologic_environment,
-    query_biologic_olecom_capabilities, run_virtual_sequence, virtual_potentiostat_capabilities,
+    connect_biologic_eclib_probe, detect_default_eclab_data_dir, dispatch_biologic_olecom_action,
+    generate_biologic_mps_for_device, probe_biologic_environment_cached,
+    query_biologic_active_data_file, query_biologic_olecom_capabilities, run_virtual_sequence,
+    sanitize_mps_ascii, spawn_biologic_olecom_telemetry_loop, virtual_potentiostat_capabilities,
     BioLogicProbeResult,
 };
 use crate::instrument::hal::{
-    ChannelCapabilities, DeviceCapabilities, DriverKind, EStopEvent, ExperimentSequence,
-    ExperimentStep, InstrumentState, SafetyCheckReport, SafetyInterlock,
+    evaluate_channel_transition, map_eclab_technique_code, ChannelCapabilities,
+    ChannelTelemetrySnapshot, DeviceCapabilities, DriverKind, EStopEvent, ExperimentCompletedEvent,
+    ExperimentSequence, ExperimentStep, InstrumentState, SafetyCheckReport, SafetyInterlock,
 };
 use crate::instrument::plugin_driver::{
     default_plugin_search_dirs, discover_driver_plugins, DriverPluginManifest, PluginSidecarClient,
     PluginStreamEvent,
 };
+use crate::instrument::watcher::{WatchEvent, WatchFolderManager};
 use crate::ir::{DatasetSummary, ElectrochemDataset, Technique};
 use crate::WorkspaceState;
+
+type TelemetryCallback = Arc<dyn Fn(Vec<ChannelTelemetrySnapshot>) + Send + Sync + 'static>;
+type CompletedCallback = Arc<dyn Fn(ExperimentCompletedEvent) + Send + Sync + 'static>;
 
 /// Combined environment discovery snapshot for all Direct Control backends & community Sidecar plugins.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +81,9 @@ struct HubInner {
     estop_log: Vec<EStopEvent>,
     last_error: Option<String>,
     channel_stop_flags: BTreeMap<u32, Arc<AtomicBool>>,
+    telemetry_stop_flag: Option<Arc<AtomicBool>>,
+    telemetry_emitter: Option<TelemetryCallback>,
+    completed_emitter: Option<CompletedCallback>,
     active_plugin: Option<Arc<PluginSidecarClient>>,
     eclib_dll_path: Option<PathBuf>,
     olecom_eclab_exe: Option<String>,
@@ -106,6 +115,9 @@ impl InstrumentHubManager {
                 estop_log: Vec::new(),
                 last_error: None,
                 channel_stop_flags: BTreeMap::new(),
+                telemetry_stop_flag: None,
+                telemetry_emitter: None,
+                completed_emitter: None,
                 active_plugin: None,
                 eclib_dll_path: None,
                 olecom_eclab_exe: None,
@@ -115,15 +127,47 @@ impl InstrumentHubManager {
         }
     }
 
+    pub fn set_telemetry_emitter<F>(&self, cb: F)
+    where
+        F: Fn(Vec<ChannelTelemetrySnapshot>) + Send + Sync + 'static,
+    {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.telemetry_emitter = Some(Arc::new(cb));
+    }
+
+    pub fn set_completed_emitter<F>(&self, cb: F)
+    where
+        F: Fn(ExperimentCompletedEvent) + Send + Sync + 'static,
+    {
+        let mut guard = lock_unpoisoned(&self.inner);
+        guard.completed_emitter = Some(Arc::new(cb));
+    }
+
     pub fn probe_environment(
         eclab_path: Option<&str>,
         eclib_dll_path: Option<&str>,
         autolab_sdk_path: Option<&str>,
         extra_plugin_dir: Option<&str>,
     ) -> HalEnvironmentProbe {
+        Self::probe_environment_cached(
+            eclab_path,
+            eclib_dll_path,
+            autolab_sdk_path,
+            extra_plugin_dir,
+            false,
+        )
+    }
+
+    pub fn probe_environment_cached(
+        eclab_path: Option<&str>,
+        eclib_dll_path: Option<&str>,
+        autolab_sdk_path: Option<&str>,
+        extra_plugin_dir: Option<&str>,
+        force_refresh: bool,
+    ) -> HalEnvironmentProbe {
         let dirs = default_plugin_search_dirs(extra_plugin_dir.map(std::path::Path::new));
         HalEnvironmentProbe {
-            biologic: probe_biologic_environment(eclab_path, eclib_dll_path),
+            biologic: probe_biologic_environment_cached(eclab_path, eclib_dll_path, force_refresh),
             autolab: AutolabBridgeManager::probe_sdk(autolab_sdk_path),
             plugins: discover_driver_plugins(&dirs),
         }
@@ -144,7 +188,7 @@ impl InstrumentHubManager {
                 (virtual_potentiostat_capabilities(), None, None, None)
             }
             DriverKind::BioLogicOleCom => {
-                let probe = probe_biologic_environment(req.eclab_path.as_deref(), None);
+                let probe = probe_biologic_environment_cached(req.eclab_path.as_deref(), None, false);
                 if !probe.olecom_supported_platform {
                     return self.fail_and_err("instErr.OLECOM_WINDOWS_ONLY");
                 }
@@ -169,7 +213,8 @@ impl InstrumentHubManager {
                 (caps, None, None, exe_opt)
             }
             DriverKind::BioLogicEcLib => {
-                let probe = probe_biologic_environment(None, req.eclib_dll_path.as_deref());
+                let probe =
+                    probe_biologic_environment_cached(None, req.eclib_dll_path.as_deref(), false);
                 if !probe.eclib_supported_platform {
                     return self.fail_and_err("instErr.ECLIB_WINDOWS_ONLY");
                 }
@@ -227,6 +272,16 @@ impl InstrumentHubManager {
                         device_serial: None,
                         channel_serial: None,
                         is_online: Some(true),
+                        active_technique: None,
+                        active_file_path: None,
+                        current_e_we_v: None,
+                        current_i_a: None,
+                        current_q_mah: None,
+                        elapsed_s: 0.0,
+                        current_cycle: None,
+                        safety_flag: None,
+                        telemetry_source: None,
+                        completed_at_iso8601: None,
                     }],
                     supports_sequence: false,
                     supports_pause: false,
@@ -289,6 +344,9 @@ impl InstrumentHubManager {
         let driver_kind;
         {
             let mut guard = lock_unpoisoned(&self.inner);
+            if let Some(t_flag) = guard.telemetry_stop_flag.take() {
+                t_flag.store(true, Ordering::Relaxed);
+            }
             for flag in guard.channel_stop_flags.values() {
                 flag.store(true, Ordering::Relaxed);
             }
@@ -308,6 +366,257 @@ impl InstrumentHubManager {
             let _ = self.autolab.disconnect();
         }
         self.status()
+    }
+
+    /// Start the 1 Hz hardware telemetry loop for a connected `BioLogicOleCom` session.
+    /// Automatically detects `Running -> Stopped` completion transitions, locks Watch Folder
+    /// onto EC-Lab's real `.mpr` file path from `GetDataFileName`, force-syncs final rows on
+    /// completion, and emits telemetry + completion snapshots.
+    pub fn start_telemetry_monitor<FStream, FWatch>(
+        &self,
+        workspace: Arc<WorkspaceState>,
+        watcher: Arc<WatchFolderManager>,
+        on_stream: FStream,
+        on_watch: FWatch,
+    ) where
+        FStream: Fn(HalStreamUpdate) + Send + Sync + 'static,
+        FWatch: Fn(WatchEvent, Option<DatasetSummary>) + Send + Sync + 'static,
+    {
+        let (driver_kind, targets, exe_opt, stop_flag) = {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if let Some(prev) = guard.telemetry_stop_flag.take() {
+                prev.store(true, Ordering::Relaxed);
+            }
+            let targets: Vec<(u32, u32)> = guard
+                .capabilities
+                .as_ref()
+                .map(|c| {
+                    c.channels
+                        .iter()
+                        .filter_map(|ch| {
+                            if ch.is_online != Some(false) {
+                                Some((ch.device_index?, ch.hardware_channel_index?))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let flag = Arc::new(AtomicBool::new(false));
+            guard.telemetry_stop_flag = Some(flag.clone());
+            (guard.driver_kind, targets, guard.olecom_eclab_exe.clone(), flag)
+        };
+
+        if driver_kind != Some(DriverKind::BioLogicOleCom) || targets.is_empty() {
+            return;
+        }
+
+        let inner_ref = self.inner.clone();
+        let on_stream = Arc::new(on_stream);
+        let on_watch = Arc::new(on_watch);
+
+        spawn_biologic_olecom_telemetry_loop(targets, exe_opt, stop_flag, 1000, move |batch| {
+            let mut newly_completed: Vec<(u32, ExperimentCompletedEvent, Option<String>)> =
+                Vec::new();
+            let mut lock_candidates: Vec<String> = Vec::new();
+            let mut telemetry_out: Vec<ChannelTelemetrySnapshot> = Vec::with_capacity(batch.len());
+            let mut state_changed = false;
+
+            // Grab emitter Arcs and update channel snapshots cleanly under lock.
+            let (tel_cb, comp_cb, snap_status) = {
+                let mut g = lock_unpoisoned(&inner_ref);
+                let now_iso = Utc::now().to_rfc3339();
+                if let Some(ref mut caps) = g.capabilities {
+                    for tel in &batch {
+                        let Some(ch) = caps.channels.iter_mut().find(|c| {
+                            c.device_index == Some(tel.device_index)
+                                && c.hardware_channel_index == Some(tel.hardware_channel_index)
+                        }) else {
+                            continue;
+                        };
+                        let prev_state = ch.state;
+                        let (next_state, just_completed) = evaluate_channel_transition(
+                            prev_state,
+                            tel.status_code,
+                            tel.connection_code,
+                        );
+                        if next_state != prev_state {
+                            state_changed = true;
+                        }
+                        ch.state = next_state;
+
+                        if let Some(ref fp) = tel.data_file_path {
+                            ch.active_file_path = Some(fp.clone());
+                            lock_candidates.push(fp.clone());
+                        }
+                        if let Some(t_code) = tel.technique_code {
+                            if let Some(label) = map_eclab_technique_code(t_code) {
+                                ch.active_technique = Some(label.to_string());
+                            }
+                        }
+                        if tel.e_we_v.is_some() {
+                            ch.current_e_we_v = tel.e_we_v;
+                        }
+                        if tel.current_a.is_some() {
+                            ch.current_i_a = tel.current_a;
+                        }
+                        if tel.charge_mah.is_some() {
+                            ch.current_q_mah = tel.charge_mah;
+                        }
+                        if tel.elapsed_s > 0.0 {
+                            ch.elapsed_s = tel.elapsed_s;
+                        }
+                        if tel.point_count > 0 {
+                            ch.points_streamed = tel.point_count;
+                        }
+                        if tel.cycle_number.is_some() {
+                            ch.current_cycle = tel.cycle_number;
+                        }
+                        ch.safety_flag = tel.safety_flag;
+                        let mut eff_source = tel.telemetry_source.clone();
+                        if ch.current_e_we_v.is_none() || ch.current_i_a.is_none() {
+                            if let Some(ref ds_id) = ch.active_dataset_id {
+                                let ws_map = lock_unpoisoned(&workspace.datasets);
+                                if let Some(ds) = ws_map.get(ds_id) {
+                                    if ch.current_e_we_v.is_none() {
+                                        ch.current_e_we_v = ds.e_we_v.last().copied().filter(|v| v.is_finite());
+                                    }
+                                    if ch.current_i_a.is_none() {
+                                        ch.current_i_a = ds.current_a.last().copied().filter(|v| v.is_finite());
+                                    }
+                                    if ch.elapsed_s <= 0.0 {
+                                        if let Some(&t_last) = ds.time_s.last() {
+                                            if t_last.is_finite() && t_last > 0.0 {
+                                                ch.elapsed_s = t_last;
+                                            }
+                                        }
+                                    }
+                                    if ch.points_streamed == 0 {
+                                        ch.points_streamed = ds.row_count();
+                                    }
+                                    eff_source = if eff_source == "com" {
+                                        "com+file".to_string()
+                                    } else {
+                                        "file".to_string()
+                                    };
+                                }
+                            }
+                        }
+                        ch.telemetry_source = Some(eff_source);
+
+                        if just_completed {
+                            ch.completed_at_iso8601 = Some(now_iso.clone());
+                            newly_completed.push((
+                                ch.channel_id,
+                                ExperimentCompletedEvent {
+                                    channel_id: ch.channel_id,
+                                    channel_label: ch.label.clone(),
+                                    technique: ch.active_technique.clone(),
+                                    completed_at_iso8601: now_iso.clone(),
+                                    total_elapsed_s: ch.elapsed_s,
+                                    total_points: ch.points_streamed,
+                                    final_file_path: ch.active_file_path.clone(),
+                                    dataset_id: ch.active_dataset_id.clone(),
+                                    stopped_manually: false,
+                                },
+                                ch.active_file_path.clone(),
+                            ));
+                        }
+
+                        telemetry_out.push(ChannelTelemetrySnapshot {
+                            channel_id: ch.channel_id,
+                            device_index: ch.device_index,
+                            hardware_channel_index: ch.hardware_channel_index,
+                            state: ch.state,
+                            active_technique: ch.active_technique.clone(),
+                            active_file_path: ch.active_file_path.clone(),
+                            active_dataset_id: ch.active_dataset_id.clone(),
+                            e_we_v: ch.current_e_we_v,
+                            current_a: ch.current_i_a,
+                            charge_mah: ch.current_q_mah,
+                            elapsed_s: ch.elapsed_s,
+                            point_count: ch.points_streamed,
+                            cycle_number: ch.current_cycle,
+                            safety_flag: ch.safety_flag,
+                            telemetry_source: ch.telemetry_source.clone(),
+                            timestamp_iso8601: now_iso.clone(),
+                        });
+                    }
+                }
+                (
+                    g.telemetry_emitter.clone(),
+                    g.completed_emitter.clone(),
+                    if state_changed {
+                        Some(snapshot_hub(&g))
+                    } else {
+                        None
+                    },
+                )
+            };
+
+            // Auto-lock Watch Folder onto EC-Lab's REAL active .mpr file outside hub mutex.
+            let current_locked = watcher.status().locked_file_path;
+            for fp in lock_candidates {
+                if current_locked.as_deref() != Some(fp.as_str()) {
+                    let cb_w = on_watch.clone();
+                    let _ = watcher.lock_to_file(
+                        PathBuf::from(&fp),
+                        workspace.clone(),
+                        800,
+                        move |ev, sum| cb_w(ev, sum),
+                    );
+                }
+            }
+
+            // Force final tail sync on any newly completed channel so final points are never lost.
+            let mut completed_dataset_update = None;
+            for (ch_id, mut ev, maybe_fp) in newly_completed {
+                if let Some(ref fp) = maybe_fp {
+                    if let Ok(Some(outcome)) = watcher.force_sync_file(Path::new(fp), &workspace) {
+                        ev.total_points = outcome.summary.row_count.max(ev.total_points);
+                        ev.dataset_id = Some(outcome.summary.id.clone());
+                        {
+                            let mut g = lock_unpoisoned(&inner_ref);
+                            if let Some(ref mut caps) = g.capabilities {
+                                if let Some(ch) =
+                                    caps.channels.iter_mut().find(|c| c.channel_id == ch_id)
+                                {
+                                    ch.points_streamed = ev.total_points;
+                                    ch.active_dataset_id = Some(outcome.summary.id.clone());
+                                }
+                            }
+                        }
+                        completed_dataset_update = Some(outcome.summary);
+                    }
+                }
+                crate::logger::log_info(
+                    crate::logger::LogCategory::Instrument,
+                    None,
+                    format!(
+                        "Experiment completed on {} (tech={:?}, pts={}, elapsed={:.1}s)",
+                        ev.channel_label, ev.technique, ev.total_points, ev.total_elapsed_s
+                    ),
+                    ev.final_file_path.clone(),
+                );
+                if let Some(ref ccb) = comp_cb {
+                    ccb(ev);
+                }
+            }
+
+            if let Some(ref tcb) = tel_cb {
+                if !telemetry_out.is_empty() {
+                    tcb(telemetry_out);
+                }
+            }
+
+            if let Some(st) = snap_status {
+                on_stream(HalStreamUpdate {
+                    status: st,
+                    dataset: completed_dataset_update,
+                });
+            }
+        });
     }
 
     /// Run `SafetyInterlock::preflight_check` on the currently connected channel without starting.
@@ -338,6 +647,35 @@ impl InstrumentHubManager {
         sequence: ExperimentSequence,
         workspace: Arc<WorkspaceState>,
         olecom_export_dir: Option<PathBuf>,
+        autolab_nox_path: Option<String>,
+        autolab_hw_setup_path: Option<String>,
+        virtual_step_delay_ms: u64,
+        on_update: F,
+    ) -> Result<HalHubStatus, String>
+    where
+        F: Fn(HalStreamUpdate) + Send + Sync + 'static,
+    {
+        self.start_sequence_with_prefix(
+            channel_id,
+            sequence,
+            workspace,
+            olecom_export_dir,
+            None,
+            autolab_nox_path,
+            autolab_hw_setup_path,
+            virtual_step_delay_ms,
+            on_update,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_sequence_with_prefix<F>(
+        &self,
+        channel_id: u32,
+        sequence: ExperimentSequence,
+        workspace: Arc<WorkspaceState>,
+        olecom_export_dir: Option<PathBuf>,
+        custom_file_prefix: Option<String>,
         autolab_nox_path: Option<String>,
         autolab_hw_setup_path: Option<String>,
         virtual_step_delay_ms: u64,
@@ -401,6 +739,7 @@ impl InstrumentHubManager {
         match driver_kind {
             Some(DriverKind::VirtualPotentiostat) => {
                 let inner_ref = self.inner.clone();
+                let ws_prog = workspace.clone();
                 let cb = on_update.clone();
                 thread::spawn(move || {
                     let cb_inner = cb.clone();
@@ -412,8 +751,20 @@ impl InstrumentHubManager {
                         stop_flag.clone(),
                         virtual_step_delay_ms,
                         move |prog| {
-                            let st = {
+                            let latest_sample = prog.dataset.as_ref().and_then(|d| {
+                                let ws_map = lock_unpoisoned(&ws_prog.datasets);
+                                ws_map.get(&d.id).map(|ds| {
+                                    let t = ds.time_s.last().copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+                                    let e = ds.e_we_v.last().copied().filter(|v| v.is_finite());
+                                    let i = ds.current_a.last().copied().filter(|v| v.is_finite());
+                                    let tech = ds.metadata.technique.as_str().to_string();
+                                    let cyc = d.cycles.len() as u32;
+                                    (t, e, i, tech, cyc)
+                                })
+                            });
+                            let (st, tel_ev, tel_cb) = {
                                 let mut g = lock_unpoisoned(&inner_prog);
+                                let mut tel_ev = None;
                                 if let Some(ref mut caps) = g.capabilities {
                                     if let Some(ch) =
                                         caps.channels.iter_mut().find(|c| c.channel_id == channel_id)
@@ -424,39 +775,86 @@ impl InstrumentHubManager {
                                         if let Some(ref d) = prog.dataset {
                                             ch.active_dataset_id = Some(d.id.clone());
                                         }
+                                        if let Some((t_s, e_v, i_a, tech, cyc)) = latest_sample {
+                                            ch.elapsed_s = t_s;
+                                            ch.current_e_we_v = e_v;
+                                            ch.current_i_a = i_a;
+                                            ch.active_technique = Some(tech);
+                                            ch.current_cycle = if cyc > 0 { Some(cyc) } else { None };
+                                            ch.telemetry_source = Some("simulator".to_string());
+                                        }
+                                        tel_ev = Some(ChannelTelemetrySnapshot {
+                                            channel_id: ch.channel_id,
+                                            device_index: ch.device_index,
+                                            hardware_channel_index: ch.hardware_channel_index,
+                                            state: ch.state,
+                                            active_technique: ch.active_technique.clone(),
+                                            active_file_path: ch.active_file_path.clone(),
+                                            active_dataset_id: ch.active_dataset_id.clone(),
+                                            e_we_v: ch.current_e_we_v,
+                                            current_a: ch.current_i_a,
+                                            charge_mah: ch.current_q_mah,
+                                            elapsed_s: ch.elapsed_s,
+                                            point_count: ch.points_streamed,
+                                            cycle_number: ch.current_cycle,
+                                            safety_flag: ch.safety_flag,
+                                            telemetry_source: ch.telemetry_source.clone(),
+                                            timestamp_iso8601: Utc::now().to_rfc3339(),
+                                        });
                                     }
                                 }
-                                snapshot_hub(&g)
+                                (snapshot_hub(&g), tel_ev, g.telemetry_emitter.clone())
                             };
+                            if let (Some(ev), Some(tcb)) = (tel_ev, tel_cb) {
+                                tcb(vec![ev]);
+                            }
                             cb_inner(HalStreamUpdate {
                                 status: st,
                                 dataset: prog.dataset,
                             });
                         },
                     );
-                    let final_status = {
+                    let (final_status, completed_ev, comp_cb) = {
                         let mut g = lock_unpoisoned(&inner_ref);
                         g.channel_stop_flags.remove(&channel_id);
                         let estop_latched = g.estop_latched;
+                        let manually_stopped = stop_flag.load(Ordering::Relaxed);
+                        let mut completed_ev = None;
+                        let now_iso = Utc::now().to_rfc3339();
                         if let Some(ref mut caps) = g.capabilities {
                             if let Some(ch) =
                                 caps.channels.iter_mut().find(|c| c.channel_id == channel_id)
                             {
                                 if estop_latched {
                                     ch.state = InstrumentState::Fault;
+                                } else if !manually_stopped && res.is_ok() {
+                                    ch.state = InstrumentState::Completed;
+                                    ch.progress_pct = 100.0;
+                                    ch.completed_at_iso8601 = Some(now_iso.clone());
+                                    completed_ev = Some(ExperimentCompletedEvent {
+                                        channel_id: ch.channel_id,
+                                        channel_label: ch.label.clone(),
+                                        technique: ch.active_technique.clone(),
+                                        completed_at_iso8601: now_iso,
+                                        total_elapsed_s: ch.elapsed_s,
+                                        total_points: ch.points_streamed,
+                                        final_file_path: ch.active_file_path.clone(),
+                                        dataset_id: ch.active_dataset_id.clone(),
+                                        stopped_manually: false,
+                                    });
                                 } else {
                                     ch.state = InstrumentState::Idle;
-                                    if !stop_flag.load(Ordering::Relaxed) && res.is_ok() {
-                                        ch.progress_pct = 100.0;
-                                    }
                                 }
                             }
                         }
                         if let Err(err) = res {
                             g.last_error = Some(err);
                         }
-                        snapshot_hub(&g)
+                        (snapshot_hub(&g), completed_ev, g.completed_emitter.clone())
                     };
+                    if let (Some(ev), Some(ccb)) = (completed_ev, comp_cb) {
+                        ccb(ev);
+                    }
                     cb(HalStreamUpdate {
                         status: final_status,
                         dataset: None,
@@ -481,7 +879,9 @@ impl InstrumentHubManager {
                     g.last_error = Some(err.clone());
                     return Err(err);
                 };
-                let export_dir = olecom_export_dir.unwrap_or_else(std::env::temp_dir);
+                let export_dir = olecom_export_dir
+                    .or_else(|| detect_default_eclab_data_dir().map(PathBuf::from))
+                    .unwrap_or_else(std::env::temp_dir);
                 if let Err(e) = std::fs::create_dir_all(&export_dir) {
                     let mut g = lock_unpoisoned(&self.inner);
                     g.channel_stop_flags.remove(&channel_id);
@@ -497,14 +897,31 @@ impl InstrumentHubManager {
                     return Err(err);
                 }
                 let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+                // Keep temporary .mps prefixed with `electrochem_d*_c*_` so Watch Folder ignores it.
                 let mps_path = export_dir.join(format!(
                     "electrochem_d{dev_idx}_c{:02}_{stamp}.mps",
                     hw_ch_idx + 1
                 ));
-                let out_mpr_path = export_dir.join(format!(
-                    "electrochem_d{dev_idx}_c{:02}_{stamp}.mpr",
-                    hw_ch_idx + 1
-                ));
+                let mpr_stem = custom_file_prefix
+                    .as_deref()
+                    .map(sanitize_mps_ascii)
+                    .map(|s| {
+                        s.chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect::<String>()
+                    })
+                    .filter(|s| !s.trim_matches('_').is_empty())
+                    .map(|s| format!("{s}_C{:02}_{stamp}.mpr", hw_ch_idx + 1))
+                    .unwrap_or_else(|| {
+                        format!("electrochem_d{dev_idx}_c{:02}_{stamp}.mpr", hw_ch_idx + 1)
+                    });
+                let out_mpr_path = export_dir.join(mpr_stem);
                 if let Err(err) = generate_biologic_mps_for_device(
                     &sequence,
                     hw_ch_idx + 1,
@@ -543,6 +960,30 @@ impl InstrumentHubManager {
                     }
                     g.last_error = Some(err.clone());
                     return Err(err);
+                }
+
+                // Best-effort immediate lookup of EC-Lab's REAL output .mpr path via GetDataFileName.
+                let real_mpr = {
+                    thread::sleep(std::time::Duration::from_millis(250));
+                    query_biologic_active_data_file(dev_idx, hw_ch_idx, olecom_exe.as_deref())
+                };
+                let first_tech = sequence.steps.first().map(|s| s.technique_name().to_string());
+                {
+                    let mut g = lock_unpoisoned(&self.inner);
+                    if let Some(ref mut caps) = g.capabilities {
+                        if let Some(ch) =
+                            caps.channels.iter_mut().find(|c| c.channel_id == channel_id)
+                        {
+                            ch.active_technique = first_tech;
+                            ch.completed_at_iso8601 = None;
+                            if let Some(ref rp) = real_mpr {
+                                ch.active_file_path = Some(rp.clone());
+                            } else {
+                                ch.active_file_path =
+                                    Some(out_mpr_path.to_string_lossy().to_string());
+                            }
+                        }
+                    }
                 }
                 Ok(self.status())
             }
@@ -874,28 +1315,53 @@ impl InstrumentHubManager {
         }
     }
 
-    /// Gracefully stop a single channel.
+    /// Gracefully stop a single channel (emitting `ExperimentCompletedEvent` if it was active).
     pub fn stop_channel(&self, channel_id: u32) -> HalHubStatus {
-        let (driver_kind, hw_addr, olecom_exe) = {
+        let (driver_kind, hw_addr, olecom_exe, completed_ev, comp_cb) = {
             let mut guard = lock_unpoisoned(&self.inner);
             if let Some(flag) = guard.channel_stop_flags.remove(&channel_id) {
                 flag.store(true, Ordering::Relaxed);
             }
             let mut hw_addr = None;
+            let mut completed_ev = None;
+            let now_iso = Utc::now().to_rfc3339();
             if let Some(ref mut caps) = guard.capabilities {
                 if let Some(ch) = caps.channels.iter_mut().find(|c| c.channel_id == channel_id) {
                     if let (Some(d), Some(c_idx)) = (ch.device_index, ch.hardware_channel_index) {
                         hw_addr = Some((d, c_idx));
                     }
-                    if matches!(
+                    let was_active = matches!(
                         ch.state,
                         InstrumentState::Running | InstrumentState::Armed | InstrumentState::Paused
-                    ) {
-                        ch.state = InstrumentState::Idle;
+                    );
+                    if was_active {
+                        ch.state = if ch.points_streamed > 0 {
+                            InstrumentState::Completed
+                        } else {
+                            InstrumentState::Idle
+                        };
+                        ch.completed_at_iso8601 = Some(now_iso.clone());
+                        completed_ev = Some(ExperimentCompletedEvent {
+                            channel_id: ch.channel_id,
+                            channel_label: ch.label.clone(),
+                            technique: ch.active_technique.clone(),
+                            completed_at_iso8601: now_iso,
+                            total_elapsed_s: ch.elapsed_s,
+                            total_points: ch.points_streamed,
+                            final_file_path: ch.active_file_path.clone(),
+                            dataset_id: ch.active_dataset_id.clone(),
+                            stopped_manually: true,
+                        });
                     }
                 }
             }
-            (guard.driver_kind, hw_addr, guard.olecom_eclab_exe.clone())
+            (
+                guard.driver_kind,
+                hw_addr,
+                guard.olecom_eclab_exe.clone(),
+                completed_ev,
+                guard.completed_emitter.clone(),
+            )
         };
         if driver_kind == Some(DriverKind::BioLogicOleCom) {
             if let Some((dev_idx, hw_ch_idx)) = hw_addr {
@@ -910,6 +1376,9 @@ impl InstrumentHubManager {
             }
         } else if driver_kind == Some(DriverKind::MetrohmAutolab) {
             let _ = self.autolab.stop_measurement();
+        }
+        if let (Some(ev), Some(ccb)) = (completed_ev, comp_cb) {
+            ccb(ev);
         }
         self.status()
     }

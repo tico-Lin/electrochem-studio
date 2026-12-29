@@ -624,6 +624,7 @@ export interface WatchFolderStatus {
   watched_files_count: number;
   recent_events: WatchEvent[];
   channels?: LiveChannelSnapshot[];
+  locked_file_path?: string | null;
 }
 
 export type ConnectionMode = "AutolabSdk" | "MockSimulator";
@@ -734,12 +735,15 @@ export interface ProjectLoadResult {
 // v1.5.0 Universal Open Instrument Hub (HAL) Types
 // =========================================================================
 
+export type WorkspaceViewMode = "analysis" | "live";
+
 export type InstrumentState =
   | "Disconnected"
   | "Idle"
   | "Armed"
   | "Running"
   | "Paused"
+  | "Completed"
   | "Fault";
 
 export type DriverKind =
@@ -767,6 +771,47 @@ export interface ChannelCapabilities {
   device_serial?: string | null;
   channel_serial?: string | null;
   is_online?: boolean | null;
+  active_technique?: string | null;
+  active_file_path?: string | null;
+  current_e_we_v?: number | null;
+  current_i_a?: number | null;
+  current_q_mah?: number | null;
+  elapsed_s?: number;
+  current_cycle?: number | null;
+  safety_flag?: number | null;
+  telemetry_source?: string | null;
+  completed_at_iso8601?: string | null;
+}
+
+export interface ChannelTelemetrySnapshot {
+  channel_id: number;
+  device_index: number | null;
+  hardware_channel_index: number | null;
+  state: InstrumentState;
+  active_technique: string | null;
+  active_file_path: string | null;
+  active_dataset_id: string | null;
+  e_we_v: number | null;
+  current_a: number | null;
+  charge_mah: number | null;
+  elapsed_s: number;
+  point_count: number;
+  cycle_number: number | null;
+  safety_flag: number | null;
+  telemetry_source: string | null;
+  timestamp_iso8601: string;
+}
+
+export interface ExperimentCompletedEvent {
+  channel_id: number;
+  channel_label: string;
+  technique: string | null;
+  completed_at_iso8601: string;
+  total_elapsed_s: number;
+  total_points: number;
+  final_file_path: string | null;
+  dataset_id: string | null;
+  stopped_manually: boolean;
 }
 
 export interface DeviceCapabilities {
@@ -859,6 +904,7 @@ export interface BioLogicProbeResult {
   eclib_supported_platform: boolean;
   eclib_available: boolean;
   detected_eclib_dll: string | null;
+  default_data_dir?: string | null;
 }
 
 export interface OleComRegistrationResult {

@@ -554,12 +554,14 @@ export const backend = {
     eclibDllPath?: string | null;
     autolabSdkPath?: string | null;
     pluginDir?: string | null;
+    forceRefresh?: boolean;
   }): Promise<HalEnvironmentProbe> =>
     invoke("hal_probe_drivers_cmd", {
       eclabPath: opts?.eclabPath ?? null,
       eclibDllPath: opts?.eclibDllPath ?? null,
       autolabSdkPath: opts?.autolabSdkPath ?? null,
       pluginDir: opts?.pluginDir ?? null,
+      forceRefresh: opts?.forceRefresh ?? false,
     }),
 
   halStatus: (): Promise<HalHubStatus> => invoke("hal_status_cmd"),
@@ -581,6 +583,7 @@ export const backend = {
     olecomExportDir?: string | null;
     autolabNoxPath?: string | null;
     autolabHwSetupPath?: string | null;
+    customFilePrefix?: string | null;
   }): Promise<HalHubStatus> =>
     invoke("hal_start_sequence_cmd", {
       channelId: opts.channelId,
@@ -588,6 +591,7 @@ export const backend = {
       olecomExportDir: opts.olecomExportDir ?? null,
       autolabNoxPath: opts.autolabNoxPath ?? null,
       autolabHwSetupPath: opts.autolabHwSetupPath ?? null,
+      customFilePrefix: opts.customFilePrefix ?? null,
     }),
 
   halStopChannel: (channelId: number): Promise<HalHubStatus> =>
@@ -612,6 +616,9 @@ export const backend = {
     unregister = false
   ): Promise<OleComRegistrationResult> =>
     invoke("register_biologic_olecom_cmd", { eclabExePath, unregister }),
+
+  openPathInExplorer: (path: string): Promise<string> =>
+    invoke("open_path_in_explorer_cmd", { path }),
 
   // --- Diagnostic & Performance Telemetry Logger ---
 

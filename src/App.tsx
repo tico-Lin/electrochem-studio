@@ -21,10 +21,12 @@ import { ExportModal } from "./components/ExportModal";
 import { FormatWizardModal } from "./components/FormatWizardModal";
 import { InstrumentModal } from "./components/InstrumentModal";
 import { LogConsoleDrawer } from "./components/LogConsoleDrawer";
+import { LiveWorkbench } from "./components/LiveWorkbench";
 import { UpdaterModal } from "./components/UpdaterModal";
 import { useAppLogs } from "./hooks/useAppLogs";
 import { useAutoUpdater } from "./hooks/useAutoUpdater";
 import { useInstrumentSession } from "./hooks/useInstrumentSession";
+import type { WorkspaceViewMode } from "./types/electrochem";
 import {
   EMPTY_RESULTS,
   mergeDefaultCycles,
@@ -39,6 +41,9 @@ type RightPanelTab = "analyze" | "inspect";
 
 export const App: React.FC = () => {
   const { t } = useI18n();
+
+  // Top-level workspace mode: Analysis Studio vs Independent Full-Page Live Workbench
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceViewMode>("analysis");
 
   // Desktop collapsible panels + right-panel 2-tab switcher (zero nested scrollbars!) + iOS mobile tab
   const [leftOpen, setLeftOpen] = useState(true);
@@ -178,6 +183,9 @@ export const App: React.FC = () => {
 
       {/* Zone 1: Compact Top Ribbon */}
       <TopRibbon
+        workspaceView={workspaceView}
+        onChangeWorkspaceView={setWorkspaceView}
+        liveCompletedBadge={Boolean(inst.lastCompletedEvent)}
         onImport={() => void ws.handleImportFiles()}
         onOpenProject={() => void ws.handleOpenProject()}
         onSaveProject={() => void ws.handleSaveProject()}
@@ -185,7 +193,7 @@ export const App: React.FC = () => {
         onLoadDemo={() => void ws.handleLoadDemo()}
         onOpenExport={() => setExportModalOpen(true)}
         onOpenThemeStudio={() => setThemeModalOpen(true)}
-        onOpenInstrument={() => setInstrumentModalOpen(true)}
+        onOpenInstrument={() => setWorkspaceView("live")}
         liveInstrumentActive={inst.liveInstrumentActive}
         halConnected={inst.halConnected}
         halAnyRunning={inst.halAnyRunning}
@@ -325,8 +333,34 @@ export const App: React.FC = () => {
         </div>
       )}
 
+      {/* Independent Full-Page Live Workbench (keeps Analysis state mounted in background) */}
+      {workspaceView === "live" && (
+        <LiveWorkbench
+          datasets={ws.datasets}
+          watchStatus={inst.watchStatus}
+          onWatchStatusChange={inst.setWatchStatus}
+          halStatus={inst.halStatus}
+          onHalStatusChange={inst.setHalStatus}
+          telemetryByChannel={inst.telemetryByChannel}
+          lastCompletedEvent={inst.lastCompletedEvent}
+          onDismissCompletedEvent={inst.dismissCompletedEvent}
+          lastLiveDataset={inst.lastLiveDataset}
+          autoFollowLive={inst.autoFollowLive}
+          onToggleAutoFollow={() => inst.setAutoFollowLive((v) => !v)}
+          onTriggerEstop={() => void inst.triggerGlobalEstop()}
+          onGoToAnalysis={(datasetId) => {
+            if (datasetId) {
+              ws.setActiveChainId(null);
+              ws.setActiveId(datasetId);
+              setMobileTab("plot");
+            }
+            setWorkspaceView("analysis");
+          }}
+        />
+      )}
+
       {/* Main Responsive Workspace (Desktop 4-Zone / iOS Adaptive Tabbed View) */}
-      <main className="flex-1 flex overflow-hidden min-h-0">
+      <main className={`flex-1 flex overflow-hidden min-h-0 ${workspaceView === "live" ? "hidden" : ""}`}>
         {/* Zone 2: Collapsible Left Project Explorer */}
         <div
           className={`${
@@ -552,7 +586,9 @@ export const App: React.FC = () => {
       />
 
       {/* iOS / Mobile Adaptive Bottom Navigation */}
-      <MobileNav activeTab={mobileTab} onChangeTab={setMobileTab} />
+      {workspaceView === "analysis" && (
+        <MobileNav activeTab={mobileTab} onChangeTab={setMobileTab} />
+      )}
 
       {/* Modals */}
       <ThemeStudioModal open={themeModalOpen} onClose={() => setThemeModalOpen(false)} />

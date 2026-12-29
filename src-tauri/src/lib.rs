@@ -65,11 +65,11 @@ use crate::ingest::generic_text::{inspect_text_file, CustomImportProfile, TextPr
 use crate::ingest::load_dataset;
 #[cfg(feature = "gui")]
 use crate::instrument::{
-    builtin_recipe_presets, load_recipe_file, register_biologic_olecom, save_recipe_file,
-    AutolabBridgeManager, ConnectionMode, ExperimentSequence, HalConnectRequest,
-    HalEnvironmentProbe, HalHubStatus, InstrumentBridgeStatus, InstrumentHubManager,
-    InstrumentSessionStatus, LiveMeasurementConfig, OleComRegistrationResult, SafetyCheckReport,
-    WatchFolderManager, WatchFolderStatus,
+    builtin_recipe_presets, load_recipe_file, open_path_in_file_manager, register_biologic_olecom,
+    save_recipe_file, AutolabBridgeManager, ConnectionMode, DriverKind, ExperimentSequence,
+    HalConnectRequest, HalEnvironmentProbe, HalHubStatus, InstrumentBridgeStatus,
+    InstrumentHubManager, InstrumentSessionStatus, LiveMeasurementConfig, OleComRegistrationResult,
+    SafetyCheckReport, WatchFolderManager, WatchFolderStatus,
 };
 #[cfg(feature = "gui")]
 use crate::ir::{DownsampledSeries, PhysicalMetadata};
@@ -1577,13 +1577,15 @@ mod tauri_commands {
         eclib_dll_path: Option<String>,
         autolab_sdk_path: Option<String>,
         plugin_dir: Option<String>,
+        force_refresh: Option<bool>,
     ) -> Result<HalEnvironmentProbe, String> {
         run_blocking(move || {
-            Ok(InstrumentHubManager::probe_environment(
+            Ok(InstrumentHubManager::probe_environment_cached(
                 eclab_path.as_deref(),
                 eclib_dll_path.as_deref(),
                 autolab_sdk_path.as_deref(),
                 plugin_dir.as_deref(),
+                force_refresh.unwrap_or(false),
             ))
         })
         .await
@@ -1597,10 +1599,36 @@ mod tauri_commands {
     #[tauri::command]
     pub async fn hal_connect_cmd(
         request: HalConnectRequest,
+        app: AppHandle,
+        state: State<'_, Arc<WorkspaceState>>,
+        watcher: State<'_, Arc<WatchFolderManager>>,
         hub: State<'_, Arc<InstrumentHubManager>>,
     ) -> Result<HalHubStatus, String> {
         let h = Arc::clone(&hub);
-        run_blocking(move || h.connect(&request)).await
+        let ws = Arc::clone(&state);
+        let w = Arc::clone(&watcher);
+        run_blocking(move || {
+            let st = h.connect(&request)?;
+            if st.driver_kind == Some(DriverKind::BioLogicOleCom) {
+                let app_s = app.clone();
+                let app_w = app.clone();
+                h.start_telemetry_monitor(
+                    ws,
+                    w,
+                    move |update| {
+                        let _ = app_s.emit("hal-stream-update", &update);
+                    },
+                    move |ev, summary| {
+                        let _ = app_w.emit(
+                            "watch-folder-updated",
+                            serde_json::json!({ "event": ev, "dataset": summary }),
+                        );
+                    },
+                );
+            }
+            Ok(st)
+        })
+        .await
     }
 
     #[tauri::command]
@@ -1626,6 +1654,7 @@ mod tauri_commands {
         channel_id: u32,
         sequence: ExperimentSequence,
         olecom_export_dir: Option<String>,
+        custom_file_prefix: Option<String>,
         autolab_nox_path: Option<String>,
         autolab_hw_setup_path: Option<String>,
         app: AppHandle,
@@ -1642,12 +1671,35 @@ mod tauri_commands {
                 .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from);
 
-            // When BioLogic OLECOM writes into an export directory, automatically attach Scheme A Live View
-            if let Some(ref dir) = export_pb {
-                if dir.is_dir() && !w.status().active {
+            let app_stream = app.clone();
+            let ws_start = Arc::clone(&ws);
+            let st = h.start_sequence_with_prefix(
+                channel_id,
+                sequence,
+                ws_start,
+                export_pb.clone(),
+                custom_file_prefix,
+                autolab_nox_path,
+                autolab_hw_setup_path,
+                18,
+                move |update| {
+                    let _ = app_stream.emit("hal-stream-update", &update);
+                },
+            )?;
+
+            // Auto-lock Watch Folder onto EC-Lab's real output .mpr (from GetDataFileName) or export dir.
+            let lock_target = st
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.channels.iter().find(|ch| ch.channel_id == channel_id))
+                .and_then(|ch| ch.active_file_path.clone())
+                .map(PathBuf::from)
+                .or(export_pb);
+            if st.driver_kind == Some(DriverKind::BioLogicOleCom) {
+                if let Some(target) = lock_target {
                     let app_w = app.clone();
                     let ws_w = Arc::clone(&ws);
-                    let _ = w.start(dir.clone(), ws_w, 800, move |ev, summary| {
+                    let _ = w.lock_to_file(target, ws_w, 800, move |ev, summary| {
                         let _ = app_w.emit(
                             "watch-folder-updated",
                             serde_json::json!({ "event": ev, "dataset": summary }),
@@ -1655,22 +1707,14 @@ mod tauri_commands {
                     });
                 }
             }
-
-            let app_stream = app.clone();
-            h.start_sequence(
-                channel_id,
-                sequence,
-                ws,
-                export_pb,
-                autolab_nox_path,
-                autolab_hw_setup_path,
-                18,
-                move |update| {
-                    let _ = app_stream.emit("hal-stream-update", &update);
-                },
-            )
+            Ok(st)
         })
         .await
+    }
+
+    #[tauri::command]
+    pub async fn open_path_in_explorer_cmd(path: String) -> Result<String, String> {
+        run_blocking(move || open_path_in_file_manager(&PathBuf::from(&path))).await
     }
 
     #[tauri::command]
@@ -2174,11 +2218,20 @@ pub fn run() {
         builder = builder.plugin(updater_builder.build());
     }
 
+    let hub_setup = Arc::clone(&hub);
     builder
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
             crate::logger::global_logger().set_sink(move |entry| {
                 let _ = handle.emit("app-log-entry", entry);
+            });
+            let handle_tel = app.handle().clone();
+            hub_setup.set_telemetry_emitter(move |batch| {
+                let _ = handle_tel.emit("instrument://telemetry", &batch);
+            });
+            let handle_comp = app.handle().clone();
+            hub_setup.set_completed_emitter(move |ev| {
+                let _ = handle_comp.emit("instrument://completed", &ev);
             });
             crate::logger::log_info(
                 crate::logger::LogCategory::Ipc,
@@ -2237,6 +2290,7 @@ pub fn run() {
             tauri_commands::watch_folder_status_cmd,
             tauri_commands::watch_folder_start_cmd,
             tauri_commands::watch_folder_stop_cmd,
+            tauri_commands::open_path_in_explorer_cmd,
             tauri_commands::instrument_probe_sdk_cmd,
             tauri_commands::instrument_status_cmd,
             tauri_commands::instrument_connect_cmd,

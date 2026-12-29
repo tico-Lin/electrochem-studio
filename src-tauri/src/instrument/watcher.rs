@@ -70,6 +70,8 @@ pub struct WatchFolderStatus {
     pub recent_events: Vec<WatchEvent>,
     #[serde(default)]
     pub channels: Vec<LiveChannelSnapshot>,
+    #[serde(default)]
+    pub locked_file_path: Option<String>,
 }
 
 /// Per-file incremental tail cursor for `.mpr` binary or delimited text files (`.mpt`/`.csv`/`.txt`/`.tsv`).
@@ -746,6 +748,7 @@ fn read_text_tail_lines(
 struct WatchInner {
     active: bool,
     folder_path: Option<PathBuf>,
+    locked_file_path: Option<PathBuf>,
     watched_files_count: usize,
     recent_events: Vec<WatchEvent>,
     channels: BTreeMap<String, LiveChannelSnapshot>,
@@ -765,6 +768,7 @@ impl Default for WatchFolderManager {
             inner: Arc::new(Mutex::new(WatchInner {
                 active: false,
                 folder_path: None,
+                locked_file_path: None,
                 watched_files_count: 0,
                 recent_events: Vec::new(),
                 channels: BTreeMap::new(),
@@ -795,6 +799,10 @@ impl WatchFolderManager {
             watched_files_count: guard.watched_files_count,
             recent_events: guard.recent_events.clone(),
             channels: guard.channels.values().cloned().collect(),
+            locked_file_path: guard
+                .locked_file_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
         }
     }
 
@@ -1014,6 +1022,78 @@ impl WatchFolderManager {
         Ok(self.status())
     }
 
+    /// Lock Watch Folder directly onto a real instrument output file (e.g. from EC-Lab `GetDataFileName`).
+    /// Starts watching `file_path`'s parent directory if not already watching it, records `locked_file_path`,
+    /// and immediately syncs the file if it already exists on disk.
+    pub fn lock_to_file<F>(
+        &self,
+        file_path: PathBuf,
+        workspace: Arc<WorkspaceState>,
+        poll_interval_ms: u64,
+        on_update: F,
+    ) -> Result<WatchFolderStatus, String>
+    where
+        F: Fn(WatchEvent, Option<DatasetSummary>) + Send + Sync + 'static,
+    {
+        let parent_dir = if file_path.is_dir() {
+            file_path.clone()
+        } else {
+            file_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("instErr.WATCH_DIR_INVALID|{}", file_path.display()))?
+        };
+
+        let already_watching_parent = {
+            let guard = lock_unpoisoned(&self.inner);
+            guard.active && guard.folder_path.as_ref() == Some(&parent_dir)
+        };
+
+        if !already_watching_parent && parent_dir.is_dir() {
+            let _ = self.start(parent_dir.clone(), workspace.clone(), poll_interval_ms, on_update)?;
+        }
+
+        {
+            let mut guard = lock_unpoisoned(&self.inner);
+            guard.locked_file_path = if file_path.is_dir() {
+                None
+            } else {
+                Some(file_path.clone())
+            };
+        }
+
+        if file_path.is_file() && !is_ignored_temp_watch_file(&file_path) {
+            let _ = self.force_sync_file(&file_path, &workspace);
+        }
+
+        Ok(self.status())
+    }
+
+    /// Force an immediate read/sync of a specific file (used on experiment completion to ensure
+    /// the final rows flushed by EC-Lab are captured before displaying results).
+    pub fn force_sync_file(
+        &self,
+        file_path: &Path,
+        workspace: &WorkspaceState,
+    ) -> Result<Option<IncrementalSyncOutcome>, String> {
+        if !file_path.is_file() || is_ignored_temp_watch_file(file_path) {
+            return Ok(None);
+        }
+        let mut reader = IncrementalReader::new();
+        let outcome = reader.sync_file(file_path, workspace)?;
+        let ev = WatchEvent {
+            path: file_path.to_string_lossy().to_string(),
+            dataset_id: outcome.summary.id.clone(),
+            dataset_name: outcome.summary.name.clone(),
+            action: "updated".to_string(),
+            error: None,
+            timestamp_iso8601: Utc::now().to_rfc3339(),
+        };
+        push_event_and_channel(&self.inner, ev, Some(outcome.snapshot.clone()));
+        Ok(Some(outcome))
+    }
+
     pub fn stop(&self) -> WatchFolderStatus {
         let mut guard = lock_unpoisoned(&self.inner);
         let was_active = guard.active;
@@ -1021,6 +1101,7 @@ impl WatchFolderManager {
             flag.store(true, Ordering::Relaxed);
         }
         guard.active = false;
+        guard.locked_file_path = None;
         let folder_str = guard
             .folder_path
             .as_ref()
@@ -1043,6 +1124,96 @@ impl WatchFolderManager {
             watched_files_count: guard.watched_files_count,
             recent_events: guard.recent_events.clone(),
             channels: guard.channels.values().cloned().collect(),
+            locked_file_path: None,
+        }
+    }
+}
+
+/// Returns `true` for dotfiles, temp files (`~*`, `*.tmp`), and auto-generated temporary
+/// EC-Lab settings files (`electrochem_d*_c*_*.mps`) so 0-point temp `.mps` files never pollute
+/// the Live Watch channel list or plot switcher.
+pub fn is_ignored_temp_watch_file(path: &Path) -> bool {
+    static RE_TEMP_MPS: OnceLock<Regex> = OnceLock::new();
+    let raw = path.to_string_lossy();
+    let name = raw
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    if name.is_empty() {
+        return true;
+    }
+    if name.starts_with('.') || name.starts_with('~') || name.to_ascii_lowercase().ends_with(".tmp") {
+        return true;
+    }
+    let re = RE_TEMP_MPS.get_or_init(|| {
+        Regex::new(r"(?i)^electrochem_d\d+_c\d+_.*\.mps$").expect("static regex: RE_TEMP_MPS")
+    });
+    re.is_match(name)
+}
+
+/// Reveal a file or open a directory in the host OS file manager (`explorer.exe` / `open` / `xdg-open`).
+pub fn open_path_in_file_manager(path: &Path) -> Result<String, String> {
+    let raw = path.to_string_lossy().trim().to_string();
+    if raw.is_empty() || raw.chars().any(|c| c.is_control()) {
+        return Err("instErr.WATCH_DIR_INVALID|invalid path".to_string());
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = raw;
+        return Err("instErr.EXPLORER_UNSUPPORTED_IOS".to_string());
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let target = if path.exists() {
+            path.to_path_buf()
+        } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+            parent.to_path_buf()
+        } else {
+            return Err(format!("instErr.WATCH_DIR_INVALID|path not found: {raw}"));
+        };
+        let target_str = target.to_string_lossy().to_string();
+
+        #[cfg(target_os = "windows")]
+        {
+            let norm = crate::instrument::biologic_bridge::normalize_windows_com_path(&target)
+                .unwrap_or_else(|_| target_str.clone());
+            let mut cmd = std::process::Command::new("explorer.exe");
+            if target.is_file() {
+                cmd.arg(format!("/select,{norm}"));
+            } else {
+                cmd.arg(&norm);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("instErr.WATCH_DIR_INVALID|{e}"))?;
+            return Ok(norm);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = std::process::Command::new("open");
+            if target.is_file() {
+                cmd.arg("-R").arg(&target_str);
+            } else {
+                cmd.arg(&target_str);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("instErr.WATCH_DIR_INVALID|{e}"))?;
+            return Ok(target_str);
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let open_dir = if target.is_dir() {
+                target_str.clone()
+            } else {
+                target
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| target_str.clone())
+            };
+            std::process::Command::new("xdg-open")
+                .arg(&open_dir)
+                .spawn()
+                .map_err(|e| format!("instErr.WATCH_DIR_INVALID|{e}"))?;
+            Ok(open_dir)
         }
     }
 }
@@ -1063,13 +1234,7 @@ fn push_event_and_channel(
 }
 
 fn is_watched_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    if name.starts_with('.') || name.starts_with('~') || name.ends_with(".tmp") {
+    if !path.is_file() || is_ignored_temp_watch_file(path) {
         return false;
     }
     path.extension()

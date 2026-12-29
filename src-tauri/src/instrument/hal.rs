@@ -17,6 +17,7 @@ pub enum InstrumentState {
     Armed,
     Running,
     Paused,
+    Completed,
     Fault,
 }
 
@@ -61,6 +62,103 @@ pub struct ChannelCapabilities {
     pub channel_serial: Option<String>,
     #[serde(default)]
     pub is_online: Option<bool>,
+    #[serde(default)]
+    pub active_technique: Option<String>,
+    #[serde(default)]
+    pub active_file_path: Option<String>,
+    #[serde(default)]
+    pub current_e_we_v: Option<f64>,
+    #[serde(default)]
+    pub current_i_a: Option<f64>,
+    #[serde(default)]
+    pub current_q_mah: Option<f64>,
+    #[serde(default)]
+    pub elapsed_s: f64,
+    #[serde(default)]
+    pub current_cycle: Option<u32>,
+    #[serde(default)]
+    pub safety_flag: Option<i32>,
+    #[serde(default)]
+    pub telemetry_source: Option<String>,
+    #[serde(default)]
+    pub completed_at_iso8601: Option<String>,
+}
+
+/// Real-time 1 Hz digital telemetry snapshot emitted on `instrument://telemetry`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelTelemetrySnapshot {
+    pub channel_id: u32,
+    pub device_index: Option<u32>,
+    pub hardware_channel_index: Option<u32>,
+    pub state: InstrumentState,
+    pub active_technique: Option<String>,
+    pub active_file_path: Option<String>,
+    pub active_dataset_id: Option<String>,
+    pub e_we_v: Option<f64>,
+    pub current_a: Option<f64>,
+    pub charge_mah: Option<f64>,
+    pub elapsed_s: f64,
+    pub point_count: usize,
+    pub cycle_number: Option<u32>,
+    pub safety_flag: Option<i32>,
+    pub telemetry_source: Option<String>,
+    pub timestamp_iso8601: String,
+}
+
+/// Completion notification emitted on `instrument://completed` when a channel transitions
+/// from `Running`/`Armed`/`Paused` to `Stopped`/`Idle` (or is manually stopped).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExperimentCompletedEvent {
+    pub channel_id: u32,
+    pub channel_label: String,
+    pub technique: Option<String>,
+    pub completed_at_iso8601: String,
+    pub total_elapsed_s: f64,
+    pub total_points: usize,
+    pub final_file_path: Option<String>,
+    pub dataset_id: Option<String>,
+    pub stopped_manually: bool,
+}
+
+/// Pure hardware state transition evaluator (`Running/Armed/Paused -> Stop` => `Completed`).
+/// Returns `(next_state, just_completed)`.
+pub fn evaluate_channel_transition(
+    prev_state: InstrumentState,
+    hw_status_code: Option<i32>,
+    hw_connection_code: Option<i32>,
+) -> (InstrumentState, bool) {
+    if hw_connection_code == Some(1) {
+        return (InstrumentState::Disconnected, false);
+    }
+    match hw_status_code {
+        Some(1) | Some(3) => (InstrumentState::Running, false),
+        Some(2) | Some(6) => (InstrumentState::Paused, false),
+        Some(0) | Some(4) | Some(5) => match prev_state {
+            InstrumentState::Running | InstrumentState::Armed | InstrumentState::Paused => {
+                (InstrumentState::Completed, true)
+            }
+            InstrumentState::Completed => (InstrumentState::Completed, false),
+            _ => (InstrumentState::Idle, false),
+        },
+        None => (prev_state, false),
+        _ => (prev_state, false),
+    }
+}
+
+/// Map EC-Lab numeric technique code (`MeasureStatus[5]`) to canonical short label.
+pub fn map_eclab_technique_code(code: i32) -> Option<&'static str> {
+    match code {
+        4 | 12 | 19 | 33 | 37 => Some("GCD"),
+        6 => Some("CV"),
+        11 => Some("OCV"),
+        24 => Some("CA"),
+        25 => Some("CP"),
+        29 => Some("PEIS"),
+        30 => Some("GEIS"),
+        108 => Some("LSV"),
+        127 => Some("MB"),
+        _ => None,
+    }
 }
 
 /// Device-level capability descriptor returned upon driver connection.
@@ -335,7 +433,7 @@ impl SafetyInterlock {
                 code: "instErr.CHANNEL_FAULT".to_string(),
                 detail: format!("Ch{}", channel.channel_id),
             }),
-            InstrumentState::Idle => {}
+            InstrumentState::Idle | InstrumentState::Completed => {}
         }
 
         if sequence.steps.is_empty() {

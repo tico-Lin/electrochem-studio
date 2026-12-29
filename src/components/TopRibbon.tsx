@@ -1,6 +1,7 @@
 import React from "react";
 import {
   AlertOctagon,
+  BarChart3,
   Contrast,
   Cpu,
   Download,
@@ -15,11 +16,16 @@ import {
   ScrollText,
   Sliders,
   Sparkles,
+  Zap,
 } from "lucide-react";
 import { LOCALES, useI18n, type LocaleId } from "../i18n";
 import { useTheme, type ThemeMode } from "../theme";
+import type { WorkspaceViewMode } from "../types/electrochem";
 
 interface TopRibbonProps {
+  workspaceView?: WorkspaceViewMode;
+  onChangeWorkspaceView?: (mode: WorkspaceViewMode) => void;
+  liveCompletedBadge?: boolean;
   onImport: () => void;
   onOpenProject?: () => void;
   onSaveProject?: () => void;
@@ -47,6 +53,9 @@ interface TopRibbonProps {
 }
 
 export const TopRibbon: React.FC<TopRibbonProps> = ({
+  workspaceView = "analysis",
+  onChangeWorkspaceView,
+  liveCompletedBadge = false,
   onImport,
   onOpenProject,
   onSaveProject,
@@ -119,8 +128,59 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
         </div>
       </div>
 
-      {/* Center: Primary Actions + Persistent Global Red E-STOP when instrument connected */}
+      {/* Center: Primary Workspace Switcher + Actions + Persistent Global Red E-STOP */}
       <div className="flex items-center gap-1.5 overflow-x-auto">
+        {onChangeWorkspaceView && (
+          <div
+            role="tablist"
+            data-testid="workspace-mode-switcher"
+            className="inline-flex items-center rounded-md border p-0.5 shrink-0 mr-1"
+            style={{
+              borderColor: "var(--ec-border)",
+              backgroundColor: "var(--ec-bg)",
+            }}
+          >
+            <button
+              type="button"
+              role="tab"
+              data-testid="workspace-tab-analysis"
+              aria-selected={workspaceView === "analysis"}
+              onClick={() => onChangeWorkspaceView("analysis")}
+              className={`ec-btn !py-0.5 !px-2 !text-[11px] !border-0 ${
+                workspaceView === "analysis" ? "ec-btn-primary" : ""
+              }`}
+            >
+              <BarChart3 size={13} />
+              <span className="hidden sm:inline">{t("workbench.modeAnalysis")}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              data-testid="workspace-tab-live"
+              aria-selected={workspaceView === "live"}
+              onClick={() => onChangeWorkspaceView("live")}
+              className={`ec-btn !py-0.5 !px-2 !text-[11px] !border-0 relative ${
+                workspaceView === "live" ? "ec-btn-primary" : ""
+              }`}
+            >
+              <Zap size={13} />
+              <span className="hidden sm:inline">{t("workbench.modeLive")}</span>
+              {liveInstrumentActive && (
+                <span
+                  data-testid="workspace-live-dot"
+                  className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse"
+                />
+              )}
+              {!liveInstrumentActive && liveCompletedBadge && (
+                <span
+                  data-testid="workspace-completed-dot"
+                  className="inline-block w-2 h-2 rounded-full bg-blue-400"
+                />
+              )}
+            </button>
+          </div>
+        )}
+
         <button
           type="button"
           onClick={onImport}
@@ -163,7 +223,7 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
           <Sparkles size={14} />
           <span className="hidden lg:inline">{t("ribbon.demo")}</span>
         </button>
-        {onOpenInstrument && (
+        {onOpenInstrument && !onChangeWorkspaceView && (
           <button
             type="button"
             data-testid="ribbon-instrument-btn"

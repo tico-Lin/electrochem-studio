@@ -75,6 +75,7 @@ export const ALL_INSTRUMENT_ERROR_CODES = [
   "instErr.PLUGIN_NOT_FOUND",
   "instErr.PLUGIN_SPAWN_FAILED",
   "instErr.PLUGIN_RPC_ERROR",
+  "instErr.EXPLORER_UNSUPPORTED_IOS",
 ] as const;
 
 export type DiagnosticCode = (typeof ALL_DIAGNOSTIC_CODES)[number];

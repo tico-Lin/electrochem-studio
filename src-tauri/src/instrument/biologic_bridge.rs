@@ -3,12 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::analysis::eis::parse_circuit;
+use crate::error::lock_unpoisoned;
 use crate::export::atomic_write;
 use crate::instrument::hal::{
     ChannelCapabilities, DeviceCapabilities, ExperimentSequence, ExperimentStep, InstrumentState,
@@ -43,6 +44,8 @@ pub struct BioLogicProbeResult {
     pub eclib_supported_platform: bool,
     pub eclib_available: bool,
     pub detected_eclib_dll: Option<String>,
+    #[serde(default)]
+    pub default_data_dir: Option<String>,
 }
 
 /// Result returned by the one-click one-time UAC OLE-COM registration/unregistration wizard.
@@ -294,13 +297,135 @@ pub fn push_executable_candidates(
     }
 }
 
-/// Detect local BioLogic EC-Lab (OLECOM) and BYO-DLL `EClib64.dll` installations at runtime,
-/// including Windows 64-bit / 32-bit (`WOW6432Node`) Registry pre-flight and running process check.
-/// On non-Windows platforms (macOS / iOS / Linux), gracefully reports unavailable with zero errors.
+#[derive(Debug, Clone)]
+struct BioLogicProbeCacheEntry {
+    key_eclab: Option<String>,
+    key_eclib: Option<String>,
+    result: BioLogicProbeResult,
+}
+
+static PROBE_CACHE: OnceLock<Mutex<Option<BioLogicProbeCacheEntry>>> = OnceLock::new();
+static PROBE_EXECUTION_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn probe_cache_mutex() -> &'static Mutex<Option<BioLogicProbeCacheEntry>> {
+    PROBE_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Clear the cached `BioLogicProbeResult` so the next probe re-queries the OS Registry.
+pub fn invalidate_biologic_probe_cache() {
+    let mut guard = lock_unpoisoned(probe_cache_mutex());
+    *guard = None;
+}
+
+/// Return how many times the underlying BioLogic OS probe has actually executed (for cache testing).
+pub fn biologic_probe_execution_count() -> usize {
+    PROBE_EXECUTION_COUNT.load(Ordering::Relaxed)
+}
+
+/// Auto-detect `home_dir/Documents/EC-Lab/Data` (preferring today's `YYMMDD` subfolder or newest
+/// 6-digit `YYMMDD` subfolder when present). Returns `None` if `Data` directory does not exist.
+pub fn detect_default_eclab_data_dir_in_home(home_dir: &Path) -> Option<PathBuf> {
+    let data_dir = home_dir.join("Documents").join("EC-Lab").join("Data");
+    if !data_dir.is_dir() {
+        return None;
+    }
+    let today_stamp = Utc::now().format("%y%m%d").to_string();
+    let today_dir = data_dir.join(&today_stamp);
+    if today_dir.is_dir() {
+        return Some(today_dir);
+    }
+    let mut newest_yymmdd: Option<(String, PathBuf)> = None;
+    if let Ok(rd) = fs::read_dir(&data_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if name.len() == 6 && name.bytes().all(|b| b.is_ascii_digit()) {
+                    let is_newer = newest_yymmdd
+                        .as_ref()
+                        .is_none_or(|(prev, _)| name > prev.as_str());
+                    if is_newer {
+                        newest_yymmdd = Some((name.to_string(), p));
+                    }
+                }
+            }
+        }
+    }
+    Some(newest_yymmdd.map_or(data_dir, |(_, p)| p))
+}
+
+/// Auto-detect the default BioLogic EC-Lab Data directory on the host OS (preferring
+/// `Documents\EC-Lab\Data\[YYMMDD]`, falling back to `C:\EC-Lab\Data` only when it exists).
+pub fn detect_default_eclab_data_dir() -> Option<String> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    if let Some(ref h) = home {
+        if let Some(dir) = detect_default_eclab_data_dir_in_home(h) {
+            return Some(dir.to_string_lossy().to_string());
+        }
+    }
+    if cfg!(target_os = "windows") {
+        let legacy = PathBuf::from(r"C:\EC-Lab\Data");
+        if legacy.is_dir() {
+            return Some(legacy.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+/// Cached wrapper around `probe_biologic_environment_uncached`.
+/// Reuses the previous probe result for matching `(custom_eclab_path, custom_eclib_path)` unless
+/// `force_refresh` is `true` or `invalidate_biologic_probe_cache()` was called.
+pub fn probe_biologic_environment_cached(
+    custom_eclab_path: Option<&str>,
+    custom_eclib_path: Option<&str>,
+    force_refresh: bool,
+) -> BioLogicProbeResult {
+    let key_eclab = custom_eclab_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let key_eclib = custom_eclib_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if !force_refresh {
+        let guard = lock_unpoisoned(probe_cache_mutex());
+        if let Some(ref entry) = *guard {
+            if entry.key_eclab == key_eclab && entry.key_eclib == key_eclib {
+                return entry.result.clone();
+            }
+        }
+    }
+
+    let result = probe_biologic_environment_uncached(key_eclab.as_deref(), key_eclib.as_deref());
+    let mut guard = lock_unpoisoned(probe_cache_mutex());
+    *guard = Some(BioLogicProbeCacheEntry {
+        key_eclab,
+        key_eclib,
+        result: result.clone(),
+    });
+    result
+}
+
+/// Detect local BioLogic EC-Lab (OLECOM) and BYO-DLL `EClib64.dll` installations at runtime
+/// (cached by default so repeated UI opens never spam PowerShell Registry checks).
 pub fn probe_biologic_environment(
     custom_eclab_path: Option<&str>,
     custom_eclib_path: Option<&str>,
 ) -> BioLogicProbeResult {
+    probe_biologic_environment_cached(custom_eclab_path, custom_eclib_path, false)
+}
+
+fn probe_biologic_environment_uncached(
+    custom_eclab_path: Option<&str>,
+    custom_eclib_path: Option<&str>,
+) -> BioLogicProbeResult {
+    PROBE_EXECUTION_COUNT.fetch_add(1, Ordering::Relaxed);
     let platform = std::env::consts::OS.to_string();
     let is_windows = cfg!(target_os = "windows");
     let preflight = check_olecom_preflight_windows();
@@ -358,6 +483,7 @@ pub fn probe_biologic_environment(
         .map(|p| p.to_string_lossy().to_string());
 
     let olecom_registered = is_windows && (preflight.registered_64bit || preflight.registered_32bit);
+    let default_data_dir = detect_default_eclab_data_dir();
     let res = BioLogicProbeResult {
         platform,
         olecom_supported_platform: is_windows,
@@ -373,18 +499,20 @@ pub fn probe_biologic_environment(
         eclib_supported_platform: is_windows,
         eclib_available: is_windows && detected_eclib_dll.is_some(),
         detected_eclib_dll,
+        default_data_dir,
     };
-    crate::logger::log_debug(
+    let _ = crate::logger::log_debug(
         crate::logger::LogCategory::Instrument,
         None,
         format!(
-            "BioLogic probe (os={}): olecom_reg={} (64={},32={}), eclab_running={}, eclib={}",
+            "BioLogic probe (os={}): olecom_reg={} (64={},32={}), eclab_running={}, eclib={}, default_data_dir={:?}",
             res.platform,
             res.olecom_registered,
             res.olecom_registered_64bit,
             res.olecom_registered_32bit,
             res.eclab_process_running,
-            res.eclib_available
+            res.eclib_available,
+            res.default_data_dir
         ),
         Some(format!(
             "eclab_candidates=[{}]\neclib_candidates=[{}]\ndetected_eclab={:?}\nclsid={:?}\nserver_path={:?}\npreflight={:?}\ndetected_eclib={:?}",
@@ -533,7 +661,8 @@ try {
                     };
                 }
                 // Re-run Registry pre-flight immediately after /regserver or /unregserver finishes.
-                let probe = probe_biologic_environment(Some(&target_str), None);
+                invalidate_biologic_probe_cache();
+                let probe = probe_biologic_environment_cached(Some(&target_str), None, true);
                 let expected_ok = if unregister {
                     res.status.success() && !probe.olecom_registered
                 } else {
@@ -1315,6 +1444,16 @@ pub fn build_olecom_capabilities_from_discovery(
                 device_serial: dev_valid_sn.clone(),
                 channel_serial: ch_valid_sn,
                 is_online: Some(ch_online),
+                active_technique: None,
+                active_file_path: None,
+                current_e_we_v: None,
+                current_i_a: None,
+                current_q_mah: None,
+                elapsed_s: 0.0,
+                current_cycle: None,
+                safety_flag: None,
+                telemetry_source: None,
+                completed_at_iso8601: None,
             });
             next_ui_id += 1;
         }
@@ -1523,6 +1662,13 @@ mod olecom_native {
                 Self::Int(v) => Some(*v),
                 Self::Float(v) if v.is_finite() => Some(*v as i32),
                 Self::Bool(b) => Some(if *b { 1 } else { 0 }),
+                _ => None,
+            }
+        }
+        pub fn as_f64(&self) -> Option<f64> {
+            match self {
+                Self::Float(v) => Some(*v),
+                Self::Int(v) => Some(*v as f64),
                 _ => None,
             }
         }
@@ -2770,6 +2916,323 @@ pub fn dispatch_biologic_olecom_action(
     Err("instErr.OLECOM_WINDOWS_ONLY".to_string())
 }
 
+/// Real-time telemetry snapshot retrieved from a single EC-Lab hardware channel via native COM.
+#[derive(Debug, Clone, Default)]
+pub struct OleComChannelTelemetry {
+    pub device_index: u32,
+    pub hardware_channel_index: u32,
+    pub status_code: Option<i32>,
+    pub connection_code: Option<i32>,
+    pub safety_flag: Option<i32>,
+    pub technique_index: Option<i32>,
+    pub technique_code: Option<i32>,
+    pub cycle_number: Option<u32>,
+    pub elapsed_s: f64,
+    pub e_we_v: Option<f64>,
+    pub current_a: Option<f64>,
+    pub charge_mah: Option<f64>,
+    pub point_count: usize,
+    pub data_file_path: Option<String>,
+    pub telemetry_source: String,
+}
+
+#[cfg(target_os = "windows")]
+fn query_active_data_file_on_session(
+    sess: &olecom_native::OleComSession,
+    dev_idx: u32,
+    ch_idx: u32,
+    tech_idx: i32,
+) -> Option<String> {
+    let dev_arg = olecom_native::ComInArg::Int(dev_idx as i32);
+    let ch_arg = olecom_native::ComInArg::Int(ch_idx as i32);
+    let mut tech_candidates = vec![tech_idx.max(0)];
+    if tech_idx != 0 {
+        tech_candidates.push(0);
+    }
+
+    for t_i in tech_candidates {
+        if let Ok(r) = sess.invoke_method(
+            "GetDataFileName",
+            &[
+                dev_arg.clone(),
+                ch_arg.clone(),
+                olecom_native::ComInArg::Int(t_i),
+            ],
+        ) {
+            let rc = extract_olecom_status_code(
+                r.retval.as_ref().and_then(|v| v.as_i32()),
+                r.out_args.get(1).and_then(|v| v.as_i32()),
+            );
+            if let Some(raw_name) = r.out_args.first().and_then(|v| v.as_str()) {
+                let trimmed = raw_name.trim();
+                let valid_ext = trimmed.to_ascii_lowercase().ends_with(".mpr")
+                    || trimmed.to_ascii_lowercase().ends_with(".mpt");
+                if (rc == 1 || valid_ext) && !trimmed.is_empty() && valid_ext {
+                    if let Ok(norm) = normalize_windows_com_path(Path::new(trimmed)) {
+                        return Some(norm);
+                    }
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    // Fallback: GetExperimentInfos(dev, ch) -> out[2]=ExpPath, out[3]=ExpDataFiles
+    if let Ok(r) = sess.invoke_method("GetExperimentInfos", &[dev_arg, ch_arg]) {
+        let rc = extract_olecom_status_code(
+            r.retval.as_ref().and_then(|v| v.as_i32()),
+            r.out_args.last().and_then(|v| v.as_i32()),
+        );
+        if rc == 1 {
+            let folder = r
+                .out_args
+                .get(2)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !folder.is_empty() {
+                if let Some(single_file) = r.out_args.get(3).and_then(|v| v.as_str()) {
+                    let f = single_file.trim();
+                    if !f.is_empty() {
+                        let joined = Path::new(folder).join(f);
+                        if let Ok(norm) = normalize_windows_com_path(&joined) {
+                            return Some(norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn poll_single_channel_on_session(
+    sess: &olecom_native::OleComSession,
+    dev_idx: u32,
+    ch_idx: u32,
+) -> std::result::Result<OleComChannelTelemetry, String> {
+    let dev_arg = olecom_native::ComInArg::Int(dev_idx as i32);
+    let ch_arg = olecom_native::ComInArg::Int(ch_idx as i32);
+
+    let ms_res = sess.invoke_method("MeasureStatus", &[dev_arg, ch_arg])?;
+    let mut tel = OleComChannelTelemetry {
+        device_index: dev_idx,
+        hardware_channel_index: ch_idx,
+        telemetry_source: "com".to_string(),
+        ..Default::default()
+    };
+
+    if let Some(arr) = ms_res.out_args.first().and_then(|v| v.as_f64_vec()) {
+        if arr.len() >= 32 {
+            tel.status_code = Some(arr[0] as i32);
+            tel.technique_index = Some(arr[4] as i32);
+            tel.technique_code = Some(arr[5] as i32);
+            tel.cycle_number = if arr[10].is_finite() && arr[10] >= 0.0 {
+                Some(arr[10] as u32)
+            } else {
+                None
+            };
+            tel.elapsed_s = if arr[15].is_finite() && arr[15] >= 0.0 {
+                arr[15]
+            } else {
+                0.0
+            };
+            tel.e_we_v = Some(arr[16]).filter(|v| v.is_finite());
+            // MeasureStatus[19] is current in mA or A depending on firmware; store raw if finite
+            tel.current_a = Some(arr[19]).filter(|v| v.is_finite());
+            tel.charge_mah = Some(arr[20]).filter(|v| v.is_finite());
+            tel.point_count = if arr[27].is_finite() && arr[27] > 0.0 {
+                arr[27] as usize
+            } else {
+                0
+            };
+            tel.safety_flag = Some(arr[30] as i32);
+            tel.connection_code = Some(arr[31] as i32);
+        }
+    }
+
+    // Resolve EC-Lab's REAL active .mpr file path via GetDataFileName (Manual V7 §3.2.8).
+    let tech_idx = tel.technique_index.unwrap_or(0);
+    tel.data_file_path = query_active_data_file_on_session(sess, dev_idx, ch_idx, tech_idx);
+
+    // Per Manual V7 §3.2.10-3.2.11, MeasureNumberOfPoints & MeasureDcValue take the .mpr file path.
+    if let Some(ref data_path) = tel.data_file_path {
+        if let Ok(np_res) = sess.invoke_method(
+            "MeasureNumberOfPoints",
+            &[olecom_native::ComInArg::Str(data_path.clone())],
+        ) {
+            let n_pts = np_res
+                .retval
+                .as_ref()
+                .and_then(|v| v.as_i32())
+                .or_else(|| np_res.out_args.first().and_then(|v| v.as_i32()))
+                .unwrap_or(0);
+            if n_pts > 0 {
+                tel.point_count = n_pts as usize;
+                let last_idx = n_pts - 1;
+                if let Ok(dc_res) = sess.invoke_method(
+                    "MeasureDcValue",
+                    &[
+                        olecom_native::ComInArg::Str(data_path.clone()),
+                        olecom_native::ComInArg::Int(last_idx),
+                    ],
+                ) {
+                    let dc_triple = dc_res
+                        .out_args
+                        .first()
+                        .and_then(|v| v.as_f64_vec())
+                        .and_then(|vals| {
+                            if vals.len() >= 3 {
+                                Some((vals[0], vals[1], vals[2]))
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| {
+                            if dc_res.out_args.len() >= 3 {
+                                Some((
+                                    dc_res.out_args[0].as_f64()?,
+                                    dc_res.out_args[1].as_f64()?,
+                                    dc_res.out_args[2].as_f64()?,
+                                ))
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some((t_s, e_v, i_a)) = dc_triple {
+                        if t_s.is_finite() && t_s >= 0.0 {
+                            tel.elapsed_s = t_s;
+                        }
+                        if e_v.is_finite() {
+                            tel.e_we_v = Some(e_v);
+                        }
+                        if i_a.is_finite() {
+                            tel.current_a = Some(i_a);
+                        }
+                        tel.telemetry_source = "com+file".to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(tel)
+}
+
+/// One-shot lookup of EC-Lab's real active `.mpr` file path for `(dev_idx, ch_idx)`.
+#[cfg(target_os = "windows")]
+pub fn query_biologic_active_data_file(
+    dev_idx: u32,
+    ch_idx: u32,
+    eclab_exe_path: Option<&str>,
+) -> Option<String> {
+    let exe_owned = eclab_exe_path.map(String::from);
+    olecom_native::run_on_sta_thread(move || {
+        let sess = olecom_native::OleComSession::connect(exe_owned.as_deref())?;
+        let _ = sess.invoke_method("EnableMessagesWindows", &[olecom_native::ComInArg::Int(0)]);
+        Ok(query_active_data_file_on_session(&sess, dev_idx, ch_idx, 0))
+    })
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn query_biologic_active_data_file(
+    _dev_idx: u32,
+    _ch_idx: u32,
+    _eclab_exe_path: Option<&str>,
+) -> Option<String> {
+    None
+}
+
+/// Spawn a persistent 1 Hz STA COM telemetry thread querying only plugged `(dev_idx, ch_idx)` slots.
+/// Reconnects once automatically if EC-Lab restarts or drops the COM reference.
+#[cfg(target_os = "windows")]
+pub fn spawn_biologic_olecom_telemetry_loop<F>(
+    targets: Vec<(u32, u32)>,
+    eclab_exe_path: Option<String>,
+    stop_flag: Arc<AtomicBool>,
+    interval_ms: u64,
+    on_tick: F,
+) where
+    F: Fn(Vec<OleComChannelTelemetry>) + Send + Sync + 'static,
+{
+    if targets.is_empty() {
+        return;
+    }
+    let sleep_total_ms = interval_ms.clamp(250, 10_000);
+    let _ = thread::Builder::new()
+        .name("eclab-1hz-telemetry".to_string())
+        .spawn(move || {
+            let _ = olecom_native::run_on_sta_thread(move || {
+                let mut sess_opt =
+                    olecom_native::OleComSession::connect(eclab_exe_path.as_deref()).ok();
+                if let Some(ref s) = sess_opt {
+                    let _ =
+                        s.invoke_method("EnableMessagesWindows", &[olecom_native::ComInArg::Int(0)]);
+                }
+
+                while !stop_flag.load(Ordering::Relaxed) {
+                    if sess_opt.is_none() {
+                        sess_opt =
+                            olecom_native::OleComSession::connect(eclab_exe_path.as_deref()).ok();
+                        if let Some(ref s) = sess_opt {
+                            let _ = s.invoke_method(
+                                "EnableMessagesWindows",
+                                &[olecom_native::ComInArg::Int(0)],
+                            );
+                        }
+                    }
+
+                    let mut batch = Vec::with_capacity(targets.len());
+                    if let Some(ref sess) = sess_opt {
+                        let mut had_err = false;
+                        for &(dev_idx, ch_idx) in &targets {
+                            if stop_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            match poll_single_channel_on_session(sess, dev_idx, ch_idx) {
+                                Ok(t) => batch.push(t),
+                                Err(_) => {
+                                    had_err = true;
+                                }
+                            }
+                        }
+                        if had_err {
+                            sess_opt = None;
+                        }
+                    }
+
+                    if !batch.is_empty() && !stop_flag.load(Ordering::Relaxed) {
+                        on_tick(batch);
+                    }
+
+                    // Sleep in responsive 100 ms slices so disconnect() exits promptly.
+                    let mut waited = 0u64;
+                    while waited < sleep_total_ms && !stop_flag.load(Ordering::Relaxed) {
+                        let chunk = (sleep_total_ms - waited).min(100);
+                        thread::sleep(Duration::from_millis(chunk));
+                        waited += chunk;
+                    }
+                }
+                Ok(())
+            });
+        });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn spawn_biologic_olecom_telemetry_loop<F>(
+    _targets: Vec<(u32, u32)>,
+    _eclab_exe_path: Option<String>,
+    _stop_flag: Arc<AtomicBool>,
+    _interval_ms: u64,
+    _on_tick: F,
+) where
+    F: Fn(Vec<OleComChannelTelemetry>) + Send + Sync + 'static,
+{
+}
+
 // =========================================================================
 // Engine 2: BioLogic EClib64.dll (BYO-DLL via Windows-only `libloading`)
 // Zero proprietary DLLs bundled; zero compile dependency on iOS / Linux / macOS.
@@ -2921,6 +3384,16 @@ pub mod eclib_ffi {
                         device_serial: Some(format!("DEV-{}", dev_info.device_code)),
                         channel_serial: None,
                         is_online: Some(true),
+                        active_technique: None,
+                        active_file_path: None,
+                        current_e_we_v: None,
+                        current_i_a: None,
+                        current_q_mah: None,
+                        elapsed_s: 0.0,
+                        current_cycle: None,
+                        safety_flag: None,
+                        telemetry_source: None,
+                        completed_at_iso8601: None,
                     });
                 }
             }
@@ -3056,6 +3529,16 @@ pub fn virtual_potentiostat_capabilities() -> DeviceCapabilities {
                 device_serial: Some("DEMO-SIM-2CH".to_string()),
                 channel_serial: None,
                 is_online: Some(true),
+                active_technique: None,
+                active_file_path: None,
+                current_e_we_v: None,
+                current_i_a: None,
+                current_q_mah: None,
+                elapsed_s: 0.0,
+                current_cycle: None,
+                safety_flag: None,
+                telemetry_source: Some("simulator".to_string()),
+                completed_at_iso8601: None,
             },
             ChannelCapabilities {
                 channel_id: 2,
@@ -3075,6 +3558,16 @@ pub fn virtual_potentiostat_capabilities() -> DeviceCapabilities {
                 device_serial: Some("DEMO-SIM-2CH".to_string()),
                 channel_serial: None,
                 is_online: Some(true),
+                active_technique: None,
+                active_file_path: None,
+                current_e_we_v: None,
+                current_i_a: None,
+                current_q_mah: None,
+                elapsed_s: 0.0,
+                current_cycle: None,
+                safety_flag: None,
+                telemetry_source: Some("simulator".to_string()),
+                completed_at_iso8601: None,
             },
         ],
         supports_sequence: true,
