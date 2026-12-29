@@ -11,9 +11,10 @@ use crate::instrument::autolab_bridge::{
     AutolabBridgeManager, ConnectionMode, InstrumentBridgeStatus, LiveMeasurementConfig,
 };
 use crate::instrument::biologic_bridge::{
-    connect_biologic_eclib_probe, dispatch_biologic_olecom_action, generate_biologic_mps,
-    probe_biologic_environment, query_biologic_olecom_capabilities, run_virtual_sequence,
-    virtual_potentiostat_capabilities, BioLogicProbeResult,
+    connect_biologic_eclib_probe, dispatch_biologic_olecom_action,
+    generate_biologic_mps_for_device, probe_biologic_environment,
+    query_biologic_olecom_capabilities, run_virtual_sequence, virtual_potentiostat_capabilities,
+    BioLogicProbeResult,
 };
 use crate::instrument::hal::{
     ChannelCapabilities, DeviceCapabilities, DriverKind, EStopEvent, ExperimentSequence,
@@ -352,6 +353,7 @@ impl InstrumentHubManager {
             olecom_exe,
             dev_idx_opt,
             hw_ch_idx_opt,
+            device_model_opt,
             stop_flag,
         ) = {
             let mut guard = lock_unpoisoned(&self.inner);
@@ -368,6 +370,7 @@ impl InstrumentHubManager {
             SafetyInterlock::enforce(ch, &sequence, estop_latched)?;
             let dev_idx_opt = ch.device_index;
             let hw_ch_idx_opt = ch.hardware_channel_index;
+            let device_model_opt = ch.device_model.clone();
             ch.state = InstrumentState::Running;
             ch.current_step_index = Some(0);
             ch.points_streamed = 0;
@@ -383,6 +386,7 @@ impl InstrumentHubManager {
                 guard.olecom_eclab_exe.clone(),
                 dev_idx_opt,
                 hw_ch_idx_opt,
+                device_model_opt,
                 stop_flag,
             )
         };
@@ -478,6 +482,20 @@ impl InstrumentHubManager {
                     return Err(err);
                 };
                 let export_dir = olecom_export_dir.unwrap_or_else(std::env::temp_dir);
+                if let Err(e) = std::fs::create_dir_all(&export_dir) {
+                    let mut g = lock_unpoisoned(&self.inner);
+                    g.channel_stop_flags.remove(&channel_id);
+                    if let Some(ref mut caps) = g.capabilities {
+                        if let Some(ch) =
+                            caps.channels.iter_mut().find(|c| c.channel_id == channel_id)
+                        {
+                            ch.state = InstrumentState::Idle;
+                        }
+                    }
+                    let err = format!("instErr.MPS_WRITE_FAILED|cannot create export dir: {e}");
+                    g.last_error = Some(err.clone());
+                    return Err(err);
+                }
                 let stamp = Utc::now().format("%Y%m%d_%H%M%S");
                 let mps_path = export_dir.join(format!(
                     "electrochem_d{dev_idx}_c{:02}_{stamp}.mps",
@@ -487,7 +505,13 @@ impl InstrumentHubManager {
                     "electrochem_d{dev_idx}_c{:02}_{stamp}.mpr",
                     hw_ch_idx + 1
                 ));
-                if let Err(err) = generate_biologic_mps(&sequence, hw_ch_idx + 1, &mps_path) {
+                if let Err(err) = generate_biologic_mps_for_device(
+                    &sequence,
+                    hw_ch_idx + 1,
+                    &mps_path,
+                    device_model_opt.as_deref(),
+                    None,
+                ) {
                     let mut g = lock_unpoisoned(&self.inner);
                     g.channel_stop_flags.remove(&channel_id);
                     if let Some(ref mut caps) = g.capabilities {

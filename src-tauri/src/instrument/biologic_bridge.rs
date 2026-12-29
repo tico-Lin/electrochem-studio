@@ -594,21 +594,291 @@ try {
 // Engine 1: BioLogic OLECOM (.mps Settings Generator + Isolated Windows COM Worker)
 // =========================================================================
 
-/// Generate a standards-compliant BioLogic EC-Lab `.mps` setting file from a HAL `ExperimentSequence`
-/// (supports chained `OCV`, `CV`, `LSV`, `GCD`/`GCPL`, `PEIS`, `GEIS` with explicit physical units).
+/// Return `true` when `raw` already starts with a Windows absolute drive (`X:\` / `X:/`)
+/// or UNC (`\\` / `\\?\`) prefix, even when executing unit tests on Unix hosts.
+fn is_windows_abs_prefix(raw: &str) -> bool {
+    if raw.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Normalize a file path for EC-Lab 11.61 OLE-COM calls (`LoadSettings` / `RunChannel`) and
+/// `.mps` `Filename :` headers:
+/// - Rejects empty or control-character paths.
+/// - Resolves relative paths against the current working directory.
+/// - Strips Windows extended-length prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``).
+/// - Forces backslash (`\`) separators on Windows and Windows-style paths.
+pub fn normalize_windows_com_path(path: &Path) -> std::result::Result<String, String> {
+    let raw = path.to_string_lossy().trim().to_string();
+    if raw.is_empty() {
+        return Err("instErr.MPS_WRITE_FAILED|empty path".to_string());
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("instErr.MPS_WRITE_FAILED|control characters rejected in path".to_string());
+    }
+
+    let resolved = if is_windows_abs_prefix(&raw) || path.is_absolute() {
+        raw
+    } else {
+        let base = std::env::current_dir()
+            .map_err(|e| format!("instErr.MPS_WRITE_FAILED|cannot resolve cwd: {e}"))?;
+        base.join(path).to_string_lossy().to_string()
+    };
+
+    let stripped = if let Some(rest) = resolved.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = resolved.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        resolved
+    };
+
+    if cfg!(target_os = "windows") || is_windows_abs_prefix(&stripped) {
+        Ok(stripped.replace('/', r"\"))
+    } else {
+        Ok(stripped)
+    }
+}
+
+/// Format a duration in seconds as EC-Lab's `HH:MM:SS.ssss` string with carry propagation
+/// so values like `59.99999` format as `00:01:00.0000` (never `.10000`).
+pub fn format_mps_duration(seconds: f64) -> String {
+    let clamped = if seconds.is_finite() && seconds > 0.0 {
+        seconds
+    } else {
+        0.0
+    };
+    let total_tenths_ms = (clamped * 10_000.0).round() as u64;
+    let frac = total_tenths_ms % 10_000;
+    let total_secs = total_tenths_ms / 10_000;
+    let whole_secs = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let minutes = total_mins % 60;
+    let hours = total_mins / 60;
+    format!("{hours:02}:{minutes:02}:{whole_secs:02}.{frac:04}")
+}
+
+/// Sanitize arbitrary UTF-8 text into strictly printable ASCII (`0x20..=0x7E`) so 32-bit
+/// ANSI/Windows-1252 EC-Lab `.mps` parsing never fails on Unicode symbols or CJK text.
+pub fn sanitize_mps_ascii(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '–' | '—' | '−' => out.push('-'),
+            '→' => out.push_str("->"),
+            'µ' | 'μ' => out.push('u'),
+            '²' => out.push('2'),
+            '³' => out.push('3'),
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if (' '..='~').contains(&c) => out.push(c),
+            _ => out.push('_'),
+        }
+    }
+    let mut collapsed = String::with_capacity(out.len());
+    let mut prev_space = false;
+    for ch in out.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                collapsed.push(' ');
+            }
+            prev_space = true;
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    collapsed.trim().to_string()
+}
+
+/// Extract the EC-Lab OLE-COM integer status code from `(retval, out_args.last())`.
+/// Prioritizes an explicit `1` (success) regardless of whether Delphi/COM delivered
+/// `FunctionResult` in `out_args` or as `retval`, avoiding misreading `HResult(0)` as failure.
+pub fn extract_olecom_status_code(retval: Option<i32>, out_last: Option<i32>) -> i32 {
+    if retval == Some(1) || out_last == Some(1) {
+        return 1;
+    }
+    out_last.or(retval).unwrap_or(0)
+}
+
+/// Outcome of calling EC-Lab OLE-COM `StopChannel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopChannelOutcome {
+    Stopped,
+    AlreadyStopped,
+}
+
+/// Classify `StopChannel` return code using `MeasureStatus[0]` when `StopChannel` returns `0`.
+/// EC-Lab returns `0` when asked to stop a channel that is already stopped (`0=Stop`,
+/// `4=Stop_rec1`, `5=Stop_rec2`), which must NOT be treated as a fatal error.
+pub fn classify_stop_channel_outcome(
+    stop_rc: i32,
+    status_code_after: Option<i32>,
+) -> std::result::Result<StopChannelOutcome, i32> {
+    if stop_rc == 1 {
+        return Ok(StopChannelOutcome::Stopped);
+    }
+    if stop_rc == 0 && matches!(status_code_after, Some(0) | Some(4) | Some(5)) {
+        return Ok(StopChannelOutcome::AlreadyStopped);
+    }
+    Err(stop_rc)
+}
+
+fn pad_mps_col(s: &str) -> String {
+    if s.len() <= 18 {
+        format!("{s:<20}")
+    } else {
+        format!("{s}  ")
+    }
+}
+
+fn mps_kv(key: &str, val: &str) -> String {
+    format!("{}{}", pad_mps_col(key), pad_mps_col(val))
+}
+
+fn mps_multi_kv(key: &str, vals: &[String]) -> String {
+    let mut line = pad_mps_col(key);
+    for v in vals {
+        line.push_str(&pad_mps_col(v));
+    }
+    line
+}
+
+fn format_mps_freq(f_hz: f64) -> (String, &'static str) {
+    let f = if f_hz.is_finite() && f_hz > 0.0 {
+        f_hz
+    } else {
+        1.0
+    };
+    if f >= 1e6 {
+        (format!("{:.3}", f / 1e6), "MHz")
+    } else if f >= 1e3 {
+        (format!("{:.3}", f / 1e3), "kHz")
+    } else if f >= 1.0 {
+        (format!("{f:.3}"), "Hz")
+    } else {
+        (format!("{:.3}", f * 1e3), "mHz")
+    }
+}
+
+fn select_mps_ascii_i_range(i_abs_a: f64) -> &'static str {
+    let i = if i_abs_a.is_finite() { i_abs_a.abs() } else { 0.0 };
+    if i <= 1e-3 {
+        "1 mA"
+    } else if i <= 1e-2 {
+        "10 mA"
+    } else if i <= 0.1 {
+        "100 mA"
+    } else if i <= 1.0 {
+        "1 A"
+    } else {
+        "Auto"
+    }
+}
+
+fn sanitize_mps_device_model(device_model: Option<&str>) -> String {
+    let Some(raw) = device_model else {
+        return "SP-50e".to_string();
+    };
+    let trimmed = raw.trim();
+    let without_suffix = if let Some(idx) = trimmed.find(" (SN ") {
+        &trimmed[..idx]
+    } else if let Some(idx) = trimmed.find(" (EC-Lab") {
+        &trimmed[..idx]
+    } else {
+        trimmed
+    };
+    let clean = sanitize_mps_ascii(without_suffix);
+    if clean.is_empty() {
+        "SP-50e".to_string()
+    } else {
+        clean
+    }
+}
+
+/// Generate a standards-compliant BioLogic EC-Lab 11.61 `.mps` setting file using default
+/// device (`SP-50e`) and software version (`11.61`).
 pub fn generate_biologic_mps(
     sequence: &ExperimentSequence,
     channel_id: u32,
     output_path: &Path,
 ) -> std::result::Result<String, String> {
-    let mut lines = Vec::new();
+    generate_biologic_mps_for_device(sequence, channel_id, output_path, None, None)
+}
+
+/// Generate a standards-compliant BioLogic EC-Lab 11.61 `.mps` setting file from a HAL
+/// `ExperimentSequence`:
+/// - Strictly Windows `CRLF` (`\r\n`) line endings with trailing `CRLF`.
+/// - Strictly printable ASCII (zero UTF-8 BOM, Windows-1252 safe).
+/// - 20-character space-padded fixed-width parameter columns (matching EC-Lab's native parser).
+/// - Normalized Windows absolute `Filename :` (no `\\?\` prefix, `\` separators).
+/// - `Bandwidth 5` (compatible with SP-50e / SP-150 / SP-200 / VMP3 / SP-300 series).
+/// - Explicit `flush()` + `sync_all()` inside atomic write so `LoadSettings` sees complete bytes.
+pub fn generate_biologic_mps_for_device(
+    sequence: &ExperimentSequence,
+    channel_id: u32,
+    output_path: &Path,
+    device_model: Option<&str>,
+    software_version: Option<&str>,
+) -> std::result::Result<String, String> {
+    use std::io::Write;
+
+    if sequence.steps.is_empty() {
+        return Err("instErr.MPS_WRITE_FAILED|experiment sequence has 0 steps".to_string());
+    }
+
+    let normalized_path = normalize_windows_com_path(output_path)?;
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("instErr.MPS_WRITE_FAILED|cannot create dir: {e}"))?;
+        }
+    }
+
+    let ver = software_version
+        .map(sanitize_mps_ascii)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "11.61".to_string());
+    let device_label = sanitize_mps_device_model(device_model);
+    let seq_name = sanitize_mps_ascii(&sequence.name);
+    let comment_body = if seq_name.is_empty() {
+        format!("Generated by ElectroChem Studio (C{channel_id:02})")
+    } else {
+        format!("Generated by ElectroChem Studio ({seq_name}, C{channel_id:02})")
+    };
+
+    let mut lines: Vec<String> = Vec::with_capacity(64 + sequence.steps.len() * 32);
     lines.push("EC-LAB SETTING FILE".to_string());
     lines.push(String::new());
     lines.push(format!("Number of linked techniques : {}", sequence.steps.len()));
-    lines.push(format!("Filename : {}", output_path.display()));
-    lines.push(format!("Channel : C{channel_id:02}"));
-    lines.push(format!("Comments : Generated by ElectroChem Studio ({})", sequence.name));
-    lines.push(format!("Acquisition started on : {}", Utc::now().to_rfc3339()));
+    lines.push(String::new());
+    lines.push(format!("EC-LAB for windows v{ver} (software)"));
+    lines.push(format!("Internet server v{ver} (firmware)"));
+    lines.push(format!("Command interpretor v{ver} (firmware)"));
+    lines.push(String::new());
+    lines.push(format!("Filename : {normalized_path}"));
+    lines.push(String::new());
+    lines.push(format!("Device : {device_label}"));
+    lines.push("Electrode connection : standard".to_string());
+    lines.push("Potential control : Ewe".to_string());
+    lines.push("Ewe ctrl range : min = -10.00 V, max = 10.00 V".to_string());
+    lines.push("Safety Limits :".to_string());
+    lines.push("\tDo not start on E overload".to_string());
+    lines.push("Electrode material : ".to_string());
+    lines.push("Initial state : ".to_string());
+    lines.push("Electrolyte : ".to_string());
+    lines.push(format!("Comments : {comment_body}"));
+    lines.push("Electrode surface area : 0.001 cm2".to_string());
+    lines.push("Characteristic mass : 0.001 g".to_string());
+    lines.push("Equivalent Weight : 0.000 g/eq.".to_string());
+    lines.push("Density : 0.000 g/cm3".to_string());
+    lines.push("Volume (V) : 0.001 cm3".to_string());
+    lines.push("Cycle Definition : Charge/Discharge alternance".to_string());
+    lines.push("Turn to OCV between techniques".to_string());
     lines.push(String::new());
 
     for (idx, step) in sequence.steps.iter().enumerate() {
@@ -620,8 +890,13 @@ pub fn generate_biologic_mps(
                 sample_interval_s,
             } => {
                 lines.push("Open Circuit Voltage".to_string());
-                lines.push(format!("tR (s)\t{duration_s:.4}"));
-                lines.push(format!("dtR (s)\t{sample_interval_s:.4}"));
+                lines.push(mps_kv("tR (h:m:s)", &format_mps_duration(duration_s.max(0.1))));
+                lines.push(mps_kv("dER/dt (mV/h)", "0.0"));
+                lines.push(mps_kv("record", "Ewe"));
+                lines.push(mps_kv("dER (mV)", "0.00"));
+                lines.push(mps_kv("dtR (s)", &format!("{:.4}", sample_interval_s.max(0.01))));
+                lines.push(mps_kv("E range min (V)", "-10.000"));
+                lines.push(mps_kv("E range max (V)", "10.000"));
             }
             ExperimentStep::Cv {
                 e_start_v,
@@ -631,25 +906,60 @@ pub fn generate_biologic_mps(
                 scan_rate_v_s,
                 cycles,
             } => {
+                let sr_mv_s = (scan_rate_v_s.abs() * 1e3).max(0.001);
                 lines.push("Cyclic Voltammetry".to_string());
-                lines.push(format!("Ei (V)\t{e_start_v:.6}"));
-                lines.push(format!("E1 (V)\t{e_vertex1_v:.6}"));
-                lines.push(format!("E2 (V)\t{e_vertex2_v:.6}"));
-                lines.push(format!("Ef (V)\t{e_end_v:.6}"));
-                lines.push(format!("dE/dt\t{:.6}", scan_rate_v_s * 1e3));
-                lines.push("dE/dt unit\tmV/s".to_string());
-                lines.push(format!("nc cycles\t{cycles}"));
+                lines.push(mps_kv("Ei (V)", &format!("{e_start_v:.3}")));
+                lines.push(mps_kv("vs.", "Ref"));
+                lines.push(mps_kv("dE/dt", &format!("{sr_mv_s:.3}")));
+                lines.push(mps_kv("dE/dt unit", "mV/s"));
+                lines.push(mps_kv("E1 (V)", &format!("{e_vertex1_v:.3}")));
+                lines.push(mps_kv("vs.", "Ref"));
+                lines.push(mps_kv("Step percent", "50"));
+                lines.push(mps_kv("N", "10"));
+                lines.push(mps_kv("E range min (V)", "-10.000"));
+                lines.push(mps_kv("E range max (V)", "10.000"));
+                lines.push(mps_kv("I Range", "Auto"));
+                lines.push(mps_kv("I Range min", "Unset"));
+                lines.push(mps_kv("I Range max", "Unset"));
+                lines.push(mps_kv("I Range init", "Unset"));
+                lines.push(mps_kv("Bandwidth", "5"));
+                lines.push(mps_kv("E2 (V)", &format!("{e_vertex2_v:.3}")));
+                lines.push(mps_kv("vs.", "Ref"));
+                lines.push(mps_kv("nc cycles", &cycles.max(1).to_string()));
+                lines.push(mps_kv("Reverse Scan", "1"));
+                lines.push(mps_kv("Ef (V)", &format!("{e_end_v:.3}")));
+                lines.push(mps_kv("vs.", "Ref"));
             }
             ExperimentStep::Lsv {
                 e_start_v,
                 e_end_v,
                 scan_rate_v_s,
             } => {
+                let sr_mv_s = (scan_rate_v_s.abs() * 1e3).max(0.001);
                 lines.push("Linear Sweep Voltammetry".to_string());
-                lines.push(format!("Ei (V)\t{e_start_v:.6}"));
-                lines.push(format!("EL (V)\t{e_end_v:.6}"));
-                lines.push(format!("dE/dt\t{:.6}", scan_rate_v_s * 1e3));
-                lines.push("dE/dt unit\tmV/s".to_string());
+                lines.push(mps_kv("tR (h:m:s)", "00:00:00.0000"));
+                lines.push(mps_kv("dER/dt (mV/h)", "0.0"));
+                lines.push(mps_kv("dER (mV)", "0"));
+                lines.push(mps_kv("dtR (s)", "0.0000"));
+                lines.push(mps_kv("dE/dt", &format!("{sr_mv_s:.3}")));
+                lines.push(mps_kv("dE/dt unit", "mV/s"));
+                lines.push(mps_kv("Ei (V)", &format!("{e_start_v:.3}")));
+                lines.push(mps_kv("vs.", "Ref"));
+                lines.push(mps_kv("EL (V)", &format!("{e_end_v:.3}")));
+                lines.push(mps_kv("vs.", "Ref"));
+                lines.push(mps_kv("record", "<I>"));
+                lines.push(mps_kv("dI", "0.000"));
+                lines.push(mps_kv("unit dI", "mA"));
+                lines.push(mps_kv("tI (s)", "0.0000"));
+                lines.push(mps_kv("step percent", "50"));
+                lines.push(mps_kv("N", "10"));
+                lines.push(mps_kv("E range min (V)", "-10.000"));
+                lines.push(mps_kv("E range max (V)", "10.000"));
+                lines.push(mps_kv("I Range", "Auto"));
+                lines.push(mps_kv("I Range min", "Unset"));
+                lines.push(mps_kv("I Range max", "Unset"));
+                lines.push(mps_kv("I Range init", "Unset"));
+                lines.push(mps_kv("Bandwidth", "5"));
             }
             ExperimentStep::Gcd {
                 current_a,
@@ -658,13 +968,106 @@ pub fn generate_biologic_mps(
                 cycles,
                 rest_s,
             } => {
+                let i_abs_a = current_a.abs().max(1e-6);
+                let i_ma = i_abs_a * 1e3;
+                let i_range = select_mps_ascii_i_range(i_abs_a);
+                let rest_str = format_mps_duration(rest_s.max(0.0));
+                let nc_repeat = cycles.saturating_sub(1).to_string();
+                let z = "0".to_string();
+                let one = "1".to_string();
+                let two_pass = ["pass".to_string(), "pass".to_string()];
+                let two_zero_t = ["00:00:00.0000".to_string(), "00:00:00.0000".to_string()];
+                let two_zero_f = ["0.000".to_string(), "0.000".to_string()];
+                let two_ma = ["mA".to_string(), "mA".to_string()];
+                let two_range = [i_range.to_string(), i_range.to_string()];
+                let two_bw = ["5".to_string(), "5".to_string()];
+
                 lines.push("Galvanostatic Cycling with Potential Limitation".to_string());
-                lines.push(format!("Is\t{:.6}", current_a * 1e3));
-                lines.push("unit Is\tmA".to_string());
-                lines.push(format!("EM (V)\t{e_max_v:.6}"));
-                lines.push(format!("EL (V)\t{e_min_v:.6}"));
-                lines.push(format!("nc cycles\t{cycles}"));
-                lines.push(format!("tR (s)\t{rest_s:.3}"));
+                lines.push(mps_multi_kv("Ns", &[z.clone(), one.clone()]));
+                lines.push(mps_multi_kv("Set I/C", &["I".to_string(), "I".to_string()]));
+                lines.push(mps_multi_kv(
+                    "Is",
+                    &[format!("{i_ma:.3}"), format!("-{i_ma:.3}")],
+                ));
+                lines.push(mps_multi_kv("unit Is", &two_ma));
+                lines.push(mps_multi_kv(
+                    "vs.",
+                    &["<None>".to_string(), "<None>".to_string()],
+                ));
+                lines.push(mps_multi_kv("N", &["1.00".to_string(), "1.00".to_string()]));
+                lines.push(mps_multi_kv(
+                    "I sign",
+                    &["> 0".to_string(), "< 0".to_string()],
+                ));
+                lines.push(mps_multi_kv(
+                    "t1 (h:m:s)",
+                    &["24:00:00.0000".to_string(), "24:00:00.0000".to_string()],
+                ));
+                lines.push(mps_multi_kv("I Range", &two_range));
+                lines.push(mps_multi_kv("Bandwidth", &two_bw));
+                lines.push(mps_multi_kv(
+                    "dE1 (mV)",
+                    &["0.00".to_string(), "0.00".to_string()],
+                ));
+                lines.push(mps_multi_kv(
+                    "dt1 (s)",
+                    &["1.0000".to_string(), "1.0000".to_string()],
+                ));
+                lines.push(mps_multi_kv(
+                    "EM (V)",
+                    &[format!("{e_max_v:.3}"), format!("{e_min_v:.3}")],
+                ));
+                lines.push(mps_multi_kv("tM (h:m:s)", &two_zero_t));
+                lines.push(mps_multi_kv("Im", &two_zero_f));
+                lines.push(mps_multi_kv("unit Im", &two_ma));
+                lines.push(mps_multi_kv("dI/dt", &two_zero_f));
+                lines.push(mps_multi_kv(
+                    "dunit dI/dt",
+                    &["mA/s".to_string(), "mA/s".to_string()],
+                ));
+                lines.push(mps_multi_kv(
+                    "E range min (V)",
+                    &["-10.000".to_string(), "-10.000".to_string()],
+                ));
+                lines.push(mps_multi_kv(
+                    "E range max (V)",
+                    &["10.000".to_string(), "10.000".to_string()],
+                ));
+                lines.push(mps_multi_kv("dq", &two_zero_f));
+                lines.push(mps_multi_kv(
+                    "unit dq",
+                    &["A.h".to_string(), "A.h".to_string()],
+                ));
+                lines.push(mps_multi_kv(
+                    "dtq (s)",
+                    &["0.0000".to_string(), "0.0000".to_string()],
+                ));
+                lines.push(mps_multi_kv("dQM", &two_zero_f));
+                lines.push(mps_multi_kv(
+                    "unit dQM",
+                    &["mA.h".to_string(), "mA.h".to_string()],
+                ));
+                lines.push(mps_multi_kv("dxM", &two_zero_f));
+                lines.push(mps_multi_kv("delta SoC (%)", &two_pass));
+                lines.push(mps_multi_kv(
+                    "tR (h:m:s)",
+                    &[rest_str.clone(), rest_str],
+                ));
+                lines.push(mps_multi_kv(
+                    "dER/dt (mV/h)",
+                    &["0.0".to_string(), "0.0".to_string()],
+                ));
+                lines.push(mps_multi_kv(
+                    "dER (mV)",
+                    &["0.00".to_string(), "0.00".to_string()],
+                ));
+                lines.push(mps_multi_kv(
+                    "dtR (s)",
+                    &["1.0000".to_string(), "1.0000".to_string()],
+                ));
+                lines.push(mps_multi_kv("EL (V)", &two_pass));
+                lines.push(mps_multi_kv("goto Ns'", &[z.clone(), z.clone()]));
+                lines.push(mps_multi_kv("nc cycles", &[z, nc_repeat]));
             }
             ExperimentStep::Peis {
                 dc_potential_v,
@@ -673,14 +1076,41 @@ pub fn generate_biologic_mps(
                 f_end_hz,
                 points_per_decade,
             } => {
+                let (fi_val, fi_unit) = format_mps_freq(f_start_hz);
+                let (ff_val, ff_unit) = format_mps_freq(f_end_hz);
+                let vs_ref = if dc_potential_v.abs() < 1e-9 {
+                    "Eoc"
+                } else {
+                    "Ref"
+                };
                 lines.push("Potentio Electrochemical Impedance Spectroscopy".to_string());
-                lines.push(format!("E (V)\t{dc_potential_v:.6}"));
-                lines.push(format!("fi\t{f_start_hz:.6}"));
-                lines.push("unit fi\tHz".to_string());
-                lines.push(format!("ff\t{f_end_hz:.6}"));
-                lines.push("unit ff\tHz".to_string());
-                lines.push(format!("Nd\t{points_per_decade}"));
-                lines.push(format!("Va (mV)\t{amplitude_mv:.4}"));
+                lines.push(mps_kv("Mode", "Single sine"));
+                lines.push(mps_kv("E (V)", &format!("{dc_potential_v:.4}")));
+                lines.push(mps_kv("vs.", vs_ref));
+                lines.push(mps_kv("tE (h:m:s)", "00:00:00.0000"));
+                lines.push(mps_kv("record", "0"));
+                lines.push(mps_kv("dI", "0.000"));
+                lines.push(mps_kv("unit dI", "mA"));
+                lines.push(mps_kv("dt (s)", "0.000"));
+                lines.push(mps_kv("fi", &fi_val));
+                lines.push(mps_kv("unit fi", fi_unit));
+                lines.push(mps_kv("ff", &ff_val));
+                lines.push(mps_kv("unit ff", ff_unit));
+                lines.push(mps_kv("Nd", &points_per_decade.max(1).to_string()));
+                lines.push(mps_kv("Points", "per decade"));
+                lines.push(mps_kv("spacing", "Logarithmic"));
+                lines.push(mps_kv("Va (mV)", &format!("{amplitude_mv:.1}")));
+                lines.push(mps_kv("pw", "0.10"));
+                lines.push(mps_kv("Na", "2"));
+                lines.push(mps_kv("corr", "0"));
+                lines.push(mps_kv("E range min (V)", "-10.000"));
+                lines.push(mps_kv("E range max (V)", "10.000"));
+                lines.push(mps_kv("I Range", "Auto"));
+                lines.push(mps_kv("Bandwidth", "5"));
+                lines.push(mps_kv("nc cycles", "0"));
+                lines.push(mps_kv("goto Ns'", "0"));
+                lines.push(mps_kv("nr cycles", "0"));
+                lines.push(mps_kv("inc. cycle", "0"));
             }
             ExperimentStep::Geis {
                 dc_current_a,
@@ -689,27 +1119,56 @@ pub fn generate_biologic_mps(
                 f_end_hz,
                 points_per_decade,
             } => {
+                let (fi_val, fi_unit) = format_mps_freq(f_start_hz);
+                let (ff_val, ff_unit) = format_mps_freq(f_end_hz);
+                let i_range = select_mps_ascii_i_range(dc_current_a.abs().max(amplitude_a.abs()));
                 lines.push("Galvano Electrochemical Impedance Spectroscopy".to_string());
-                lines.push(format!("Is\t{:.6}", dc_current_a * 1e3));
-                lines.push("unit Is\tmA".to_string());
-                lines.push(format!("Ia (mA)\t{:.6}", amplitude_a * 1e3));
-                lines.push(format!("fi\t{f_start_hz:.6}"));
-                lines.push("unit fi\tHz".to_string());
-                lines.push(format!("ff\t{f_end_hz:.6}"));
-                lines.push("unit ff\tHz".to_string());
-                lines.push(format!("Nd\t{points_per_decade}"));
+                lines.push(mps_kv("Mode", "Single sine"));
+                lines.push(mps_kv("Is", &format!("{:.3}", dc_current_a * 1e3)));
+                lines.push(mps_kv("unit Is", "mA"));
+                lines.push(mps_kv("vs.", "<None>"));
+                lines.push(mps_kv("tIs (h:m:s)", "00:00:00.0000"));
+                lines.push(mps_kv("record", "0"));
+                lines.push(mps_kv("dE (mV)", "0.000"));
+                lines.push(mps_kv("dt (s)", "0.000"));
+                lines.push(mps_kv("fi", &fi_val));
+                lines.push(mps_kv("unit fi", fi_unit));
+                lines.push(mps_kv("ff", &ff_val));
+                lines.push(mps_kv("unit ff", ff_unit));
+                lines.push(mps_kv("Nd", &points_per_decade.max(1).to_string()));
+                lines.push(mps_kv("Points", "per decade"));
+                lines.push(mps_kv("spacing", "Logarithmic"));
+                lines.push(mps_kv("Ia/Va", "Ia"));
+                lines.push(mps_kv("Ia", &format!("{:.3}", amplitude_a.abs() * 1e3)));
+                lines.push(mps_kv("unit  Ia", "mA"));
+                lines.push(mps_kv("va pourcent", "0.10"));
+                lines.push(mps_kv("pw", "0.10"));
+                lines.push(mps_kv("Na", "2"));
+                lines.push(mps_kv("corr", "0"));
+                lines.push(mps_kv("E range min (V)", "-10.000"));
+                lines.push(mps_kv("E range max (V)", "10.000"));
+                lines.push(mps_kv("I Range", i_range));
+                lines.push(mps_kv("Bandwidth", "5"));
+                lines.push(mps_kv("nc cycles", "0"));
+                lines.push(mps_kv("goto Ns'", "0"));
+                lines.push(mps_kv("nr cycles", "0"));
+                lines.push(mps_kv("inc. cycle", "0"));
             }
         }
         lines.push(String::new());
     }
 
-    let body = lines.join("\r\n");
+    let mut body = lines.join("\r\n");
+    body.push_str("\r\n");
     atomic_write(output_path, |tmp| {
-        fs::write(tmp, body.as_bytes())?;
+        let mut f = fs::File::create(tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
         Ok(())
     })
     .map_err(|e| format!("instErr.MPS_WRITE_FAILED|{e}"))?;
-    Ok(output_path.to_string_lossy().to_string())
+    Ok(normalized_path)
 }
 
 /// Discovered EC-Lab channel payload returned by real `EClabCOM.EClabExe` queries.
@@ -1545,6 +2004,33 @@ mod olecom_native {
             })
         }
 
+        pub fn method_in_param_count(&self, name: &str) -> Option<usize> {
+            self.funcs
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(name))
+                .map(|m| m.params.iter().filter(|p| !p.is_out && !p.is_retval).count())
+        }
+
+        pub fn describe_method_signature(&self, name: &str) -> String {
+            let Some(meta) = self.funcs.iter().find(|f| f.name.eq_ignore_ascii_case(name)) else {
+                return format!("{name}(<not found>)");
+            };
+            let parts: Vec<String> = meta
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let role = match (p.is_out, p.is_retval) {
+                        (_, true) => "retval",
+                        (true, false) => "out",
+                        (false, false) => "in",
+                    };
+                    format!("p{i}:{role}(vt={})", p.pointed_vt.0)
+                })
+                .collect();
+            format!("{}({})", meta.name, parts.join(", "))
+        }
+
         pub fn invoke_method(
             &self,
             name: &str,
@@ -1995,8 +2481,32 @@ pub fn dispatch_biologic_olecom_action(
     eclab_exe_path: Option<&str>,
 ) -> std::result::Result<(), String> {
     let action_owned = action.to_string();
-    let mps_owned = mps_path.map(|p| p.to_string_lossy().to_string());
-    let out_mpr_owned = output_mpr_path.map(|p| p.to_string_lossy().to_string());
+    let (mps_owned, mps_size_bytes) = match mps_path {
+        Some(p) => {
+            let norm = normalize_windows_com_path(p)?;
+            let sz = fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            if action_owned == "start" && (!p.is_file() || sz == 0) {
+                return Err(format!(
+                    "instErr.MPS_WRITE_FAILED|settings file missing or empty: {norm}"
+                ));
+            }
+            (Some(norm), Some(sz))
+        }
+        None => (None, None),
+    };
+    let out_mpr_owned = match output_mpr_path {
+        Some(p) => {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("instErr.OLECOM_UNAVAILABLE|cannot create output dir: {e}")
+                    })?;
+                }
+            }
+            Some(normalize_windows_com_path(p)?)
+        }
+        None => None,
+    };
     let exe_owned = eclab_exe_path.map(String::from);
     let t0 = Instant::now();
 
@@ -2004,42 +2514,118 @@ pub fn dispatch_biologic_olecom_action(
         let sess = olecom_native::OleComSession::connect(exe_owned.as_deref())?;
         let _ = sess.invoke_method("EnableMessagesWindows", &[olecom_native::ComInArg::Int(0)]);
 
+        let dev_arg = olecom_native::ComInArg::Int(device_index as i32);
+        let ch_arg = olecom_native::ComInArg::Int(hardware_channel_index as i32);
+
+        // Pre-dispatch DEBUG telemetry: versions, channel list, channel infos, ITypeInfo signatures, paths.
+        let sw_ver_summary = sess
+            .invoke_method("GetSoftwareVersion", &[])
+            .ok()
+            .map(|r| format!("retval={:?}, out={:?}", r.retval, r.out_args));
+        let ch_list_args = if sess.method_in_param_count("GetDeviceChannelList") == Some(1) {
+            vec![dev_arg.clone()]
+        } else {
+            Vec::new()
+        };
+        let ch_list_summary = sess
+            .invoke_method("GetDeviceChannelList", &ch_list_args)
+            .ok()
+            .map(|r| format!("retval={:?}, out={:?}", r.retval, r.out_args));
+        let ch_infos_summary = sess
+            .invoke_method("GetChannelInfos", &[dev_arg.clone(), ch_arg.clone()])
+            .ok()
+            .map(|r| format!("retval={:?}, out={:?}", r.retval, r.out_args));
+        let sig_select_dev = sess.describe_method_signature("SelectDevice");
+        let sig_select_ch = sess.describe_method_signature("SelectChannel");
+        let sig_load = sess.describe_method_signature("LoadSettings");
+        let sig_run = sess.describe_method_signature("RunChannel");
+        let sig_stop = sess.describe_method_signature("StopChannel");
+
+        let _ = crate::logger::log_debug(
+            crate::logger::LogCategory::Instrument,
+            None,
+            format!(
+                "OLE-COM pre-dispatch '{action_owned}' (dev={device_index}, ch={hardware_channel_index}, mps_bytes={mps_size_bytes:?})"
+            ),
+            Some(format!(
+                "mps={mps_owned:?}\nout_mpr={out_mpr_owned:?}\nGetSoftwareVersion={sw_ver_summary:?}\nGetDeviceChannelList={ch_list_summary:?}\nGetChannelInfos={ch_infos_summary:?}\nsigs=[{sig_select_dev}; {sig_select_ch}; {sig_load}; {sig_run}; {sig_stop}]"
+            )),
+        );
+
+        let query_status_code = || -> Option<i32> {
+            let ms_res = sess
+                .invoke_method("MeasureStatus", &[dev_arg.clone(), ch_arg.clone()])
+                .ok()?;
+            let arr = ms_res.out_args.first().and_then(|v| v.as_f64_vec())?;
+            if arr.len() >= 32 {
+                Some(arr[0] as i32)
+            } else {
+                None
+            }
+        };
+
         let invoke_checked = |method: &str,
                               args: &[olecom_native::ComInArg]|
          -> std::result::Result<(), String> {
             let mut last_code = 0i32;
+            let mut last_raw = String::new();
             for attempt in 0..2 {
                 let r = sess.invoke_method(method, args)?;
-                let rc = r
-                    .retval
-                    .as_ref()
-                    .and_then(|v| v.as_i32())
-                    .or_else(|| r.out_args.last().and_then(|v| v.as_i32()))
-                    .unwrap_or(0);
+                let rc = extract_olecom_status_code(
+                    r.retval.as_ref().and_then(|v| v.as_i32()),
+                    r.out_args.last().and_then(|v| v.as_i32()),
+                );
+                last_raw = format!("retval={:?}, out_args={:?}", r.retval, r.out_args);
+                let _ = crate::logger::log_debug(
+                    crate::logger::LogCategory::Instrument,
+                    None,
+                    format!(
+                        "OLE-COM '{method}' attempt {} -> rc={rc} (dev={device_index}, ch={hardware_channel_index})",
+                        attempt + 1
+                    ),
+                    Some(last_raw.clone()),
+                );
                 if rc == 1 {
                     return Ok(());
                 }
                 last_code = rc;
                 if attempt == 0 {
-                    thread::sleep(Duration::from_millis(200));
+                    thread::sleep(Duration::from_millis(250));
                 }
             }
+            let sig = sess.describe_method_signature(method);
             let methods_str = sess.available_methods.join(", ");
-            crate::logger::log_error(
+            let _ = crate::logger::log_error(
                 crate::logger::LogCategory::Instrument,
                 None,
                 format!(
                     "BioLogic OLE-COM '{method}' returned code {last_code} (dev={device_index}, ch={hardware_channel_index})"
                 ),
-                Some(format!("ITypeInfo methods=[{methods_str}]")),
+                Some(format!(
+                    "sig={sig}; {last_raw}; mps={mps_owned:?}; out_mpr={out_mpr_owned:?}; ITypeInfo methods=[{methods_str}]"
+                )),
             );
             Err(format!(
                 "instErr.OLECOM_UNAVAILABLE|{method} returned code {last_code} (dev={device_index}, ch={hardware_channel_index})"
             ))
         };
 
-        let dev_arg = olecom_native::ComInArg::Int(device_index as i32);
-        let ch_arg = olecom_native::ComInArg::Int(hardware_channel_index as i32);
+        let select_device_best_effort = || {
+            if sess.method_in_param_count("SelectDevice").is_some() {
+                if let Ok(sd) = sess.invoke_method("SelectDevice", std::slice::from_ref(&dev_arg)) {
+                    let sd_rc = extract_olecom_status_code(
+                        sd.retval.as_ref().and_then(|v| v.as_i32()),
+                        sd.out_args.last().and_then(|v| v.as_i32()),
+                    );
+                    let _ = crate::logger::log_debug(
+                        crate::logger::LogCategory::Instrument,
+                        None,
+                        format!("OLE-COM SelectDevice(dev={device_index}) -> rc={sd_rc}"),
+                        Some(format!("retval={:?}, out={:?}", sd.retval, sd.out_args)),
+                    );
+                }
+            }
+        };
 
         match action_owned.as_str() {
             "start" => {
@@ -2049,7 +2635,10 @@ pub fn dispatch_biologic_olecom_action(
                         "instErr.OLECOM_UNAVAILABLE|missing mpsPath or outputMprPath".to_string(),
                     );
                 };
+                select_device_best_effort();
                 invoke_checked("SelectChannel", &[dev_arg.clone(), ch_arg.clone()])?;
+                // Allow EC-Lab GUI to finish switching active channel before LoadSettings.
+                thread::sleep(Duration::from_millis(400));
                 invoke_checked(
                     "LoadSettings",
                     &[
@@ -2058,7 +2647,9 @@ pub fn dispatch_biologic_olecom_action(
                         olecom_native::ComInArg::Str(mps.to_string()),
                     ],
                 )?;
+                thread::sleep(Duration::from_millis(200));
                 invoke_checked("SelectChannel", &[dev_arg.clone(), ch_arg.clone()])?;
+                thread::sleep(Duration::from_millis(200));
                 invoke_checked(
                     "RunChannel",
                     &[
@@ -2069,7 +2660,60 @@ pub fn dispatch_biologic_olecom_action(
                 )?;
                 Ok(())
             }
-            "stop" => invoke_checked("StopChannel", &[dev_arg, ch_arg]),
+            "stop" => {
+                select_device_best_effort();
+                let _ = sess.invoke_method("SelectChannel", &[dev_arg.clone(), ch_arg.clone()]);
+                let mut last_code = 0i32;
+                let mut last_status = None;
+                let mut last_raw = String::new();
+                for attempt in 0..2 {
+                    let r = sess.invoke_method("StopChannel", &[dev_arg.clone(), ch_arg.clone()])?;
+                    let rc = extract_olecom_status_code(
+                        r.retval.as_ref().and_then(|v| v.as_i32()),
+                        r.out_args.last().and_then(|v| v.as_i32()),
+                    );
+                    last_raw = format!("retval={:?}, out_args={:?}", r.retval, r.out_args);
+                    if rc == 1 {
+                        return Ok(());
+                    }
+                    let st_after = query_status_code();
+                    last_code = rc;
+                    last_status = st_after;
+                    match classify_stop_channel_outcome(rc, st_after) {
+                        Ok(StopChannelOutcome::Stopped) => return Ok(()),
+                        Ok(StopChannelOutcome::AlreadyStopped) => {
+                            let _ = crate::logger::log_info(
+                                crate::logger::LogCategory::Instrument,
+                                None,
+                                format!(
+                                    "BioLogic OLE-COM 'StopChannel' returned {rc} but channel is already stopped (status={st_after:?}, dev={device_index}, ch={hardware_channel_index})"
+                                ),
+                                Some(last_raw),
+                            );
+                            return Ok(());
+                        }
+                        Err(_) if attempt == 0 => {
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let sig = sess.describe_method_signature("StopChannel");
+                let methods_str = sess.available_methods.join(", ");
+                let _ = crate::logger::log_error(
+                    crate::logger::LogCategory::Instrument,
+                    None,
+                    format!(
+                        "BioLogic OLE-COM 'StopChannel' returned code {last_code} (status={last_status:?}, dev={device_index}, ch={hardware_channel_index})"
+                    ),
+                    Some(format!(
+                        "sig={sig}; {last_raw}; ITypeInfo methods=[{methods_str}]"
+                    )),
+                );
+                Err(format!(
+                    "instErr.OLECOM_UNAVAILABLE|StopChannel returned code {last_code} (dev={device_index}, ch={hardware_channel_index})"
+                ))
+            }
             other => Err(format!(
                 "instErr.OLECOM_UNAVAILABLE|unsupported action: {other}"
             )),
@@ -2078,22 +2722,26 @@ pub fn dispatch_biologic_olecom_action(
 
     let elapsed = t0.elapsed().as_secs_f64() * 1e3;
     match &res {
-        Ok(()) => crate::logger::log_info(
-            crate::logger::LogCategory::Instrument,
-            Some(elapsed),
-            format!(
-                "BioLogic OLE-COM '{action}' dispatched via native COM (dev={device_index}, ch={hardware_channel_index})"
-            ),
-            None,
-        ),
-        Err(e) => crate::logger::log_error(
-            crate::logger::LogCategory::Instrument,
-            Some(elapsed),
-            format!(
-                "BioLogic OLE-COM '{action}' failed (dev={device_index}, ch={hardware_channel_index}): {e}"
-            ),
-            None,
-        ),
+        Ok(()) => {
+            let _ = crate::logger::log_info(
+                crate::logger::LogCategory::Instrument,
+                Some(elapsed),
+                format!(
+                    "BioLogic OLE-COM '{action}' dispatched via native COM (dev={device_index}, ch={hardware_channel_index})"
+                ),
+                None,
+            );
+        }
+        Err(e) => {
+            let _ = crate::logger::log_error(
+                crate::logger::LogCategory::Instrument,
+                Some(elapsed),
+                format!(
+                    "BioLogic OLE-COM '{action}' failed (dev={device_index}, ch={hardware_channel_index}): {e}"
+                ),
+                None,
+            );
+        }
     };
     res
 }
