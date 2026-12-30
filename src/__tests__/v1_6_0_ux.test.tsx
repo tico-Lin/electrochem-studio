@@ -106,10 +106,12 @@ describe("v1.6.0 GitHub Auto-Updater UI", () => {
             onToggleLeft={vi.fn()}
             onToggleRight={vi.fn()}
             hasActiveDataset={false}
+            initialSystemMenuOpen={true}
           />
         </I18nProvider>
       </ThemeProvider>
     );
+    expect(ribbonHtml).toContain("ribbon-system-update-dot");
     expect(ribbonHtml).toContain("ribbon-updater-btn");
     expect(ribbonHtml).toContain("v1.6.0");
 

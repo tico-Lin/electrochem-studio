@@ -133,6 +133,7 @@ interface PlotDeckProps {
   onApplyChainRs?: (chainId: string, targetDatasetId: string | null, rsOhm: number) => void;
   onSelectChainDataset?: (datasetId: string) => void;
   gcdNormBasis?: GcdNormBasis;
+  onChangeGcdNormBasis?: (basis: GcdNormBasis) => void;
   activeCycleValue?: number | "all";
   onChangeActiveCycle?: (cyc: number | "all") => void;
   datasetNamesById?: Record<string, string>;
@@ -184,6 +185,7 @@ export const PlotDeck: React.FC<PlotDeckProps> = React.memo(({
   onApplyChainRs,
   onSelectChainDataset,
   gcdNormBasis = "mass",
+  onChangeGcdNormBasis,
   activeCycleValue = "all",
   onChangeActiveCycle,
   datasetNamesById = {},
@@ -503,46 +505,96 @@ export const PlotDeck: React.FC<PlotDeckProps> = React.memo(({
         </div>
       )}
 
-      {/* Multi-View Plot Deck Sub-Tab Strip */}
+      {/* Single Quiet Toolbar Row: Sub-View Tabs + Key Unit Toggle (g/cm²) + Export Image */}
       <div
         role="tablist"
-        className="ec-panel-elevated border-b px-2 py-1 flex items-center gap-1 overflow-x-auto shrink-0"
-        style={{ borderColor: "var(--ec-border)" }}
+        data-testid="plot-deck-toolbar"
+        className="ec-panel border-b px-3 py-1.5 flex items-center gap-2 overflow-x-auto shrink-0"
+        style={{ borderColor: "var(--ec-border-subtle)" }}
       >
-        {subTabs.map((st) => {
-          const active = st.id === resolvedTab;
-          return (
-            <button
-              key={st.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              onClick={() => onChangeSubTab(st.id)}
-              className={`ec-btn !px-2.5 !py-1 !text-[11px] shrink-0 ${
-                active ? "ec-btn-primary" : ""
-              }`}
-            >
-              <span>{t(st.labelKey)}</span>
-              {st.hasData && st.id !== "raw" && st.id !== "nyquist" && st.id !== "bode" && (
-                <span
-                  className="inline-block w-1.5 h-1.5 rounded-full"
-                  style={{
-                    backgroundColor: active ? "var(--ec-accent-fg)" : "#10B981",
-                  }}
-                />
-              )}
-            </button>
-          );
-        })}
+        <div className="ec-segmented shrink-0">
+          {subTabs.map((st) => {
+            const active = st.id === resolvedTab;
+            return (
+              <button
+                key={st.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onChangeSubTab(st.id)}
+                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium cursor-pointer shrink-0 transition-colors"
+                style={
+                  active
+                    ? {
+                        backgroundColor: "var(--ec-surface-elevated)",
+                        color: "var(--ec-text)",
+                      }
+                    : { color: "var(--ec-text-muted)" }
+                }
+              >
+                <span>{t(st.labelKey)}</span>
+                {st.hasData && st.id !== "raw" && st.id !== "nyquist" && st.id !== "bode" && (
+                  <span
+                    className="inline-block w-1.5 h-1.5 rounded-full"
+                    style={{
+                      backgroundColor: active ? "var(--ec-running)" : "var(--ec-text-muted)",
+                      opacity: active ? 1 : 0.65,
+                    }}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
 
         <div className="ml-auto shrink-0 flex items-center gap-1.5">
+          {analysisTab === "gcd" && onChangeGcdNormBasis && (
+            <div
+              data-testid="deck-gcd-unit-toggle"
+              className="ec-segmented shrink-0"
+            >
+              <button
+                type="button"
+                aria-pressed={gcdNormBasis === "mass"}
+                onClick={() => onChangeGcdNormBasis("mass")}
+                className="px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer"
+                style={
+                  gcdNormBasis === "mass"
+                    ? {
+                        backgroundColor: "var(--ec-surface-elevated)",
+                        color: "var(--ec-text)",
+                      }
+                    : { color: "var(--ec-text-muted)" }
+                }
+              >
+                g
+              </button>
+              <button
+                type="button"
+                aria-pressed={gcdNormBasis === "area"}
+                onClick={() => onChangeGcdNormBasis("area")}
+                className="px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer"
+                style={
+                  gcdNormBasis === "area"
+                    ? {
+                        backgroundColor: "var(--ec-surface-elevated)",
+                        color: "var(--ec-text)",
+                      }
+                    : { color: "var(--ec-text-muted)" }
+                }
+              >
+                cm²
+              </button>
+            </div>
+          )}
+
           {onExportWysiwyg && resolvedTab !== "table" && (
             <div className="relative flex items-center gap-1">
               <button
                 type="button"
                 data-testid="deck-wysiwyg-trigger"
                 onClick={() => setExportMenuOpen((v) => !v)}
-                className="ec-btn !px-2 !py-1 !text-[11px]"
+                className="ec-btn ec-btn-ghost !px-2 !py-1 !text-[11px]"
                 title={t("export.wysiwygTitle")}
               >
                 <Camera size={12} />
@@ -551,26 +603,27 @@ export const PlotDeck: React.FC<PlotDeckProps> = React.memo(({
               {exportMenuOpen && (
                 <div
                   data-testid="deck-wysiwyg-menu"
-                  className="flex items-center gap-1"
+                  className="ec-panel rounded-lg border shadow-lg px-1 py-0.5 flex items-center gap-1"
+                  style={{ borderColor: "var(--ec-border)" }}
                 >
                   <button
                     type="button"
                     onClick={() => triggerWysiwyg("svg")}
-                    className="ec-btn !px-2 !py-0.5 !text-[10px]"
+                    className="ec-btn ec-btn-ghost !px-2 !py-0.5 !text-[10px]"
                   >
                     SVG
                   </button>
                   <button
                     type="button"
                     onClick={() => triggerWysiwyg("png600")}
-                    className="ec-btn !px-2 !py-0.5 !text-[10px]"
+                    className="ec-btn ec-btn-ghost !px-2 !py-0.5 !text-[10px]"
                   >
-                    600 DPI PNG
+                    PNG
                   </button>
                   <button
                     type="button"
                     onClick={() => triggerWysiwyg("pdf")}
-                    className="ec-btn !px-2 !py-0.5 !text-[10px]"
+                    className="ec-btn ec-btn-ghost !px-2 !py-0.5 !text-[10px]"
                   >
                     PDF
                   </button>

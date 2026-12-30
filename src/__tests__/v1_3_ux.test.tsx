@@ -242,7 +242,7 @@ describe("v1.3.0 EIS Puzzle Templates/Undo, Unified Right Panel Tabs & CV Peak T
     expect(html).toContain("1.500"); // 0.003 A / 0.002 g = 1.500 A/g
   });
 
-  it("renders slimmed App with 2-tab right workspace panel (no nested dual scrollbars)", () => {
+  it("hides empty right panel on zero-file App boot (Quiet Workstation Welcome State)", () => {
     const html = renderToStaticMarkup(
       <I18nProvider initialLocale="zh-TW">
         <ThemeProvider>
@@ -250,11 +250,8 @@ describe("v1.3.0 EIS Puzzle Templates/Undo, Unified Right Panel Tabs & CV Peak T
         </ThemeProvider>
       </I18nProvider>
     );
-    expect(html).toContain('data-testid="right-panel-tabs"');
-    expect(html).toContain('data-testid="right-tab-analyze"');
-    expect(html).toContain('data-testid="right-tab-inspect"');
-    expect(html).toContain("分析與建模");
-    expect(html).toContain("參數與診斷");
+    expect(html).toContain('data-testid="welcome-empty-state"');
+    expect(html).not.toContain('data-testid="right-panel-tabs"');
     expect(html).not.toContain("max-h-[58%]");
   });
 

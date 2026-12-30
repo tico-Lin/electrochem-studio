@@ -158,7 +158,7 @@ describe("v1.8.0 i18n parity, 18-technique ecosystem, Focus Mode, Telemetry Stor
   });
 
   it("renders Focus Mode toggle, Custom .mps button, category pills, and Live Progress Bar", () => {
-    const html = renderToStaticMarkup(
+    const allHtml = renderToStaticMarkup(
       <I18nProvider initialLocale="zh-TW">
         <ThemeProvider>
           <LiveWorkbench
@@ -174,20 +174,43 @@ describe("v1.8.0 i18n parity, 18-technique ecosystem, Focus Mode, Telemetry Stor
             onToggleAutoFollow={vi.fn()}
             onTriggerEstop={vi.fn()}
             onGoToAnalysis={vi.fn()}
+            initialControlTab="all"
           />
         </ThemeProvider>
       </I18nProvider>
     );
 
-    expect(html).toContain('data-testid="workbench-focus-toggle-btn"');
-    expect(html).toContain('data-testid="workbench-custom-mps-btn"');
-    expect(html).toContain('data-testid="workbench-cat-all"');
-    expect(html).toContain('data-testid="workbench-cat-storage"');
-    expect(html).toContain('data-testid="workbench-cat-impedance"');
-    expect(html).toContain('data-testid="workbench-cat-catalysis"');
-    expect(html).toContain('data-testid="workbench-progress-bar"');
-    expect(html).toContain("42.5%");
-    expect(html).toContain('data-testid="step-advanced-toggle"');
+    expect(allHtml).toContain('data-testid="workbench-focus-toggle-btn"');
+    expect(allHtml).toContain('data-testid="workbench-cat-all"');
+    expect(allHtml).toContain('data-testid="workbench-cat-storage"');
+    expect(allHtml).toContain('data-testid="workbench-cat-impedance"');
+    expect(allHtml).toContain('data-testid="workbench-cat-catalysis"');
+    expect(allHtml).toContain('data-testid="workbench-progress-bar"');
+    expect(allHtml).toContain("42.5%");
+    expect(allHtml).toContain('data-testid="step-advanced-toggle"');
+
+    const mpsHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="zh-TW">
+        <ThemeProvider>
+          <LiveWorkbench
+            datasets={[]}
+            watchStatus={INITIAL_WATCH_STATUS}
+            onWatchStatusChange={vi.fn()}
+            halStatus={RUNNING_HAL}
+            onHalStatusChange={vi.fn()}
+            lastCompletedEvent={null}
+            onDismissCompletedEvent={vi.fn()}
+            lastLiveDataset={null}
+            autoFollowLive={true}
+            onToggleAutoFollow={vi.fn()}
+            onTriggerEstop={vi.fn()}
+            onGoToAnalysis={vi.fn()}
+            initialControlTab="custom_mps"
+          />
+        </ThemeProvider>
+      </I18nProvider>
+    );
+    expect(mpsHtml).toContain('data-testid="workbench-custom-mps-btn"');
   });
 
   it("renders UpdaterModal primary seamless update CTA and multi-stage progress bar", () => {

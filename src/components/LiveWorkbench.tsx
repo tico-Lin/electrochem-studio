@@ -25,7 +25,6 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   Square,
   Trash2,
   Unplug,
@@ -93,7 +92,7 @@ export interface LiveWorkbenchProps {
   /** Optional test/caller override for initial driver selection. */
   initialDriver?: WorkbenchDriverSelection;
   /** Optional test/caller override for initial left tab. */
-  initialControlTab?: "quick" | "sequence";
+  initialControlTab?: "quick" | "all" | "sequence" | "custom_mps";
 }
 
 const DEFAULT_PROBE: HalEnvironmentProbe = {
@@ -302,7 +301,10 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
   const [driverSel, setDriverSel] = useState<WorkbenchDriverSelection>(
     initialDriver ?? (halStatus.driver_kind ?? "BioLogicOleCom")
   );
-  const [controlTab, setControlTab] = useState<"quick" | "sequence">(initialControlTab);
+  const [controlTab, setControlTab] = useState<"quick" | "all" | "sequence" | "custom_mps">(
+    initialControlTab
+  );
+  const [showRecipeLibrary, setShowRecipeLibrary] = useState(false);
   const [selectedChannelId, setSelectedChannelId] = useState<number>(1);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -779,10 +781,6 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
     lastCompletedEvent?.final_file_path ?? realActiveFilePath;
   const completedDatasetId =
     lastCompletedEvent?.dataset_id ?? activeChannel?.active_dataset_id ?? activeDatasetId;
-  const completedElapsed =
-    lastCompletedEvent?.total_elapsed_s ?? activeChannel?.elapsed_s ?? 0;
-  const completedPoints =
-    lastCompletedEvent?.total_points ?? activeChannel?.points_streamed ?? 0;
 
   // Build ECharts option for live trace
   const chartOption: EChartsOption = useMemo(() => {
@@ -938,17 +936,30 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
           {halStatus.connected && halStatus.capabilities && (
             <span
               data-testid="workbench-connected-badge"
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-mono border"
+              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono"
               style={{
-                borderColor: "rgba(16, 185, 129, 0.45)",
-                backgroundColor: "rgba(16, 185, 129, 0.12)",
-                color: "#10B981",
+                backgroundColor: "color-mix(in srgb, var(--ec-running) 14%, transparent)",
+                color: "var(--ec-running)",
               }}
             >
-              <CheckCircle2 size={11} />
-              <span>
-                {halStatus.capabilities.model} · {channels.length} ch
-              </span>
+              <span
+                className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ backgroundColor: "var(--ec-running)" }}
+              />
+              <span className="truncate max-w-[180px]">{halStatus.capabilities.model}</span>
+            </span>
+          )}
+          {isVirtual && (
+            <span
+              data-testid="workbench-demo-banner"
+              className="px-2 py-0.5 rounded-full text-[10px] font-mono"
+              style={{
+                backgroundColor: "var(--ec-surface-elevated)",
+                color: "var(--ec-text-muted)",
+              }}
+              title={t("workbench.demoNotice")}
+            >
+              {t("workbench.demoTag")}
             </span>
           )}
         </div>
@@ -1059,22 +1070,22 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
         <>
         <aside
           data-testid="workbench-left-column"
-          className="ec-panel w-full lg:shrink-0 border-b lg:border-b-0 lg:border-r overflow-y-auto p-3.5 space-y-3.5"
+          className="ec-panel w-full lg:shrink-0 border-b lg:border-b-0 lg:border-r flex flex-col overflow-hidden"
           style={{
-            borderColor: "var(--ec-border)",
+            borderColor: "var(--ec-border-subtle)",
             width: typeof window !== "undefined" && window.innerWidth >= 1024 ? `${leftWidth}px` : undefined,
           }}
         >
           {isWatchOnly ? (
             /* Occam's Razor Watch-Folder-Only Mode */
-            <div data-testid="workbench-watch-only-panel" className="space-y-3">
-              <div className="flex items-center gap-1.5 text-xs font-bold">
+            <div data-testid="workbench-watch-only-panel" className="flex-1 overflow-y-auto p-3.5 space-y-3">
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
                 <FolderSync size={14} style={{ color: "var(--ec-accent)" }} />
                 <span>{t("workbench.watchPanelTitle")}</span>
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-[10px] font-semibold" style={{ color: "var(--ec-text-muted)" }}>
+                <label className="text-[10px] font-medium" style={{ color: "var(--ec-text-muted)" }}>
                   {t("workbench.watchFolderLabel")}
                 </label>
                 <div className="flex items-center gap-1.5">
@@ -1126,7 +1137,7 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                     <button
                       type="button"
                       onClick={() => setWatchFolderInput(probe.biologic.default_data_dir ?? "")}
-                      className="ec-btn !py-1 !px-2 !text-[10px]"
+                      className="ec-btn ec-btn-ghost !py-1 !px-2 !text-[10px]"
                     >
                       {t("workbench.watchUseDefault")}
                     </button>
@@ -1135,10 +1146,7 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
               </div>
 
               {watchStatus.locked_file_path && (
-                <div
-                  className="rounded border px-2 py-1.5 text-[10px] font-mono break-all"
-                  style={{ borderColor: "var(--ec-border)", backgroundColor: "var(--ec-bg)" }}
-                >
+                <div className="ec-surface-soft px-2.5 py-2 text-[10px] font-mono break-all">
                   <div className="font-sans font-semibold mb-0.5" style={{ color: "var(--ec-accent)" }}>
                     {t("workbench.watchLockedFile")}
                   </div>
@@ -1156,517 +1164,634 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
               />
             </div>
           ) : (
-            /* Direct Control Mode */
+            /* Direct Control Mode — Quiet 3-Step Flow (1. Channel | 2. 4-Tab Setup | 3. Sticky Run Footer) */
             <>
-              {/* Offline Demo Simulator notice */}
-              {isVirtual && (
-                <div
-                  data-testid="workbench-demo-banner"
-                  className="rounded-lg border px-2.5 py-2 text-[11px] flex items-start gap-2"
-                  style={{
-                    backgroundColor: "rgba(59, 130, 246, 0.10)",
-                    borderColor: "rgba(59, 130, 246, 0.35)",
-                    color: "#3B82F6",
-                  }}
-                >
-                  <Sparkles size={13} className="shrink-0 mt-0.5" />
-                  <span>{t("workbench.demoNotice")}</span>
-                </div>
-              )}
-
-              {/* Channel Status Cards */}
-              <div className="space-y-1.5">
-                <div className="text-[11px] font-bold flex items-center justify-between">
-                  <span>{t("workbench.channelsTitle")}</span>
-                  <span className="font-mono text-[10px]" style={{ color: "var(--ec-text-muted)" }}>
-                    {channels.length}
-                  </span>
-                </div>
-
-                {channels.length === 0 ? (
+              <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-4">
+                {/* Step 1: Channel (compact single-line cards, no nested solid borders) */}
+                <section className="space-y-1.5">
                   <div
-                    className="ec-panel-elevated rounded-lg border p-3 text-[11px]"
-                    style={{ color: "var(--ec-text-muted)", borderColor: "var(--ec-border)" }}
+                    className="text-[10px] font-semibold uppercase tracking-wider flex items-center justify-between"
+                    style={{ color: "var(--ec-text-muted)" }}
                   >
-                    {t("workbench.noChannels")}
+                    <span>{t("workbench.step1Channel")}</span>
+                    <span className="font-mono">{channels.length}</span>
                   </div>
-                ) : (
-                  <div className="space-y-2">
-                    {channels.map((ch) => {
-                      const snap = telemetryByChannel[ch.channel_id];
-                      const st = snap?.state ?? ch.state;
-                      const colors = stateBadgeColors(st);
-                      const isSelected = ch.channel_id === activeChannel?.channel_id;
-                      const filePath = snap?.active_file_path ?? ch.active_file_path ?? null;
-                      const dsId = snap?.active_dataset_id ?? ch.active_dataset_id ?? null;
-                      const pts = snap?.point_count ?? ch.points_streamed ?? 0;
-                      const elapsed = snap?.elapsed_s ?? ch.elapsed_s ?? 0;
-                      const tech = snap?.active_technique ?? ch.active_technique ?? null;
 
-                      return (
-                        <div
-                          key={ch.channel_id}
-                          data-testid={`workbench-channel-card-${ch.channel_id}`}
-                          onClick={() => setSelectedChannelId(ch.channel_id)}
-                          className="ec-panel-elevated rounded-lg border p-2.5 space-y-2 cursor-pointer transition-colors"
-                          style={{
-                            borderColor: isSelected ? "var(--ec-accent)" : "var(--ec-border)",
-                          }}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5 font-semibold text-xs">
-                                <span className="font-mono">{ch.label}</span>
+                  {channels.length === 0 ? (
+                    <div
+                      className="ec-surface-soft p-3 text-[11px]"
+                      style={{ color: "var(--ec-text-muted)" }}
+                    >
+                      {t("workbench.noChannels")}
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {channels.map((ch) => {
+                        const snap = telemetryByChannel[ch.channel_id];
+                        const st = snap?.state ?? ch.state;
+                        const colors = stateBadgeColors(st);
+                        const isSelected = ch.channel_id === activeChannel?.channel_id;
+                        const filePath = snap?.active_file_path ?? ch.active_file_path ?? null;
+                        const dsId = snap?.active_dataset_id ?? ch.active_dataset_id ?? null;
+
+                        return (
+                          <div
+                            key={ch.channel_id}
+                            data-testid={`workbench-channel-card-${ch.channel_id}`}
+                            onClick={() => setSelectedChannelId(ch.channel_id)}
+                            className="ec-surface-soft px-2.5 py-2 cursor-pointer transition-colors"
+                            style={{
+                              boxShadow: isSelected
+                                ? "inset 2px 0 0 var(--ec-accent)"
+                                : undefined,
+                            }}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className="inline-block w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: colors.fg }}
+                                />
+                                <span className="font-mono text-xs font-semibold truncate">
+                                  {ch.label}
+                                </span>
                                 {ch.channel_serial && (
                                   <span
-                                    className="text-[10px] font-mono"
+                                    className="text-[10px] font-mono truncate"
                                     style={{ color: "var(--ec-text-muted)" }}
                                   >
-                                    ({t("workbench.serialShort")} {ch.channel_serial})
+                                    {ch.channel_serial}
                                   </span>
                                 )}
                               </div>
-                              <div
-                                className="text-[10px] flex items-center gap-1.5 mt-0.5"
-                                style={{ color: "var(--ec-text-muted)" }}
-                              >
-                                <span>
-                                  {ch.has_eis ? t("workbench.eisSupported") : t("workbench.dcOnly")}
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                <span
+                                  data-testid={`workbench-channel-state-${ch.channel_id}`}
+                                  className="text-[10px] font-medium"
+                                  style={{ color: colors.fg }}
+                                >
+                                  {t(stateLabelKey(st))}
                                 </span>
-                                {tech && <span className="font-mono">· {tech}</span>}
+                                {filePath && (
+                                  <button
+                                    type="button"
+                                    data-testid={`workbench-open-folder-${ch.channel_id}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleOpenFolder(filePath);
+                                    }}
+                                    title={basenameOfPath(filePath)}
+                                    className="ec-btn ec-btn-ghost !p-1"
+                                  >
+                                    <FolderOpen size={11} />
+                                  </button>
+                                )}
+                                {dsId && (
+                                  <button
+                                    type="button"
+                                    data-testid={`workbench-send-analysis-${ch.channel_id}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onGoToAnalysis(dsId);
+                                    }}
+                                    title={t("workbench.sendToAnalysis")}
+                                    className="ec-btn ec-btn-ghost !p-1"
+                                  >
+                                    <ArrowRight size={11} />
+                                  </button>
+                                )}
                               </div>
                             </div>
-
-                            <span
-                              data-testid={`workbench-channel-state-${ch.channel_id}`}
-                              className="px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 uppercase"
-                              style={{
-                                backgroundColor: colors.bg,
-                                color: colors.fg,
-                                borderColor: colors.border,
-                              }}
-                            >
-                              {t(stateLabelKey(st))}
-                            </span>
-                          </div>
-
-                          <div
-                            className="flex items-center justify-between text-[10px] font-mono"
-                            style={{ color: "var(--ec-text-muted)" }}
-                          >
-                            <span>{formatElapsedClock(elapsed)}</span>
-                            <span>
-                              {pts.toLocaleString()} pts
-                            </span>
-                          </div>
-
-                          {/* Real EC-Lab Output Filename + Folder / Analyze Actions */}
-                          <div
-                            className="pt-1.5 border-t space-y-1.5"
-                            style={{ borderColor: "var(--ec-border)" }}
-                          >
-                            <div className="text-[10px]">
-                              <span style={{ color: "var(--ec-text-muted)" }}>
-                                {t("workbench.activeFile")}:{" "}
-                              </span>
-                              <span
-                                className="font-mono break-all"
-                                title={filePath ?? undefined}
+                            {filePath && (
+                              <div
+                                className="text-[10px] font-mono truncate mt-0.5 pl-4"
+                                style={{ color: "var(--ec-text-muted)" }}
+                                title={filePath}
                               >
-                                {filePath ? basenameOfPath(filePath) : t("workbench.noActiveFile")}
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              {filePath && (
-                                <button
-                                  type="button"
-                                  data-testid={`workbench-open-folder-${ch.channel_id}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleOpenFolder(filePath);
-                                  }}
-                                  className="ec-btn !py-0.5 !px-2 !text-[10px] flex-1 justify-center"
-                                >
-                                  <FolderOpen size={11} />
-                                  <span>{t("workbench.openFolder")}</span>
-                                </button>
-                              )}
-                              {dsId && (
-                                <button
-                                  type="button"
-                                  data-testid={`workbench-send-analysis-${ch.channel_id}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onGoToAnalysis(dsId);
-                                  }}
-                                  className="ec-btn ec-btn-primary !py-0.5 !px-2 !text-[10px] flex-1 justify-center"
-                                >
-                                  <ArrowRight size={11} />
-                                  <span>{t("workbench.sendToAnalysis")}</span>
-                                </button>
-                              )}
-                            </div>
+                                {basenameOfPath(filePath)}
+                              </div>
+                            )}
                           </div>
-                        </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+
+                {/* Step 2: Experiment Setup (4 clear tabs: Quick | All Techniques | Sequence | .mps) */}
+                <section className="space-y-2.5">
+                  <div
+                    className="text-[10px] font-semibold uppercase tracking-wider"
+                    style={{ color: "var(--ec-text-muted)" }}
+                  >
+                    {t("workbench.step2Setup")}
+                  </div>
+
+                  <div
+                    role="tablist"
+                    data-testid="workbench-mode-tabs"
+                    className="ec-segmented w-full grid grid-cols-4"
+                  >
+                    {(
+                      [
+                        ["quick", "workbench-tab-quick", t("workbench.tabCommon")],
+                        ["all", "workbench-tab-all", t("workbench.tabAllTech")],
+                        ["sequence", "workbench-tab-sequence", t("workbench.tabSequence")],
+                        ["custom_mps", "workbench-tab-custom-mps", t("workbench.tabCustomMps")],
+                      ] as const
+                    ).map(([id, testId, label]) => {
+                      const active = controlTab === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          role="tab"
+                          data-testid={testId}
+                          aria-selected={active}
+                          onClick={() => setControlTab(id)}
+                          className="rounded-md py-1 px-1 text-[10px] font-medium cursor-pointer truncate transition-colors"
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: "var(--ec-surface-elevated)",
+                                  color: "var(--ec-text)",
+                                }
+                              : { color: "var(--ec-text-muted)" }
+                          }
+                        >
+                          {label}
+                        </button>
                       );
                     })}
                   </div>
-                )}
-              </div>
 
-              {/* Clean 2-Tab Switcher: Quick Run | Sequence */}
-              <div
-                className="grid grid-cols-2 gap-1 p-1 rounded-lg border"
-                style={{
-                  borderColor: "var(--ec-border)",
-                  backgroundColor: "var(--ec-bg)",
-                }}
-              >
-                <button
-                  type="button"
-                  data-testid="workbench-tab-quick"
-                  onClick={() => setControlTab("quick")}
-                  className={`ec-btn !py-1 !text-[11px] justify-center ${
-                    controlTab === "quick" ? "ec-btn-primary" : "!border-transparent"
-                  }`}
-                >
-                  <Zap size={12} />
-                  <span>{t("workbench.tabQuick")}</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="workbench-tab-sequence"
-                  onClick={() => setControlTab("sequence")}
-                  className={`ec-btn !py-1 !text-[11px] justify-center ${
-                    controlTab === "sequence" ? "ec-btn-primary" : "!border-transparent"
-                  }`}
-                >
-                  <Layers size={12} />
-                  <span>{t("workbench.tabSequence")}</span>
-                </button>
-              </div>
+                  {controlTab === "quick" && (
+                    <div className="space-y-3">
+                      {/* 4 Big Crisp Technique Buttons */}
+                      <div
+                        data-testid="workbench-common-techniques"
+                        className="grid grid-cols-2 gap-1.5"
+                      >
+                        {(["OCV", "CV", "GCD", "PEIS"] as const).map((tech) => {
+                          const active =
+                            sequence.steps.length === 1 && sequence.steps[0].technique === tech;
+                          const eisBlocked =
+                            requiresEisTechnique(tech) &&
+                            activeChannel !== null &&
+                            !activeChannel.has_eis;
+                          return (
+                            <button
+                              key={tech}
+                              type="button"
+                              data-testid={`workbench-quick-${tech.toLowerCase()}`}
+                              disabled={eisBlocked}
+                              onClick={() =>
+                                setSequence({
+                                  schema_version: "1.9.0",
+                                  name: tech,
+                                  description: "",
+                                  preset_id: null,
+                                  category: "basic",
+                                  steps: [createDefaultStep(tech)],
+                                  created_at_iso8601: "",
+                                })
+                              }
+                              title={eisBlocked ? t("workbench.noEisWarning") : undefined}
+                              className={`ec-btn !py-2.5 !text-xs font-mono font-semibold justify-center disabled:opacity-35 ${
+                                active ? "ec-btn-primary" : ""
+                              }`}
+                            >
+                              {tech}
+                            </button>
+                          );
+                        })}
+                      </div>
 
-              {controlTab === "quick" ? (
-                <div className="space-y-2.5">
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-1.5">
-                      <span className="text-[10px] font-semibold" style={{ color: "var(--ec-text-muted)" }}>
-                        {t("workbench.recipePresets")}
-                      </span>
+                      {sequence.steps.length > 0 && (
+                        <div className="ec-surface-soft p-3 space-y-2">
+                          <div className="flex items-center justify-between text-[11px] font-semibold">
+                            <span>{t("workbench.primaryParams")}</span>
+                            <span
+                              className="font-mono text-[10px]"
+                              style={{ color: "var(--ec-text-muted)" }}
+                            >
+                              {sequence.steps[0].technique}
+                            </span>
+                          </div>
+                          <StepParamEditor
+                            step={sequence.steps[0]}
+                            compact
+                            onChange={(next) => updateStep(0, next)}
+                            onPickCustomMps={() => void handleLoadCustomMps()}
+                          />
+                        </div>
+                      )}
+
+                      {/* Collapsible Classic Recipe Library (quiet by default) */}
+                      <div className="pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowRecipeLibrary((v) => !v)}
+                          className="ec-btn ec-btn-ghost w-full justify-between !px-1 !py-1 !text-[11px]"
+                          style={{ color: "var(--ec-text-muted)" }}
+                        >
+                          <span>{t("workbench.recipeLibraryToggle")}</span>
+                          <span className="font-mono text-[10px]">
+                            {showRecipeLibrary ? "−" : `+ ${DEFAULT_RECIPE_PRESETS.length}`}
+                          </span>
+                        </button>
+                        {showRecipeLibrary && (
+                          <div className="mt-1.5 space-y-1.5">
+                            <div className="flex flex-wrap gap-1">
+                              {RECIPE_CATEGORIES.map((cat) => {
+                                const catKey: TranslationKey =
+                                  cat === "basic"
+                                    ? "workbench.catBasic"
+                                    : cat === "storage"
+                                    ? "workbench.catStorage"
+                                    : cat === "impedance"
+                                    ? "workbench.catImpedance"
+                                    : cat === "catalysis"
+                                    ? "workbench.catCatalysis"
+                                    : "workbench.catAll";
+                                return (
+                                  <button
+                                    key={cat}
+                                    type="button"
+                                    data-testid={`workbench-cat-${cat}`}
+                                    onClick={() => setRecipeCategory(cat)}
+                                    className={`ec-btn !py-0.5 !px-2 !text-[10px] ${
+                                      recipeCategory === cat ? "ec-btn-primary" : ""
+                                    }`}
+                                  >
+                                    {t(catKey)}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div className="relative">
+                              <Search
+                                size={11}
+                                className="absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+                                style={{ color: "var(--ec-text-muted)" }}
+                              />
+                              <input
+                                type="text"
+                                value={recipeSearch}
+                                onChange={(e) => setRecipeSearch(e.target.value)}
+                                placeholder={t("workbench.recipeSearchPlaceholder")}
+                                className="ec-input w-full !pl-6 !py-1 !text-[11px]"
+                              />
+                            </div>
+                            <div className="grid grid-cols-1 gap-1 max-h-44 overflow-y-auto">
+                              {filteredPresets.map((preset) => (
+                                <button
+                                  key={preset.preset_id}
+                                  type="button"
+                                  onClick={() =>
+                                    setSequence({
+                                      ...preset,
+                                      steps: preset.steps.map((s) => ({ ...s })),
+                                    })
+                                  }
+                                  className={`ec-btn !py-1 !px-2 !text-[10px] justify-start truncate ${
+                                    sequence.preset_id === preset.preset_id ? "ec-btn-primary" : ""
+                                  }`}
+                                  title={preset.description}
+                                >
+                                  <span className="truncate">{preset.name}</span>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {controlTab === "all" && (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap gap-1">
+                        {RECIPE_CATEGORIES.map((cat) => {
+                          const catKey: TranslationKey =
+                            cat === "basic"
+                              ? "workbench.catBasic"
+                              : cat === "storage"
+                              ? "workbench.catStorage"
+                              : cat === "impedance"
+                              ? "workbench.catImpedance"
+                              : cat === "catalysis"
+                              ? "workbench.catCatalysis"
+                              : "workbench.catAll";
+                          return (
+                            <button
+                              key={cat}
+                              type="button"
+                              data-testid={`workbench-cat-${cat}`}
+                              onClick={() => setRecipeCategory(cat)}
+                              className={`ec-btn !py-0.5 !px-2 !text-[10px] ${
+                                recipeCategory === cat ? "ec-btn-primary" : ""
+                              }`}
+                            >
+                              {t(catKey)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="relative">
+                        <Search
+                          size={11}
+                          className="absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+                          style={{ color: "var(--ec-text-muted)" }}
+                        />
+                        <input
+                          type="text"
+                          value={recipeSearch}
+                          onChange={(e) => setRecipeSearch(e.target.value)}
+                          placeholder={t("workbench.recipeSearchPlaceholder")}
+                          className="ec-input w-full !pl-6 !py-1 !text-[11px]"
+                        />
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {STEP_TECHNIQUES.filter((tech) => {
+                          if (tech === "CUSTOM_MPS") return false;
+                          const q = recipeSearch.trim().toLowerCase();
+                          return !q || tech.toLowerCase().includes(q);
+                        }).map((tech) => {
+                          const eisBlocked =
+                            requiresEisTechnique(tech) &&
+                            activeChannel !== null &&
+                            !activeChannel.has_eis;
+                          const active =
+                            sequence.steps.length === 1 && sequence.steps[0].technique === tech;
+                          return (
+                            <button
+                              key={tech}
+                              type="button"
+                              disabled={eisBlocked}
+                              onClick={() =>
+                                setSequence({
+                                  schema_version: "1.9.0",
+                                  name: tech,
+                                  description: "",
+                                  preset_id: null,
+                                  category: "basic",
+                                  steps: [createDefaultStep(tech)],
+                                  created_at_iso8601: "",
+                                })
+                              }
+                              title={eisBlocked ? t("workbench.noEisWarning") : tech}
+                              className={`ec-btn !py-1 !px-2 !text-[10px] font-mono disabled:opacity-35 ${
+                                active ? "ec-btn-primary" : ""
+                              }`}
+                            >
+                              {tech}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {sequence.steps.length > 0 && (
+                        <div className="ec-surface-soft p-3 space-y-2">
+                          <div className="text-[11px] font-semibold font-mono">
+                            {sequence.steps[0].technique}
+                          </div>
+                          <StepParamEditor
+                            step={sequence.steps[0]}
+                            compact
+                            onChange={(next) => updateStep(0, next)}
+                            onPickCustomMps={() => void handleLoadCustomMps()}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {controlTab === "sequence" && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[10px] font-mono" style={{ color: "var(--ec-text-muted)" }}>
+                          {t("workbench.estimatedTime")}:{" "}
+                          <strong>{formatDurationHuman(safetyReport.estimated_duration_s)}</strong>
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => void handleLoadRecipe()}
+                            className="ec-btn ec-btn-ghost !p-1"
+                            title={t("workbench.loadRecipe")}
+                          >
+                            <Upload size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveRecipe()}
+                            className="ec-btn ec-btn-ghost !p-1"
+                            title={t("workbench.saveRecipe")}
+                          >
+                            <Download size={12} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        {sequence.steps.map((step, idx) => (
+                          <div key={idx} className="ec-surface-soft p-2.5 space-y-1.5">
+                            <div className="flex items-center justify-between gap-1">
+                              <div className="flex items-center gap-1.5 text-[11px] font-semibold">
+                                <span
+                                  className="font-mono text-[10px]"
+                                  style={{ color: "var(--ec-text-muted)" }}
+                                >
+                                  #{idx + 1}
+                                </span>
+                                <span>{step.technique}</span>
+                              </div>
+                              <div className="flex items-center gap-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => moveStep(idx, -1)}
+                                  disabled={idx === 0}
+                                  className="ec-btn ec-btn-ghost !p-0.5 disabled:opacity-30"
+                                >
+                                  <ArrowUp size={11} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => moveStep(idx, 1)}
+                                  disabled={idx === sequence.steps.length - 1}
+                                  className="ec-btn ec-btn-ghost !p-0.5 disabled:opacity-30"
+                                >
+                                  <ArrowDown size={11} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSequence((prev) => ({
+                                      ...prev,
+                                      steps: prev.steps.filter((_, i) => i !== idx),
+                                    }))
+                                  }
+                                  className="ec-btn ec-btn-ghost !p-0.5"
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              </div>
+                            </div>
+                            <StepParamEditor
+                              step={step}
+                              compact={false}
+                              onChange={(next) => updateStep(idx, next)}
+                              onPickCustomMps={() => void handleLoadCustomMps()}
+                            />
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-wrap gap-1">
+                        {STEP_TECHNIQUES.map((tech) => {
+                          const eisBlocked =
+                            requiresEisTechnique(tech) &&
+                            activeChannel !== null &&
+                            !activeChannel.has_eis;
+                          return (
+                            <button
+                              key={tech}
+                              type="button"
+                              disabled={eisBlocked}
+                              onClick={() => {
+                                if (tech === "CUSTOM_MPS" && isTauriRuntime()) {
+                                  void handleLoadCustomMps();
+                                  return;
+                                }
+                                setSequence((prev) => ({
+                                  ...prev,
+                                  preset_id: null,
+                                  steps: [...prev.steps, createDefaultStep(tech)],
+                                }));
+                              }}
+                              title={eisBlocked ? t("workbench.noEisWarning") : t("workbench.addStep")}
+                              className="ec-btn !py-0.5 !px-1.5 !text-[10px] disabled:opacity-35"
+                            >
+                              <Plus size={10} />
+                              <span>{tech}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {controlTab === "custom_mps" && (
+                    <div className="ec-surface-soft p-3 space-y-2.5">
+                      <p className="text-[11px] leading-relaxed" style={{ color: "var(--ec-text-muted)" }}>
+                        {t("workbench.pickMpsPrompt")}
+                      </p>
                       <button
                         type="button"
                         data-testid="workbench-custom-mps-btn"
                         disabled={!isTauriRuntime()}
                         onClick={() => void handleLoadCustomMps()}
-                        className="ec-btn !py-0.5 !px-2 !text-[10px] disabled:opacity-50"
+                        className="ec-btn w-full !py-2 !text-xs justify-center disabled:opacity-50"
                       >
-                        <FileCode2 size={11} />
+                        <FileCode2 size={14} />
                         <span>{t("workbench.customMpsBtn")}</span>
                       </button>
-                    </div>
-
-                    {/* Category pills */}
-                    <div className="flex flex-wrap gap-1">
-                      {RECIPE_CATEGORIES.map((cat) => {
-                        const catKey: TranslationKey =
-                          cat === "basic"
-                            ? "workbench.catBasic"
-                            : cat === "storage"
-                            ? "workbench.catStorage"
-                            : cat === "impedance"
-                            ? "workbench.catImpedance"
-                            : cat === "catalysis"
-                            ? "workbench.catCatalysis"
-                            : "workbench.catAll";
-                        return (
-                          <button
-                            key={cat}
-                            type="button"
-                            data-testid={`workbench-cat-${cat}`}
-                            onClick={() => setRecipeCategory(cat)}
-                            className={`ec-btn !py-0.5 !px-2 !text-[10px] ${
-                              recipeCategory === cat ? "ec-btn-primary" : ""
-                            }`}
-                          >
-                            {t(catKey)}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {/* Search filter */}
-                    <div className="relative">
-                      <Search
-                        size={11}
-                        className="absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
-                        style={{ color: "var(--ec-text-muted)" }}
-                      />
-                      <input
-                        type="text"
-                        value={recipeSearch}
-                        onChange={(e) => setRecipeSearch(e.target.value)}
-                        placeholder={t("workbench.recipeSearchPlaceholder")}
-                        className="ec-input w-full !pl-6 !py-1 !text-[11px]"
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-1.5 max-h-48 overflow-y-auto pr-0.5">
-                      {filteredPresets.map((preset) => {
-                        const active = sequence.preset_id === preset.preset_id;
-                        return (
-                          <button
-                            key={preset.preset_id}
-                            type="button"
-                            onClick={() =>
-                              setSequence({
-                                ...preset,
-                                steps: preset.steps.map((s) => ({ ...s })),
-                              })
-                            }
-                            className={`ec-btn !py-1.5 !px-2 !text-[10px] justify-start truncate ${
-                              active ? "ec-btn-primary" : ""
-                            }`}
-                            title={preset.description}
-                          >
-                            <span className="truncate">{preset.name}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Key parameters of primary step */}
-                  {sequence.steps.length > 0 && (
-                    <div
-                      className="ec-panel-elevated rounded-lg border p-2.5 space-y-2"
-                      style={{ borderColor: "var(--ec-border)" }}
-                    >
-                      <div className="flex items-center justify-between text-[11px] font-semibold">
-                        <span>{t("workbench.primaryParams")}</span>
-                        <span className="font-mono text-[10px]">{sequence.steps[0].technique}</span>
-                      </div>
-                      <StepParamEditor
-                        step={sequence.steps[0]}
-                        compact
-                        onChange={(next) => updateStep(0, next)}
-                        onPickCustomMps={() => void handleLoadCustomMps()}
-                      />
-                    </div>
-                  )}
-
-                  {/* Custom Filename Prefix + Output Folder */}
-                  <div className="space-y-1.5">
-                    <label className="flex flex-col gap-0.5 text-[10px]">
-                      <span style={{ color: "var(--ec-text-muted)" }}>
-                        {t("workbench.customPrefix")}
-                      </span>
-                      <input
-                        type="text"
-                        value={customFilePrefix}
-                        onChange={(e) => setCustomFilePrefix(e.target.value)}
-                        placeholder={t("workbench.customPrefixPlaceholder")}
-                        className="ec-input !py-1 !text-[11px] font-mono"
-                      />
-                    </label>
-
-                    <label className="flex flex-col gap-0.5 text-[10px]">
-                      <span style={{ color: "var(--ec-text-muted)" }}>
-                        {t("workbench.saveDir")}
-                      </span>
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="text"
-                          value={olecomExportDir}
-                          onChange={(e) => setOlecomExportDir(e.target.value)}
-                          placeholder={t("workbench.saveDirAutoHint")}
-                          className="ec-input flex-1 !py-1 !text-[11px] font-mono min-w-0"
-                        />
-                        <button
-                          type="button"
-                          disabled={!isTauriRuntime()}
-                          onClick={async () => {
-                            const p = await pickFolderNative();
-                            if (p) setOlecomExportDir(p);
-                          }}
-                          className="ec-btn !py-1 !px-2 shrink-0 disabled:opacity-40"
-                        >
-                          <FolderOpen size={12} />
-                        </button>
-                      </div>
-                    </label>
-                  </div>
-                </div>
-              ) : (
-                /* Multi-Step Sequence Tab */
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-[10px] font-mono" style={{ color: "var(--ec-text-muted)" }}>
-                      {t("workbench.estimatedTime")}:{" "}
-                      <strong>{formatDurationHuman(safetyReport.estimated_duration_s)}</strong>
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => void handleLoadRecipe()}
-                        className="ec-btn !py-0.5 !px-1.5 !text-[10px]"
-                        title={t("workbench.loadRecipe")}
-                      >
-                        <Upload size={11} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleSaveRecipe()}
-                        className="ec-btn !py-0.5 !px-1.5 !text-[10px]"
-                        title={t("workbench.saveRecipe")}
-                      >
-                        <Download size={11} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    {sequence.steps.map((step, idx) => (
-                      <div
-                        key={idx}
-                        className="ec-panel-elevated rounded-lg border p-2 space-y-1.5"
-                        style={{ borderColor: "var(--ec-border)" }}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <div className="flex items-center gap-1.5 text-[11px] font-bold">
-                            <span className="font-mono text-[10px]" style={{ color: "var(--ec-text-muted)" }}>
-                              #{idx + 1}
-                            </span>
-                            <span>{step.technique}</span>
-                          </div>
-                          <div className="flex items-center gap-0.5">
-                            <button
-                              type="button"
-                              onClick={() => moveStep(idx, -1)}
-                              disabled={idx === 0}
-                              className="ec-btn !p-0.5 disabled:opacity-30"
-                            >
-                              <ArrowUp size={11} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => moveStep(idx, 1)}
-                              disabled={idx === sequence.steps.length - 1}
-                              className="ec-btn !p-0.5 disabled:opacity-30"
-                            >
-                              <ArrowDown size={11} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setSequence((prev) => ({
-                                  ...prev,
-                                  steps: prev.steps.filter((_, i) => i !== idx),
-                                }))
-                              }
-                              className="ec-btn !p-0.5"
-                            >
-                              <Trash2 size={11} />
-                            </button>
-                          </div>
-                        </div>
+                      {sequence.steps[0]?.technique === "CUSTOM_MPS" && (
                         <StepParamEditor
-                          step={step}
-                          compact={false}
-                          onChange={(next) => updateStep(idx, next)}
+                          step={sequence.steps[0]}
+                          compact
+                          onChange={(next) => updateStep(0, next)}
                           onPickCustomMps={() => void handleLoadCustomMps()}
                         />
-                      </div>
-                    ))}
-                  </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              </div>
 
-                  <div className="flex flex-wrap gap-1">
-                    {STEP_TECHNIQUES.map((tech) => {
-                      const eisBlocked =
-                        requiresEisTechnique(tech) &&
-                        activeChannel !== null &&
-                        !activeChannel.has_eis;
-                      return (
-                        <button
-                          key={tech}
-                          type="button"
-                          disabled={eisBlocked}
-                          onClick={() => {
-                            if (tech === "CUSTOM_MPS" && isTauriRuntime()) {
-                              void handleLoadCustomMps();
-                              return;
-                            }
-                            setSequence((prev) => ({
-                              ...prev,
-                              preset_id: null,
-                              steps: [...prev.steps, createDefaultStep(tech)],
-                            }));
-                          }}
-                          title={eisBlocked ? t("workbench.noEisWarning") : t("workbench.addStep")}
-                          className="ec-btn !py-0.5 !px-1.5 !text-[10px] disabled:opacity-35"
-                        >
-                          <Plus size={10} />
-                          <span>{tech}</span>
-                        </button>
-                      );
-                    })}
+              {/* Step 3: Sticky Run Footer (always reachable without scrolling) */}
+              <div
+                data-testid="workbench-sticky-footer"
+                className="shrink-0 border-t p-3 space-y-2 ec-panel"
+                style={{ borderColor: "var(--ec-border-subtle)" }}
+              >
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    value={customFilePrefix}
+                    onChange={(e) => setCustomFilePrefix(e.target.value)}
+                    placeholder={t("workbench.customPrefixPlaceholder")}
+                    title={t("workbench.customPrefix")}
+                    className="ec-input !py-1 !text-[10px] font-mono min-w-0"
+                  />
+                  <div className="flex items-center gap-1 min-w-0">
+                    <input
+                      type="text"
+                      value={olecomExportDir}
+                      onChange={(e) => setOlecomExportDir(e.target.value)}
+                      placeholder={t("workbench.saveDirAutoHint")}
+                      title={t("workbench.saveDir")}
+                      className="ec-input flex-1 !py-1 !text-[10px] font-mono min-w-0"
+                    />
+                    <button
+                      type="button"
+                      disabled={!isTauriRuntime()}
+                      onClick={async () => {
+                        const p = await pickFolderNative();
+                        if (p) setOlecomExportDir(p);
+                      }}
+                      className="ec-btn ec-btn-ghost !p-1 shrink-0 disabled:opacity-40"
+                    >
+                      <FolderOpen size={12} />
+                    </button>
                   </div>
                 </div>
-              )}
 
-              {/* Safety Interlock Pill + Start / Stop Actions */}
-              <div
-                className="pt-2 border-t space-y-2"
-                style={{ borderColor: "var(--ec-border)" }}
-              >
-                <div
-                  className="flex items-center justify-between gap-1.5 rounded px-2 py-1 text-[10px] font-semibold"
-                  style={{
-                    backgroundColor: safetyReport.ok
-                      ? "rgba(16, 185, 129, 0.12)"
-                      : "rgba(245, 158, 11, 0.12)",
-                    color: safetyReport.ok ? "#10B981" : "#F59E0B",
-                  }}
-                >
-                  <span className="flex items-center gap-1">
+                <div className="flex items-center justify-between text-[10px]">
+                  <span
+                    className="inline-flex items-center gap-1 font-medium"
+                    style={{
+                      color: safetyReport.ok ? "var(--ec-running)" : "var(--ec-warning)",
+                    }}
+                  >
                     {safetyReport.ok ? <ShieldCheck size={12} /> : <ShieldAlert size={12} />}
                     {safetyReport.ok ? t("workbench.safetyOk") : t("workbench.safetyBlocked")}
                   </span>
-                  <span className="font-mono">
+                  <span className="font-mono" style={{ color: "var(--ec-text-muted)" }}>
                     {formatDurationHuman(safetyReport.estimated_duration_s)}
                   </span>
                 </div>
 
                 {!safetyReport.ok && safetyReport.violations.length > 0 && (
-                  <div className="text-[10px] text-amber-500 leading-snug">
+                  <div className="text-[10px] leading-snug" style={{ color: "var(--ec-warning)" }}>
                     {formatInstrumentError(safetyReport.violations[0].code, dict)}
                   </div>
                 )}
 
-                <div className="flex items-center gap-1.5">
-                  {effectiveChannelState === "Running" || effectiveChannelState === "Armed" ? (
-                    <button
-                      type="button"
-                      data-testid="workbench-stop-btn"
-                      disabled={busy || !activeChannel}
-                      onClick={() => activeChannel && void handleStopChannel(activeChannel.channel_id)}
-                      className="ec-btn !py-2 !text-xs font-bold flex-1 justify-center !border-amber-500 !bg-amber-600 !text-white hover:!bg-amber-700"
-                    >
-                      <Square size={13} />
-                      <span>{t("workbench.stopExperiment")}</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      data-testid="workbench-start-btn"
-                      disabled={busy || !safetyReport.ok || !activeChannel}
-                      onClick={() => void handleStartExperiment()}
-                      className="ec-btn ec-btn-primary !py-2 !text-xs font-bold flex-1 justify-center disabled:opacity-40"
-                    >
-                      <Play size={13} />
-                      <span>{t("workbench.startExperiment")}</span>
-                    </button>
-                  )}
-                </div>
+                {effectiveChannelState === "Running" || effectiveChannelState === "Armed" ? (
+                  <button
+                    type="button"
+                    data-testid="workbench-stop-btn"
+                    disabled={busy || !activeChannel}
+                    onClick={() => activeChannel && void handleStopChannel(activeChannel.channel_id)}
+                    className="ec-btn !py-2 !text-xs font-bold w-full justify-center !border-red-500 !bg-red-600 !text-white hover:!bg-red-700"
+                  >
+                    <Square size={13} />
+                    <span>{t("workbench.stopExperiment")}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="workbench-start-btn"
+                    disabled={busy || !safetyReport.ok || !activeChannel}
+                    onClick={() => void handleStartExperiment()}
+                    className="ec-btn ec-btn-primary !py-2 !text-xs font-bold w-full justify-center disabled:opacity-40"
+                  >
+                    <Play size={13} />
+                    <span>{t("workbench.startExperiment")}</span>
+                  </button>
+                )}
               </div>
             </>
           )}
@@ -1683,101 +1808,104 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
 
         {/* Zone 3: Right Full-Size Digital Meters & Live ECharts Viewport */}
         <section className="flex-1 min-w-0 flex flex-col overflow-hidden p-3.5 gap-3">
-          {/* 5 High-Contrast Monospace Digital Meter Cards */}
-          <div
-            data-testid="workbench-digital-meters"
-            className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2 shrink-0"
-          >
-            <div
-              className="ec-panel rounded-lg border px-3 py-2"
-              style={{ borderColor: "var(--ec-border)" }}
-            >
-              <div className="text-[10px] flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
-                <Zap size={11} />
-                <span>{t("workbench.meterEwe")}</span>
-              </div>
-              <div className="text-lg font-bold font-mono tabular-nums mt-0.5 truncate">
-                {meterEweV !== null && Number.isFinite(meterEweV)
-                  ? meterEweV.toFixed(4)
-                  : "—"}
-                <span className="text-[11px] font-normal ml-1" style={{ color: "var(--ec-text-muted)" }}>
-                  V
-                </span>
-              </div>
-            </div>
+          {/* 4 High-Contrast Large Digital Meters (+ dynamic 5th Q/Cycle for cycling techniques) */}
+          {(() => {
+            const upperTech = (activeDatasetTech || "").toUpperCase();
+            const showChargeCycle =
+              upperTech.includes("GCD") ||
+              upperTech.includes("GCPL") ||
+              upperTech.includes("GITT") ||
+              upperTech.includes("MODULO") ||
+              upperTech === "CP" ||
+              upperTech === "CA";
+            return (
+              <div
+                data-testid="workbench-digital-meters"
+                className={`grid grid-cols-2 gap-2.5 shrink-0 ${
+                  showChargeCycle ? "xl:grid-cols-5" : "xl:grid-cols-4"
+                }`}
+              >
+                <div className="ec-surface-soft px-3.5 py-2.5">
+                  <div className="text-[10px] flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                    <Zap size={11} />
+                    <span>{t("workbench.meterEwe")}</span>
+                  </div>
+                  <div className="text-xl font-bold font-mono tabular-nums mt-0.5 truncate">
+                    {meterEweV !== null && Number.isFinite(meterEweV)
+                      ? meterEweV.toFixed(4)
+                      : "—"}
+                    <span className="text-xs font-normal ml-1" style={{ color: "var(--ec-text-muted)" }}>
+                      V
+                    </span>
+                  </div>
+                </div>
 
-            <div
-              className="ec-panel rounded-lg border px-3 py-2"
-              style={{ borderColor: "var(--ec-border)" }}
-            >
-              <div className="text-[10px] flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
-                <Activity size={11} />
-                <span>{t("workbench.meterCurrent")}</span>
-              </div>
-              <div className="text-lg font-bold font-mono tabular-nums mt-0.5 truncate">
-                {meterCurrentFmt.value}
-                <span className="text-[11px] font-normal ml-1" style={{ color: "var(--ec-text-muted)" }}>
-                  {meterCurrentFmt.unit}
-                </span>
-              </div>
-            </div>
+                <div className="ec-surface-soft px-3.5 py-2.5">
+                  <div className="text-[10px] flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                    <Activity size={11} />
+                    <span>{t("workbench.meterCurrent")}</span>
+                  </div>
+                  <div className="text-xl font-bold font-mono tabular-nums mt-0.5 truncate">
+                    {meterCurrentFmt.value}
+                    <span className="text-xs font-normal ml-1" style={{ color: "var(--ec-text-muted)" }}>
+                      {meterCurrentFmt.unit}
+                    </span>
+                  </div>
+                </div>
 
-            <div
-              className="ec-panel rounded-lg border px-3 py-2"
-              style={{ borderColor: "var(--ec-border)" }}
-            >
-              <div className="text-[10px] flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
-                <Layers size={11} />
-                <span>{t("workbench.meterChargeCycle")}</span>
-              </div>
-              <div className="text-lg font-bold font-mono tabular-nums mt-0.5 truncate">
-                {meterQMah !== null && Number.isFinite(meterQMah)
-                  ? `${meterQMah.toFixed(3)}`
-                  : "—"}
-                <span className="text-[11px] font-normal ml-1" style={{ color: "var(--ec-text-muted)" }}>
-                  mAh · #{meterCycle ?? 0}
-                </span>
-              </div>
-            </div>
+                {showChargeCycle && (
+                  <div
+                    data-testid="workbench-meter-charge-cycle"
+                    className="ec-surface-soft px-3.5 py-2.5"
+                  >
+                    <div className="text-[10px] flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                      <Layers size={11} />
+                      <span>{t("workbench.meterChargeCycle")}</span>
+                    </div>
+                    <div className="text-xl font-bold font-mono tabular-nums mt-0.5 truncate">
+                      {meterQMah !== null && Number.isFinite(meterQMah)
+                        ? `${meterQMah.toFixed(3)}`
+                        : "—"}
+                      <span className="text-[11px] font-normal ml-1" style={{ color: "var(--ec-text-muted)" }}>
+                        mAh · #{meterCycle ?? 0}
+                      </span>
+                    </div>
+                  </div>
+                )}
 
-            <div
-              className="ec-panel rounded-lg border px-3 py-2"
-              style={{ borderColor: "var(--ec-border)" }}
-            >
-              <div className="text-[10px] flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
-                <Clock size={11} />
-                <span>{t("workbench.meterElapsed")}</span>
-              </div>
-              <div className="text-lg font-bold font-mono tabular-nums mt-0.5 truncate">
-                {formatElapsedClock(meterElapsed)}
-              </div>
-            </div>
+                <div className="ec-surface-soft px-3.5 py-2.5">
+                  <div className="text-[10px] flex items-center gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                    <Clock size={11} />
+                    <span>{t("workbench.meterElapsed")}</span>
+                  </div>
+                  <div className="text-xl font-bold font-mono tabular-nums mt-0.5 truncate">
+                    {formatElapsedClock(meterElapsed)}
+                  </div>
+                </div>
 
-            <div
-              className="ec-panel rounded-lg border px-3 py-2 col-span-2 sm:col-span-1"
-              style={{ borderColor: "var(--ec-border)" }}
-            >
-              <div className="text-[10px] flex items-center justify-between gap-1" style={{ color: "var(--ec-text-muted)" }}>
-                <span>{t("workbench.meterPoints")}</span>
-                <span className="px-1.5 py-0 rounded text-[9px] font-mono border" style={{ borderColor: "var(--ec-border)" }}>
-                  {getSourceBadgeText(meterSource, t)}
-                </span>
+                <div className="ec-surface-soft px-3.5 py-2.5">
+                  <div className="text-[10px] flex items-center justify-between gap-1" style={{ color: "var(--ec-text-muted)" }}>
+                    <span>{t("workbench.meterPoints")}</span>
+                    <span className="text-[9px] font-mono opacity-75">
+                      {getSourceBadgeText(meterSource, t)}
+                    </span>
+                  </div>
+                  <div className="text-xl font-bold font-mono tabular-nums mt-0.5 truncate">
+                    {meterPoints.toLocaleString()}
+                  </div>
+                </div>
               </div>
-              <div className="text-lg font-bold font-mono tabular-nums mt-0.5 truncate">
-                {meterPoints.toLocaleString()}
-              </div>
-            </div>
-          </div>
+            );
+          })()}
 
-          {/* Live Experiment Progress Bar */}
+          {/* Quiet Thin Live Experiment Progress Bar */}
           {showProgressBar && (
             <div
               data-testid="workbench-progress-bar"
-              className="ec-panel rounded-lg border px-3 py-2 space-y-1.5 shrink-0"
-              style={{ borderColor: "var(--ec-border)" }}
+              className="ec-surface-soft px-3 py-1.5 space-y-1 shrink-0"
             >
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-                <span className="font-semibold">
+                <span className="font-medium">
                   {t("workbench.progressStep")} {currentStepIdx + 1}/{totalSteps} · {activeDatasetTech}
                 </span>
                 <span style={{ color: "var(--ec-text-muted)" }}>
@@ -1785,101 +1913,43 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                   {formatDurationHuman(etaSeconds)}
                 </span>
               </div>
-              <div className="h-2 rounded-full overflow-hidden bg-black/20">
+              <div className="h-1.5 rounded-full overflow-hidden bg-black/20">
                 <div
                   className="h-full transition-all duration-300"
                   style={{
                     width: `${Math.max(2, Math.min(100, progressPct))}%`,
                     backgroundColor:
-                      effectiveChannelState === "Paused" ? "#F59E0B" : "#10B981",
+                      effectiveChannelState === "Paused" ? "var(--ec-warning)" : "var(--ec-running)",
                   }}
                 />
               </div>
             </div>
           )}
 
-          {/* Completion Banner */}
-          {showCompletedBanner && (
-            <div
-              data-testid="workbench-completion-banner"
-              className="rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0"
-              style={{
-                backgroundColor: "rgba(59, 130, 246, 0.14)",
-                borderColor: "rgba(59, 130, 246, 0.45)",
-              }}
-            >
-              <div className="flex items-center gap-2 min-w-0 text-xs">
-                <CheckCircle2 size={16} className="text-blue-500 shrink-0" />
-                <div className="min-w-0">
-                  <div className="font-bold text-blue-400">
-                    {lastCompletedEvent?.stopped_manually
-                      ? t("workbench.completedStoppedManually")
-                      : t("workbench.completedBannerTitle")}
-                    {lastCompletedEvent?.technique ? ` · ${lastCompletedEvent.technique}` : ""}
-                  </div>
-                  <div className="text-[11px] font-mono truncate" style={{ color: "var(--ec-text-muted)" }}>
-                    {formatElapsedClock(completedElapsed)} · {completedPoints.toLocaleString()} pts
-                    {completedFilePath ? ` · ${basenameOfPath(completedFilePath)}` : ""}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-1.5 shrink-0">
-                {completedFilePath && (
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenFolder(completedFilePath)}
-                    className="ec-btn !py-1 !px-2 !text-[11px]"
-                  >
-                    <FolderOpen size={12} />
-                    <span>{t("workbench.openFolder")}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  data-testid="workbench-completion-analyze-btn"
-                  onClick={() => onGoToAnalysis(completedDatasetId)}
-                  className="ec-btn ec-btn-primary !py-1 !px-3 !text-xs font-semibold"
-                >
-                  <span>{t("workbench.goToAnalysis")}</span>
-                  <ArrowRight size={13} />
-                </button>
-                <button
-                  type="button"
-                  onClick={onDismissCompletedEvent}
-                  className="ec-btn !p-1"
-                  aria-label={t("common.close")}
-                >
-                  <X size={12} />
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Central Full-Height Live ECharts Canvas + Toolbar */}
-          <div
-            className="ec-panel rounded-lg border flex-1 min-h-[260px] flex flex-col overflow-hidden"
-            style={{ borderColor: "var(--ec-border)" }}
-          >
+          {/* Central Full-Height Live ECharts Canvas + Quiet Single-Line Toolbar */}
+          <div className="ec-panel rounded-xl flex-1 min-h-[280px] flex flex-col overflow-hidden">
             <div
               className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b shrink-0 text-xs"
-              style={{ borderColor: "var(--ec-border)" }}
+              style={{ borderColor: "var(--ec-border-subtle)" }}
             >
               <div className="flex items-center gap-2 min-w-0">
-                <span className="font-mono font-semibold text-[11px] truncate">
+                <span className="font-mono font-medium text-[11px] truncate">
                   {activeDataset ? activeDataset.name : "—"}
                 </span>
                 {activeDataset && (
                   <span
-                    className="px-1.5 py-0.5 rounded text-[10px] font-mono border shrink-0"
-                    style={{ borderColor: "var(--ec-border)", color: "var(--ec-text-muted)" }}
+                    className="px-1.5 py-0.5 rounded text-[10px] font-mono shrink-0"
+                    style={{
+                      backgroundColor: "var(--ec-surface-elevated)",
+                      color: "var(--ec-text-muted)",
+                    }}
                   >
                     {activeDatasetTech}
                   </span>
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5 flex-wrap">
+              <div className="flex items-center gap-1 flex-wrap">
                 {datasets.length > 0 && (
                   <select
                     aria-label={t("workbench.historyFile")}
@@ -1902,8 +1972,8 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                   type="button"
                   data-testid="workbench-autofollow-btn"
                   onClick={onToggleAutoFollow}
-                  className={`ec-btn !py-0.5 !px-2 !text-[11px] ${
-                    autoFollowLive ? "ec-btn-primary" : ""
+                  className={`ec-btn ec-btn-ghost !py-0.5 !px-2 !text-[11px] ${
+                    autoFollowLive ? "!text-emerald-400" : ""
                   }`}
                 >
                   {autoFollowLive ? t("workbench.autoFollowOn") : t("workbench.autoFollowOff")}
@@ -1919,7 +1989,7 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                       end: 100,
                     });
                   }}
-                  className="ec-btn !py-0.5 !px-2 !text-[11px]"
+                  className="ec-btn ec-btn-ghost !py-0.5 !px-2 !text-[11px]"
                 >
                   <RotateCcw size={11} />
                   <span className="hidden sm:inline">{t("workbench.resetZoom")}</span>
@@ -1931,25 +2001,69 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                     setChartCleared(true);
                     setLiveSeries(null);
                   }}
-                  className="ec-btn !py-0.5 !px-2 !text-[11px]"
+                  className="ec-btn ec-btn-ghost !py-0.5 !px-2 !text-[11px]"
                 >
                   <span>{t("workbench.clearPlot")}</span>
                 </button>
-
-                {activeDatasetId && (
-                  <button
-                    type="button"
-                    onClick={() => onGoToAnalysis(activeDatasetId)}
-                    className="ec-btn !py-0.5 !px-2 !text-[11px]"
-                  >
-                    <span>{t("workbench.goToAnalysis")}</span>
-                    <ArrowRight size={11} />
-                  </button>
-                )}
               </div>
             </div>
 
             <div className="flex-1 min-h-0 relative">
+              {/* Floating Completion Capsule Pill (top-right inside chart area, never shifts layout) */}
+              {showCompletedBanner && (
+                <div
+                  data-testid="workbench-completion-banner"
+                  className="absolute top-3 right-3 z-20 inline-flex items-center gap-2 rounded-full pl-3 pr-1.5 py-1.5 shadow-xl border text-xs backdrop-blur-md"
+                  style={{
+                    backgroundColor: "color-mix(in srgb, var(--ec-surface-elevated) 92%, transparent)",
+                    borderColor: "var(--ec-completed)",
+                  }}
+                >
+                  <CheckCircle2 size={14} style={{ color: "var(--ec-completed)" }} className="shrink-0" />
+                  <span className="font-semibold whitespace-nowrap">
+                    {lastCompletedEvent?.stopped_manually
+                      ? t("workbench.completedStoppedManually")
+                      : t("workbench.completedBannerTitle")}
+                  </span>
+                  {completedFilePath && (
+                    <span
+                      className="hidden sm:inline text-[10px] font-mono max-w-[140px] truncate"
+                      style={{ color: "var(--ec-text-muted)" }}
+                      title={completedFilePath}
+                    >
+                      {basenameOfPath(completedFilePath)}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="workbench-completion-analyze-btn"
+                    onClick={() => onGoToAnalysis(completedDatasetId)}
+                    className="ec-btn ec-btn-primary !rounded-full !py-0.5 !px-2.5 !text-[11px] font-semibold"
+                  >
+                    <span>{t("workbench.goToAnalysis")}</span>
+                    <ArrowRight size={11} />
+                  </button>
+                  {completedFilePath && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenFolder(completedFilePath)}
+                      className="ec-btn ec-btn-ghost !rounded-full !p-1"
+                      title={t("workbench.openFolder")}
+                    >
+                      <FolderOpen size={12} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onDismissCompletedEvent}
+                    className="ec-btn ec-btn-ghost !rounded-full !p-1"
+                    aria-label={t("common.close")}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
+
               {liveSeries && liveSeries.series.x.length > 0 ? (
                 <EChartCanvas
                   chartId="live-workbench-chart"
@@ -1960,8 +2074,8 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                 />
               ) : (
                 <div className="h-full w-full flex flex-col items-center justify-center p-6 text-center gap-2">
-                  <Activity size={34} style={{ color: "var(--ec-text-muted)", opacity: 0.5 }} />
-                  <div className="text-sm font-semibold">
+                  <Activity size={32} style={{ color: "var(--ec-text-muted)", opacity: 0.45 }} />
+                  <div className="text-sm font-medium">
                     {t("workbench.liveChartEmptyTitle")}
                   </div>
                   <div className="text-xs max-w-md" style={{ color: "var(--ec-text-muted)" }}>

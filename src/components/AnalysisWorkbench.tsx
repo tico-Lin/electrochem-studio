@@ -212,20 +212,29 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = React.memo(({
 
   return (
     <div className="flex flex-col gap-2.5 p-2.5 text-xs">
-      {/* Module Selector Pills */}
-      <div className="flex flex-wrap gap-1">
-        {tabs.map((tb) => (
-          <button
-            key={tb.id}
-            type="button"
-            onClick={() => onChangeTab(tb.id)}
-            className={`ec-btn !px-2 !py-1 !text-[11px] ${
-              activeTab === tb.id ? "ec-btn-primary" : ""
-            }`}
-          >
-            {tb.label}
-          </button>
-        ))}
+      {/* Module Selector Segmented Strip */}
+      <div className="ec-segmented w-full flex-wrap">
+        {tabs.map((tb) => {
+          const active = activeTab === tb.id;
+          return (
+            <button
+              key={tb.id}
+              type="button"
+              onClick={() => onChangeTab(tb.id)}
+              className="flex-1 min-w-fit rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+              style={
+                active
+                  ? {
+                      backgroundColor: "var(--ec-surface-elevated)",
+                      color: "var(--ec-text)",
+                    }
+                  : { color: "var(--ec-text-muted)" }
+              }
+            >
+              {tb.label}
+            </button>
+          );
+        })}
       </div>
 
       {/* CV & Kinetics Controls */}
@@ -244,10 +253,7 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = React.memo(({
             />
           </div>
           {/* Optional Single-Cycle Peak Search Window & Minimum Distance */}
-          <div
-            className="ec-panel-elevated rounded-md border p-2 space-y-1.5"
-            style={{ borderColor: "var(--ec-border)" }}
-          >
+          <div className="ec-surface-soft p-2.5 space-y-1.5">
             <div className="text-[10px] font-semibold" style={{ color: "var(--ec-text-muted)" }}>
               {t("cv.searchWindowTitle")}
             </div>
@@ -437,8 +443,7 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = React.memo(({
           {onChangeGcdNormBasis && (
             <div
               data-testid="gcd-norm-toggle"
-              className="ec-panel-elevated rounded-md border p-2 space-y-1.5"
-              style={{ borderColor: "var(--ec-border)" }}
+              className="ec-surface-soft p-2.5 space-y-1.5"
             >
               <div className="text-[10px] font-semibold" style={{ color: "var(--ec-text-muted)" }}>
                 {t("gcd.normBasisLabel")}

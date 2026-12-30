@@ -6,6 +6,7 @@
   --ec-surface: #11141b;
   --ec-surface-elevated: #191e28;
   --ec-border: #272e3d;
+  --ec-border-subtle: color-mix(in srgb, var(--ec-border) 55%, transparent);
   --ec-text: #f1f5f9;
   --ec-text-muted: #94a3b8;
   --ec-accent: #38bdf8;
@@ -20,6 +21,10 @@
   --ec-trace-3: #d97706;
   --ec-trace-4: #7c3aed;
   --ec-trace-5: #059669;
+  --ec-running: #10b981;
+  --ec-completed: #0ea5e9;
+  --ec-danger: #ef4444;
+  --ec-warning: #f59e0b;
 }
 
 html,
@@ -40,28 +45,37 @@ body,
 
 .ec-panel {
   background-color: var(--ec-surface);
-  border-color: var(--ec-border);
+  border-color: var(--ec-border-subtle);
   color: var(--ec-text);
 }
 
 .ec-panel-elevated {
   background-color: var(--ec-surface-elevated);
-  border-color: var(--ec-border);
+  border-color: var(--ec-border-subtle);
+  color: var(--ec-text);
+}
+
+/* Soft tonal surface card — avoids nested solid box-in-box borders */
+.ec-surface-soft {
+  background-color: color-mix(in srgb, var(--ec-surface-elevated) 72%, transparent);
+  border-radius: 10px;
   color: var(--ec-text);
 }
 
 .ec-input {
   background-color: var(--ec-bg);
-  border: 1px solid var(--ec-border);
+  border: 1px solid var(--ec-border-subtle);
   color: var(--ec-text);
   border-radius: 6px;
   padding: 4px 8px;
   font-size: 12px;
+  transition: border-color 120ms ease;
 }
 
 .ec-input:focus {
-  outline: 1px solid var(--ec-accent);
+  outline: none;
   border-color: var(--ec-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ec-accent) 35%, transparent);
 }
 
 .ec-btn {
@@ -74,28 +88,51 @@ body,
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  border: 1px solid var(--ec-border);
-  background-color: var(--ec-surface-elevated);
+  border: 1px solid transparent;
+  background-color: color-mix(in srgb, var(--ec-surface-elevated) 85%, transparent);
   color: var(--ec-text);
-  transition: opacity 120ms ease, border-color 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 
 .ec-btn:hover:not(:disabled) {
-  border-color: var(--ec-accent);
+  background-color: var(--ec-surface-elevated);
+  border-color: var(--ec-border);
+}
+
+.ec-btn-ghost {
+  background-color: transparent;
+  border-color: transparent;
+}
+
+.ec-btn-ghost:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--ec-surface-elevated) 80%, transparent);
+  border-color: transparent;
 }
 
 .ec-btn:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: not-allowed;
 }
 
 .ec-btn-primary {
   background-color: var(--ec-accent);
   color: var(--ec-accent-fg);
-  border-color: var(--ec-accent);
+  border-color: transparent;
   font-weight: 600;
 }
 
 .ec-btn-primary:hover:not(:disabled) {
   opacity: 0.92;
+  background-color: var(--ec-accent);
+  border-color: transparent;
+}
+
+/* Segmented control pill container */
+.ec-segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background-color: color-mix(in srgb, var(--ec-bg) 82%, var(--ec-surface-elevated));
 }

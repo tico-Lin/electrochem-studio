@@ -333,8 +333,8 @@ describe("v1.4.0 Commercial Features & UX Regression Suite", () => {
 
     expect(readAutosaveSnapshot()?.project.datasets.length).toBe(1);
     const appHtml = renderHtml(<App />);
-    expect(appHtml).toContain("ribbon-open-project-btn");
-    expect(appHtml).toContain("ribbon-save-project-btn");
+    expect(appHtml).toContain("ribbon-system-menu-btn");
+    expect(appHtml).toContain("welcome-open-project-btn");
     expect(appHtml).toContain("autosave-recovery-banner");
     expect(appHtml).toContain("autosave-restore-btn");
     expect(appHtml).toContain("autosave-reset-btn");

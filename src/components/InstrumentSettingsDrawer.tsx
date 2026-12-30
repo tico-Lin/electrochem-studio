@@ -413,6 +413,15 @@ export const InstrumentSettingsDrawer: React.FC<InstrumentSettingsDrawerProps> =
               </div>
             )}
           </section>
+
+          {/* Open-Source Zero-Proprietary-DLL Notice (moved out of main LiveWorkbench) */}
+          <footer
+            data-testid="settings-open-source-footer"
+            className="text-[11px] leading-relaxed pt-3 border-t"
+            style={{ borderColor: "var(--ec-border-subtle)", color: "var(--ec-text-muted)" }}
+          >
+            {t("workbench.openSourceNote")}
+          </footer>
         </div>
       </div>
     </div>

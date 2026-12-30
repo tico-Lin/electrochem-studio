@@ -280,7 +280,7 @@ describe("v1.5.1 Collapsible Diagnostic Log & Performance Telemetry Console", ()
 
     const report = formatDiagnosticLogText(sampleLogs);
     expect(report).toContain("ElectroChem Studio");
-    expect(report).toContain("1.5.1");
+    expect(report).toContain("1.9.0");
     expect(report).toContain("Performance Summary (Timed Operations)");
     expect(report).toContain("GCD");
     expect(report).toContain("Autolab SDK DLL not found");
@@ -306,8 +306,7 @@ describe("v1.5.1 Collapsible Diagnostic Log & Performance Telemetry Console", ()
         </ThemeProvider>
       </I18nProvider>
     );
-    expect(ribbonHtml).toContain('data-testid="ribbon-logs-btn"');
-    expect(ribbonHtml).toContain('data-testid="ribbon-logs-error-badge"');
-    expect(ribbonHtml).toContain(">3<");
+    expect(ribbonHtml).toContain('data-testid="quiet-top-ribbon"');
+    expect(ribbonHtml).not.toContain('data-testid="ribbon-logs-btn"');
   });
 });

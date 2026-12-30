@@ -105,6 +105,7 @@ describe("v1.5.0 Extensible 4-Language i18n & Missing-Key Fallback", () => {
               onToggleLeft={vi.fn()}
               onToggleRight={vi.fn()}
               hasActiveDataset={false}
+              initialSystemMenuOpen={true}
             />
           </ThemeProvider>
         </I18nProvider>

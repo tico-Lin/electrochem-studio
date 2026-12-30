@@ -3,9 +3,10 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   AlertTriangle,
   FolderSearch,
+  Palette,
   RotateCcw,
+  ScrollText,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
   UploadCloud,
 } from "lucide-react";
@@ -15,6 +16,8 @@ import { ProjectExplorer } from "./components/ProjectExplorer";
 import { PlotDeck } from "./components/PlotDeck";
 import { AnalysisWorkbench } from "./components/AnalysisWorkbench";
 import { InspectorPanel } from "./components/InspectorPanel";
+import { StyleExportPanel } from "./components/StyleExportPanel";
+import { WelcomeEmptyState } from "./components/WelcomeEmptyState";
 import { MobileNav, type MobileTab } from "./components/MobileNav";
 import { ThemeStudioModal } from "./components/ThemeStudioModal";
 import { ExportModal } from "./components/ExportModal";
@@ -36,7 +39,7 @@ import { useI18n } from "./i18n";
 
 export { EMPTY_RESULTS, mergeDefaultCycles, shouldIgnoreGlobalShortcut };
 
-type RightPanelTab = "analyze" | "inspect";
+type RightPanelTab = "analyze" | "style";
 
 export const App: React.FC = () => {
   const { t } = useI18n();
@@ -44,7 +47,7 @@ export const App: React.FC = () => {
   // Top-level workspace mode: Analysis Studio vs Independent Full-Page Live Workbench
   const [workspaceView, setWorkspaceView] = useState<WorkspaceViewMode>("analysis");
 
-  // Desktop collapsible panels + right-panel 2-tab switcher (zero nested scrollbars!) + iOS mobile tab
+  // Desktop collapsible panels + right-panel 2-tab switcher (Analysis & Params | Style & Export)
   const [leftOpen, setLeftOpen] = useState(true);
   const [rightOpen, setRightOpen] = useState(true);
   const [rightTab, setRightTab] = useState<RightPanelTab>("analyze");
@@ -148,9 +151,15 @@ export const App: React.FC = () => {
     if (paths.length > 0) void ws.loadFilePaths(paths);
   };
 
+  const hasWorkspaceData = ws.datasets.length > 0 || ws.chains.length > 0;
+  const activeContextLabel =
+    workspaceView === "live"
+      ? inst.liveNowPlaying?.datasetName ?? inst.halStatus.capabilities?.model ?? null
+      : ws.activeChain?.name ?? ws.activeDataset?.name ?? null;
+
   // Sync mobile tab selection with right-panel tab
   const effectiveRightTab: RightPanelTab =
-    mobileTab === "inspect" ? "inspect" : mobileTab === "analyze" ? "analyze" : rightTab;
+    mobileTab === "inspect" ? "style" : mobileTab === "analyze" ? "analyze" : rightTab;
 
   return (
     <div
@@ -179,17 +188,20 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Zone 1: Compact Top Ribbon */}
+      {/* Zone 1: Quiet 46px Top Header */}
       <TopRibbon
         workspaceView={workspaceView}
         onChangeWorkspaceView={setWorkspaceView}
         liveCompletedBadge={Boolean(inst.lastCompletedEvent)}
+        activeContextLabel={activeContextLabel}
+        connectedModelLabel={inst.halStatus.capabilities?.model ?? null}
         onImport={() => void ws.handleImportFiles()}
         onOpenProject={() => void ws.handleOpenProject()}
         onSaveProject={() => void ws.handleSaveProject()}
         onOpenWizard={() => setWizardModalOpen(true)}
         onLoadDemo={() => void ws.handleLoadDemo()}
         onOpenExport={() => setExportModalOpen(true)}
+        onOpenBatchExport={() => setExportModalOpen(true)}
         onOpenThemeStudio={() => setThemeModalOpen(true)}
         liveInstrumentActive={inst.liveInstrumentActive}
         halConnected={inst.halConnected}
@@ -201,6 +213,7 @@ export const App: React.FC = () => {
         onToggleLogs={() => setLogsOpen((v) => !v)}
         updateAvailable={Boolean(updater.checkResult?.update_available)}
         latestVersion={updater.checkResult?.latest_version ?? null}
+        currentVersion={updater.settings.current_version}
         onOpenUpdater={() => setUpdaterModalOpen(true)}
         leftOpen={leftOpen}
         rightOpen={rightOpen}
@@ -355,8 +368,17 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Main Responsive Workspace (Desktop 4-Zone / iOS Adaptive Tabbed View) */}
+      {/* Main Responsive Workspace (Desktop Quiet Layout / Zero-File Welcome / iOS Adaptive) */}
       <main className={`flex-1 flex overflow-hidden min-h-0 ${workspaceView === "live" ? "hidden" : ""}`}>
+        {!hasWorkspaceData ? (
+          <WelcomeEmptyState
+            onImportFiles={() => void ws.handleImportFiles()}
+            onEnterLiveWorkbench={() => setWorkspaceView("live")}
+            onLoadDemo={() => void ws.handleLoadDemo()}
+            onOpenProject={() => void ws.handleOpenProject()}
+          />
+        ) : (
+        <>
         {/* Zone 2: Collapsible Left Project Explorer */}
         <div
           className={`${
@@ -411,6 +433,7 @@ export const App: React.FC = () => {
               ws.setActiveId(did);
             }}
             gcdNormBasis={ws.gcdNormBasis}
+            onChangeGcdNormBasis={ws.setGcdNormBasis}
             activeCycleValue={ws.activeCycleVal}
             onChangeActiveCycle={(cyc) => {
               if (ws.activeId) ws.handleSelectDatasetCycle(ws.activeId, cyc);
@@ -461,7 +484,7 @@ export const App: React.FC = () => {
           />
         </section>
 
-        {/* Zone 4: Collapsible Right Inspector with Unified 2-Tab Header (Zero Nested Scrollbars) */}
+        {/* Zone 4: Collapsible Right Panel — 2 Quiet Tabs (Analysis & Params | Style & Export) */}
         <aside
           data-testid="right-workspace-panel"
           className={`${
@@ -469,107 +492,125 @@ export const App: React.FC = () => {
           } md:flex flex-col ec-panel border-l shrink-0 overflow-hidden ${
             rightOpen ? "md:w-80 lg:w-96" : "md:w-0 md:hidden"
           }`}
+          style={{ borderColor: "var(--ec-border-subtle)" }}
         >
-          {/* Clean Top 2-Tab Switcher: Analyze & Model | Parameters & Diagnostics */}
           <div
             role="tablist"
             data-testid="right-panel-tabs"
-            className="hidden md:grid grid-cols-2 border-b shrink-0 p-1 gap-1"
-            style={{
-              borderColor: "var(--ec-border)",
-              backgroundColor: "var(--ec-surface-elevated)",
-            }}
+            className="hidden md:flex items-center p-1.5 border-b shrink-0"
+            style={{ borderColor: "var(--ec-border-subtle)" }}
           >
-            <button
-              type="button"
-              role="tab"
-              data-testid="right-tab-analyze"
-              aria-selected={effectiveRightTab === "analyze"}
-              onClick={() => setRightTab("analyze")}
-              className={`ec-btn !py-1.5 !px-2 !text-[11px] justify-center ${
-                effectiveRightTab === "analyze" ? "ec-btn-primary" : ""
-              }`}
-            >
-              <Sparkles size={12} />
-              <span className="truncate">{t("panel.analyzeTab")}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              data-testid="right-tab-inspect"
-              aria-selected={effectiveRightTab === "inspect"}
-              onClick={() => setRightTab("inspect")}
-              className={`ec-btn !py-1.5 !px-2 !text-[11px] justify-center relative ${
-                effectiveRightTab === "inspect" ? "ec-btn-primary" : ""
-              }`}
-            >
-              <SlidersHorizontal size={12} />
-              <span className="truncate">{t("panel.inspectTab")}</span>
-              {ws.diagnosticAlertLevel && (
-                <span
-                  data-testid="diagnostic-alert-dot"
-                  className="inline-block w-2 h-2 rounded-full shrink-0"
-                  style={{
-                    backgroundColor:
-                      ws.diagnosticAlertLevel === "error" ? "#EF4444" : "#F59E0B",
-                  }}
-                />
-              )}
-            </button>
+            <div className="ec-segmented w-full">
+              <button
+                type="button"
+                role="tab"
+                data-testid="right-tab-analyze"
+                aria-selected={effectiveRightTab === "analyze"}
+                onClick={() => setRightTab("analyze")}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-md py-1 px-2 text-[11px] font-medium cursor-pointer transition-colors"
+                style={
+                  effectiveRightTab === "analyze"
+                    ? { backgroundColor: "var(--ec-surface-elevated)", color: "var(--ec-text)" }
+                    : { color: "var(--ec-text-muted)" }
+                }
+              >
+                <SlidersHorizontal size={12} />
+                <span className="truncate">{t("panel.analyzeParamsTab")}</span>
+                {ws.diagnosticAlertLevel && (
+                  <span
+                    data-testid="diagnostic-alert-dot"
+                    className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{
+                      backgroundColor:
+                        ws.diagnosticAlertLevel === "error" ? "var(--ec-danger)" : "var(--ec-warning)",
+                    }}
+                  />
+                )}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="right-tab-style"
+                aria-selected={effectiveRightTab === "style"}
+                onClick={() => setRightTab("style")}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-md py-1 px-2 text-[11px] font-medium cursor-pointer transition-colors"
+                style={
+                  effectiveRightTab === "style"
+                    ? { backgroundColor: "var(--ec-surface-elevated)", color: "var(--ec-text)" }
+                    : { color: "var(--ec-text-muted)" }
+                }
+              >
+                <Palette size={12} />
+                <span className="truncate">{t("panel.styleExportTab")}</span>
+              </button>
+            </div>
           </div>
 
-          {/* Single Full-Height Scroll Region (No 58%/42% Dual Scrollbar) */}
           <div className="flex-1 min-h-0 overflow-y-auto">
             {effectiveRightTab === "analyze" ? (
-              <AnalysisWorkbench
-                activeTab={ws.analysisTab}
-                onChangeTab={(tab) => {
-                  ws.setActiveChainId(null);
-                  ws.handleChangeAnalysisTab(tab);
-                }}
-                activeDataset={ws.activeDataset}
-                selectedCvCount={ws.cvTargetIds.length}
-                busy={ws.busy}
-                results={ws.results}
-                gcdNormBasis={ws.gcdNormBasis}
-                onChangeGcdNormBasis={ws.setGcdNormBasis}
-                recomputeSignal={ws.recomputeSignal}
-                eisUndoSignal={ws.eisUndoSignal}
-                eisCircuitExpr={ws.activeEisCircuit}
-                onChangeEisCircuitExpr={ws.handleChangeEisCircuitExpr}
-                eisRecommendation={ws.activeEisRec}
-                eisInitialGuess={ws.activeEisGuess}
-                onCvAutoPeaks={ws.handleCvAutoPeaks}
-                onCvDunn={ws.handleCvDunn}
-                onCvKinetics={ws.handleCvKinetics}
-                onCvTrasattiEcsa={ws.handleCvTrasattiEcsa}
-                onGcdAnalyze={ws.handleGcdAnalyze}
-                onEisLinKk={ws.handleEisLinKk}
-                onEisRecommend={ws.handleEisRecommend}
-                onEisEstimateGuess={ws.handleEisEstimateGuess}
-                onEisFit={ws.handleEisFit}
-                onEisDrt={ws.handleEisDrt}
-                onLsvAnalyze={ws.handleLsvAnalyze}
-                onGittAnalyze={ws.handleGittAnalyze}
-              />
+              <div className="divide-y" style={{ borderColor: "var(--ec-border-subtle)" }}>
+                <AnalysisWorkbench
+                  activeTab={ws.analysisTab}
+                  onChangeTab={(tab) => {
+                    ws.setActiveChainId(null);
+                    ws.handleChangeAnalysisTab(tab);
+                  }}
+                  activeDataset={ws.activeDataset}
+                  selectedCvCount={ws.cvTargetIds.length}
+                  busy={ws.busy}
+                  results={ws.results}
+                  gcdNormBasis={ws.gcdNormBasis}
+                  onChangeGcdNormBasis={ws.setGcdNormBasis}
+                  recomputeSignal={ws.recomputeSignal}
+                  eisUndoSignal={ws.eisUndoSignal}
+                  eisCircuitExpr={ws.activeEisCircuit}
+                  onChangeEisCircuitExpr={ws.handleChangeEisCircuitExpr}
+                  eisRecommendation={ws.activeEisRec}
+                  eisInitialGuess={ws.activeEisGuess}
+                  onCvAutoPeaks={ws.handleCvAutoPeaks}
+                  onCvDunn={ws.handleCvDunn}
+                  onCvKinetics={ws.handleCvKinetics}
+                  onCvTrasattiEcsa={ws.handleCvTrasattiEcsa}
+                  onGcdAnalyze={ws.handleGcdAnalyze}
+                  onEisLinKk={ws.handleEisLinKk}
+                  onEisRecommend={ws.handleEisRecommend}
+                  onEisEstimateGuess={ws.handleEisEstimateGuess}
+                  onEisFit={ws.handleEisFit}
+                  onEisDrt={ws.handleEisDrt}
+                  onLsvAnalyze={ws.handleLsvAnalyze}
+                  onGittAnalyze={ws.handleGittAnalyze}
+                />
+                <InspectorPanel
+                  dataset={ws.activeDataset}
+                  results={ws.results}
+                  gcdNormBasis={ws.gcdNormBasis}
+                  paramsDirty={ws.activeParamsDirty}
+                  onUpdateMetadata={(m) => void ws.handleUpdateMetadata(m)}
+                  onRecompute={ws.triggerRecompute}
+                  onJumpToGcdTable={() => {
+                    ws.setActiveChainId(null);
+                    ws.setAnalysisTab("gcd");
+                    ws.setActiveSubTab("table");
+                    setMobileTab("plot");
+                  }}
+                />
+              </div>
             ) : (
-              <InspectorPanel
-                dataset={ws.activeDataset}
-                results={ws.results}
-                gcdNormBasis={ws.gcdNormBasis}
-                paramsDirty={ws.activeParamsDirty}
-                onUpdateMetadata={(m) => void ws.handleUpdateMetadata(m)}
-                onRecompute={ws.triggerRecompute}
-                onJumpToGcdTable={() => {
-                  ws.setActiveChainId(null);
-                  ws.setAnalysisTab("gcd");
-                  ws.setActiveSubTab("table");
-                  setMobileTab("plot");
-                }}
+              <StyleExportPanel
+                displayUnits={ws.displayUnits}
+                onChangeDisplayUnits={ws.setDisplayUnits}
+                hasActiveDataset={ws.activeDataset !== null}
+                selectedCount={ws.selectedIds.length}
+                onOpenThemeStudio={() => setThemeModalOpen(true)}
+                onOpenExport={() => setExportModalOpen(true)}
+                onOpenWizard={() => setWizardModalOpen(true)}
+                onExportWysiwyg={ws.handleWysiwygExport}
               />
             )}
           </div>
         </aside>
+        </>
+        )}
       </main>
 
       {/* Collapsible Bottom Diagnostic LOG & Performance Telemetry Drawer (0px footprint when closed) */}
@@ -581,8 +622,40 @@ export const App: React.FC = () => {
         onExport={appLogs.exportLogs}
       />
 
+      {/* Quiet Bottom-Right Floating LOG Pill (zero vertical layout height when closed) */}
+      {!logsOpen && (
+        <button
+          type="button"
+          data-testid="bottom-log-pill"
+          onClick={() => setLogsOpen(true)}
+          title={t("logs.title")}
+          className="fixed bottom-3 right-3 z-30 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-mono cursor-pointer shadow-md border transition-opacity opacity-75 hover:opacity-100"
+          style={{
+            backgroundColor: "var(--ec-surface-elevated)",
+            borderColor: "var(--ec-border-subtle)",
+            color: "var(--ec-text-muted)",
+          }}
+        >
+          <ScrollText size={11} />
+          <span>{t("logs.pillLabel")}</span>
+          {appLogs.errorCount > 0 ? (
+            <span
+              data-testid="bottom-log-error-dot"
+              className="inline-block w-1.5 h-1.5 rounded-full"
+              style={{ backgroundColor: "var(--ec-danger)" }}
+            />
+          ) : appLogs.warnCount > 0 ? (
+            <span
+              data-testid="bottom-log-warn-dot"
+              className="inline-block w-1.5 h-1.5 rounded-full"
+              style={{ backgroundColor: "var(--ec-warning)" }}
+            />
+          ) : null}
+        </button>
+      )}
+
       {/* iOS / Mobile Adaptive Bottom Navigation */}
-      {workspaceView === "analysis" && (
+      {workspaceView === "analysis" && hasWorkspaceData && (
         <MobileNav activeTab={mobileTab} onChangeTab={setMobileTab} />
       )}
 

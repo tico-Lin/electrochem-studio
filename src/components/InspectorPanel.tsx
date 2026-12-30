@@ -91,14 +91,26 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
     );
   };
 
+  const hasMetrics = Boolean(
+    results.dunn ||
+      (results.kinetics && results.kinetics.length > 0) ||
+      results.trasatti ||
+      results.ecsa ||
+      (results.gcd && results.gcd.cycles.length > 0) ||
+      results.linKk ||
+      results.circuitFit ||
+      results.drt ||
+      results.lsv ||
+      results.gitt
+  );
+
   return (
     <div className="p-2.5 space-y-3 text-xs overflow-y-auto">
       {/* Parameters-Changed Recompute Banner */}
       {paramsDirty && onRecompute && (
         <div
-          className="rounded-md border p-2 flex flex-col gap-1.5"
+          className="rounded-lg p-2.5 flex flex-col gap-1.5"
           style={{
-            borderColor: "#F59E0B",
             backgroundColor: "rgba(245, 158, 11, 0.12)",
           }}
         >
@@ -117,7 +129,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
         </div>
       )}
 
-      {/* 1. Computed Metrics Section */}
+      {/* 1. Computed Metrics Section (only rendered when relevant metrics exist) */}
+      {hasMetrics && (
       <section className="space-y-1.5">
         <div
           className="text-[10px] font-semibold uppercase tracking-wider"
@@ -128,7 +141,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
 
         {/* Dunn's Summary */}
         {results.dunn && (
-          <div className="ec-panel-elevated rounded-md border p-2 space-y-1">
+          <div className="ec-surface-soft p-2.5 space-y-1">
             <div className="font-semibold flex items-center gap-1">
               <span>
                 {t("deck.cv.dunn")} (R² = {results.dunn.mean_r2.toFixed(4)})
@@ -163,7 +176,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
 
         {/* Kinetics b-value / RS / Laviron / Nicholson */}
         {results.kinetics && results.kinetics.length > 0 && (
-          <div className="ec-panel-elevated rounded-md border p-2 space-y-1.5">
+          <div className="ec-surface-soft p-2.5 space-y-1.5">
             {results.kinetics.map((g) => (
               <div key={g.group} className="space-y-0.5 font-mono text-[11px]">
                 <div className="font-sans font-semibold flex items-center gap-1">
@@ -212,7 +225,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
 
         {/* Trasatti & ECSA */}
         {(results.trasatti || results.ecsa) && (
-          <div className="ec-panel-elevated rounded-md border p-2 font-mono text-[11px] space-y-0.5">
+          <div className="ec-surface-soft p-2.5 font-mono text-[11px] space-y-0.5">
             {results.trasatti && (
               <div>
                 Trasatti: q_tot={results.trasatti.q_total_c.toExponential(2)} C, Outer=
@@ -230,7 +243,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
 
         {/* GCD Full Scrollable Cycle Summary (No 20-Row Truncation!) */}
         {results.gcd && results.gcd.cycles.length > 0 && (
-          <div className="ec-panel-elevated rounded-md border p-2 space-y-1.5">
+          <div className="ec-surface-soft p-2.5 space-y-1.5">
             <div className="flex items-center justify-between gap-1">
               <span className="font-semibold flex items-center gap-1">
                 <span>
@@ -397,7 +410,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
 
         {/* EIS Lin-KK, Circuit Fit & DRT */}
         {results.linKk && (
-          <div className="ec-panel-elevated rounded-md border p-2 font-mono text-[11px] flex items-center gap-1 flex-wrap">
+          <div className="ec-surface-soft p-2.5 font-mono text-[11px] flex items-center gap-1 flex-wrap">
             <span className="font-sans font-semibold">
               {results.linKk.is_valid ? t("eis.validKk") : t("eis.invalidKk")}
             </span>{" "}
@@ -413,7 +426,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
           </div>
         )}
         {results.circuitFit && (
-          <div className="ec-panel-elevated rounded-md border p-2 space-y-1">
+          <div className="ec-surface-soft p-2.5 space-y-1">
             <div className="font-semibold font-mono text-[11px]">
               {results.circuitFit.circuit} (RMS {results.circuitFit.rms_rel_error_pct.toFixed(2)}%)
             </div>
@@ -430,7 +443,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
           </div>
         )}
         {results.drt && (
-          <div className="ec-panel-elevated rounded-md border p-2 font-mono text-[11px] flex items-center gap-1">
+          <div className="ec-surface-soft p-2.5 font-mono text-[11px] flex items-center gap-1">
             <span>
               DRT: R_∞={results.drt.r_inf_ohm.toFixed(2)} Ω · {t("cv.peaksFound")}:{" "}
               {results.drt.peaks.length}
@@ -447,7 +460,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
 
         {/* LSV / Tafel */}
         {results.lsv && (
-          <div className="ec-panel-elevated rounded-md border p-2 font-mono text-[11px] space-y-0.5">
+          <div className="ec-surface-soft p-2.5 font-mono text-[11px] space-y-0.5">
             <div>
               {t("lsv.tafelSlope")}: <strong>{results.lsv.tafel_slope_mv_dec.toFixed(2)}</strong>{" "}
               (R²={results.lsv.tafel_r_squared.toFixed(4)})
@@ -470,7 +483,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
 
         {/* GITT */}
         {results.gitt && (
-          <div className="ec-panel-elevated rounded-md border p-2 font-mono text-[11px] space-y-0.5">
+          <div className="ec-surface-soft p-2.5 font-mono text-[11px] space-y-0.5">
             <div>
               {t("transient.meanD")}:{" "}
               <strong>{results.gitt.mean_d_chem_cm2_s.toExponential(3)}</strong>
@@ -481,6 +494,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
           </div>
         )}
       </section>
+      )}
 
       {/* 2. Structured 4-Language Automated Physical Validity Diagnostics */}
       <section className="space-y-1.5" data-testid="diagnostics-section">
@@ -506,7 +520,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
                 <div
                   key={`${d.code}-${idx}`}
                   data-testid={`diagnostic-item-${d.code}`}
-                  className="ec-panel-elevated rounded border p-2 space-y-1 text-[11px]"
+                  className="ec-surface-soft p-2.5 space-y-1 text-[11px]"
                 >
                   <div className="flex items-start gap-1.5">
                     {d.severity === "Warning" || d.severity === "Error" ? (
