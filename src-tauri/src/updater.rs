@@ -49,6 +49,8 @@ pub struct UpdateCheckResult {
     pub asset_download_url: Option<String>,
     pub asset_api_url: Option<String>,
     pub asset_sha256: Option<String>,
+    #[serde(default)]
+    pub sha256sums_url: Option<String>,
     pub signature: Option<String>,
     pub has_in_place_signature: bool,
     pub manifest_url: Option<String>,
@@ -170,6 +172,7 @@ pub fn parse_latest_json_manifest(current_version: &str, raw_json: &str) -> Resu
         asset_download_url: dl_url,
         asset_api_url: None,
         asset_sha256: sha256,
+        sha256sums_url: None,
         signature: sig,
         has_in_place_signature: has_sig,
         manifest_url: Some(DEFAULT_LATEST_JSON_URL.to_string()),
@@ -241,6 +244,11 @@ pub fn parse_github_release_json(current_version: &str, raw_json: &str) -> Resul
             .and_then(|n| n.as_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("latest.json"))
     });
+    let sha256sums_asset = assets.iter().find(|a| {
+        a.get("name")
+            .and_then(|n| n.as_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("SHA256SUMS.txt"))
+    });
 
     let asset_name = exe_asset
         .and_then(|a| a.get("name"))
@@ -258,6 +266,10 @@ pub fn parse_github_release_json(current_version: &str, raw_json: &str) -> Resul
         .and_then(|a| a.get("browser_download_url"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    let sha256sums_url = sha256sums_asset
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let update_available = compare_semver(current_version, &latest_ver) == Ordering::Greater;
 
     Ok(UpdateCheckResult {
@@ -271,6 +283,7 @@ pub fn parse_github_release_json(current_version: &str, raw_json: &str) -> Resul
         asset_download_url,
         asset_api_url,
         asset_sha256: None,
+        sha256sums_url,
         signature: None,
         has_in_place_signature: sig_asset.is_some(),
         manifest_url,
@@ -444,6 +457,7 @@ pub fn check_for_updates(current_version: &str, token: Option<&str>) -> UpdateCh
         asset_download_url: None,
         asset_api_url: None,
         asset_sha256: None,
+        sha256sums_url: None,
         signature: None,
         has_in_place_signature: false,
         manifest_url: None,
@@ -574,4 +588,197 @@ pub fn open_release_url(url: &str) -> Result<()> {
         std::process::Command::new("xdg-open").arg(trimmed).spawn()?;
     }
     Ok(())
+}
+
+/// Parse a standard `SHA256SUMS.txt` file (`<hex>  <filename>`) and return the lowercased
+/// 64-char SHA-256 digest matching `asset_name`.
+pub fn parse_sha256sums_for_asset(content: &str, asset_name: &str) -> Option<String> {
+    let target = asset_name.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return None;
+    }
+    for raw_line in content.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name_raw) = parts.next() else {
+            continue;
+        };
+        let name = name_raw.trim_start_matches('*').to_ascii_lowercase();
+        let valid_hex = hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit());
+        if valid_hex && name == target {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn escape_ps_single_quoted(raw: &str) -> String {
+    raw.replace('\'', "''")
+}
+
+/// Build a safe, detached Windows PowerShell script that waits for the current app PID to exit,
+/// executes the verified NSIS installer silently (`/S`) for seamless in-place overwrite, relaunches
+/// the updated executable (with `%LOCALAPPDATA%\ElectroChem Studio\ElectroChem Studio.exe` fallback),
+/// and cleans up the temporary installer/script files.
+pub fn build_windows_silent_update_script(
+    pid: u32,
+    installer_path: &Path,
+    relaunch_exe: &Path,
+) -> Result<String> {
+    let inst_str = installer_path.to_string_lossy();
+    let exe_str = relaunch_exe.to_string_lossy();
+    if inst_str.trim().is_empty()
+        || exe_str.trim().is_empty()
+        || inst_str.chars().any(char::is_control)
+        || exe_str.chars().any(char::is_control)
+    {
+        return Err(ElectrochemError::InvalidParameter(
+            "Invalid installer or relaunch executable path".to_string(),
+        ));
+    }
+    let inst_esc = escape_ps_single_quoted(inst_str.trim());
+    let exe_esc = escape_ps_single_quoted(exe_str.trim());
+
+    Ok(format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\r\n\
+         $pidToWait = {pid}\r\n\
+         $installer = '{inst_esc}'\r\n\
+         $relaunch = '{exe_esc}'\r\n\
+         for ($i = 0; $i -lt 60; $i++) {{\r\n\
+           if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\r\n\
+           Start-Sleep -Milliseconds 500\r\n\
+         }}\r\n\
+         Start-Sleep -Milliseconds 400\r\n\
+         $proc = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru\r\n\
+         $fallback = Join-Path $env:LOCALAPPDATA 'ElectroChem Studio\\ElectroChem Studio.exe'\r\n\
+         $targetExe = if (Test-Path -LiteralPath $relaunch) {{ $relaunch }} elseif (Test-Path -LiteralPath $fallback) {{ $fallback }} else {{ '' }}\r\n\
+         if ($targetExe -and ($proc.ExitCode -eq 0 -or $null -eq $proc.ExitCode)) {{\r\n\
+           Start-Process -FilePath $targetExe | Out-Null\r\n\
+         }}\r\n\
+         Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue\r\n\
+         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
+    ))
+}
+
+/// Download the Windows NSIS `.exe` installer, verify its SHA-256 against `expected_sha256` or
+/// `SHA256SUMS.txt`, and spawn a detached silent overwrite-and-relaunch PowerShell script.
+#[allow(clippy::too_many_arguments)]
+pub fn download_and_launch_silent_windows_update<F>(
+    browser_url: &str,
+    api_asset_url: Option<&str>,
+    token: Option<&str>,
+    expected_sha256: Option<&str>,
+    sha256sums_url: Option<&str>,
+    asset_name: Option<&str>,
+    mut on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(UpdaterProgressEvent),
+{
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (
+            browser_url,
+            api_asset_url,
+            token,
+            expected_sha256,
+            sha256sums_url,
+            asset_name,
+            &mut on_progress,
+        );
+        Err(ElectrochemError::InvalidParameter(
+            "Seamless silent in-place update is supported on Windows desktop only.".to_string(),
+        ))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let clean_name = asset_name
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
+            .unwrap_or("ElectroChem.Studio_update_x64-setup.exe");
+
+        // Resolve authoritative SHA-256 digest from manifest or SHA256SUMS.txt when available
+        let mut resolved_sha = expected_sha256
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()));
+        if resolved_sha.is_none() {
+            if let Some(sums_url) = sha256sums_url
+                .map(str::trim)
+                .filter(|u| u.starts_with("https://"))
+            {
+                let agent = build_http_agent();
+                let mut req = agent.get(sums_url).set("User-Agent", "ElectroChem-Studio-Updater");
+                if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+                    req = req.set("Authorization", &format!("Bearer {tok}"));
+                }
+                if let Ok(resp) = req.call() {
+                    if let Ok(body) = resp.into_string() {
+                        resolved_sha = parse_sha256sums_for_asset(&body, clean_name);
+                    }
+                }
+            }
+        }
+
+        let staging_dir = std::env::temp_dir().join("electrochem-studio-update");
+        fs::create_dir_all(&staging_dir)?;
+        let installer_path = staging_dir.join(clean_name);
+
+        let dl_result = download_installer_streaming(
+            browser_url,
+            api_asset_url,
+            token,
+            resolved_sha.as_deref(),
+            &installer_path,
+            |evt| {
+                on_progress(evt);
+            },
+        )?;
+
+        on_progress(UpdaterProgressEvent {
+            stage: "verifying".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: Some(100.0),
+        });
+
+        let current_exe = std::env::current_exe()?;
+        let script_text =
+            build_windows_silent_update_script(std::process::id(), &installer_path, &current_exe)?;
+        let script_path = staging_dir.join("apply_update.ps1");
+        atomic_write(&script_path, |tmp| {
+            fs::write(tmp, script_text.as_bytes())?;
+            Ok(())
+        })?;
+
+        on_progress(UpdaterProgressEvent {
+            stage: "restarting".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: Some(100.0),
+        });
+
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_path.to_string_lossy(),
+            ])
+            .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+            .spawn()?;
+
+        Ok(dl_result)
+    }
 }

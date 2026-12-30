@@ -11,13 +11,17 @@ import {
   Clock,
   Cpu,
   Download,
+  FileCode2,
   FolderOpen,
   FolderSync,
   Layers,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Plug,
   Plus,
   RotateCcw,
+  Search,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -33,9 +37,11 @@ import {
   backend,
   isTauriRuntime,
   pickFolderNative,
+  pickMpsFileNative,
   pickRecipeOpenNative,
   pickRecipeSaveNative,
 } from "../api/bridge";
+import { useAllLiveTelemetry } from "../hooks/useLiveTelemetryStore";
 import { useI18n, type TranslationKey } from "../i18n";
 import { formatInstrumentError } from "../i18n/diagnostics";
 import type {
@@ -55,11 +61,16 @@ import type {
 import { EChartCanvas } from "./EChartCanvas";
 import { InstrumentSettingsDrawer } from "./InstrumentSettingsDrawer";
 import { LiveMonitorPanel } from "./LiveMonitorPanel";
+import { StepParamEditor } from "./StepParamEditor";
 import {
   createDefaultStep,
   DEFAULT_RECIPE_PRESETS,
   evaluateClientSafetyPreflight,
   formatDurationHuman,
+  RECIPE_CATEGORIES,
+  type RecipeCategory,
+  requiresEisTechnique,
+  STEP_TECHNIQUES,
 } from "./instrumentRecipes";
 
 export type WorkbenchDriverSelection = DriverKind | "watch" | `plugin:${string}`;
@@ -70,7 +81,6 @@ export interface LiveWorkbenchProps {
   onWatchStatusChange: (st: WatchFolderStatus) => void;
   halStatus: HalHubStatus;
   onHalStatusChange: (st: HalHubStatus) => void;
-  telemetryByChannel: Record<number, ChannelTelemetrySnapshot>;
   lastCompletedEvent: ExperimentCompletedEvent | null;
   onDismissCompletedEvent: () => void;
   lastLiveDataset: DatasetSummary | null;
@@ -117,15 +127,6 @@ const DEFAULT_PROBE: HalEnvironmentProbe = {
   },
   plugins: [],
 };
-
-const STEP_TECHNIQUES: ExperimentStep["technique"][] = [
-  "OCV",
-  "CV",
-  "LSV",
-  "GCD",
-  "PEIS",
-  "GEIS",
-];
 
 function stateLabelKey(state: InstrumentState): TranslationKey {
   switch (state) {
@@ -272,7 +273,6 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
   onWatchStatusChange,
   halStatus,
   onHalStatusChange,
-  telemetryByChannel,
   lastCompletedEvent,
   onDismissCompletedEvent,
   lastLiveDataset,
@@ -285,12 +285,19 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
   initialControlTab = "quick",
 }) => {
   const { t, dict } = useI18n();
+  const telemetryByChannel = useAllLiveTelemetry();
   const chartInstanceRef = useRef<ECharts | null>(null);
   const probedOnceRef = useRef(false);
+  const seriesFetchTimerRef = useRef<number | null>(null);
+  const lastSeriesFetchMsRef = useRef<number>(0);
 
   const [probe, setProbe] = useState<HalEnvironmentProbe>(probeOverride ?? DEFAULT_PROBE);
   const [probing, setProbing] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
+  const [leftWidth, setLeftWidth] = useState(352);
+  const [recipeCategory, setRecipeCategory] = useState<RecipeCategory>("all");
+  const [recipeSearch, setRecipeSearch] = useState("");
 
   const [driverSel, setDriverSel] = useState<WorkbenchDriverSelection>(
     initialDriver ?? (halStatus.driver_kind ?? "BioLogicOleCom")
@@ -310,13 +317,33 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
   // Watch folder local input
   const [watchFolderInput, setWatchFolderInput] = useState(watchStatus.folder_path ?? "");
 
-  // Experiment sequence & Quick Run metadata
+  // Experiment sequence & Quick Run metadata (OCV rest safe default)
   const [sequence, setSequence] = useState<ExperimentSequence>(() => ({
-    ...DEFAULT_RECIPE_PRESETS[5], // OCV Rest default for quick safe start
-    steps: DEFAULT_RECIPE_PRESETS[5].steps.map((s) => ({ ...s })),
+    ...DEFAULT_RECIPE_PRESETS[0],
+    steps: DEFAULT_RECIPE_PRESETS[0].steps.map((s) => ({ ...s })),
   }));
   const [customFilePrefix, setCustomFilePrefix] = useState("");
   const [olecomExportDir, setOlecomExportDir] = useState("");
+
+  // Drag-resize handler for left control column (280-520px)
+  const startResizeLeft = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = leftWidth;
+      const onMove = (ev: MouseEvent) => {
+        const next = Math.max(280, Math.min(520, startW + (ev.clientX - startX)));
+        setLeftWidth(next);
+      };
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [leftWidth]
+  );
 
   // Live chart dataset selection & fetched series
   const [viewedDatasetId, setViewedDatasetId] = useState<string | null>(null);
@@ -439,22 +466,43 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
       activeDatasetTech,
       activeDataset.available_columns
     );
-    backend
-      .getPlotSeries(activeDataset.id, xCol, yCol, null, 3000)
-      .then((series) => {
-        if (cancelled) return;
-        setLiveSeries({
-          series,
-          xCol,
-          yCol,
-          isNyquist,
-          label: activeDataset.name,
-          technique: activeDatasetTech,
-        });
-      })
-      .catch(() => {});
+    const executeFetch = () => {
+      lastSeriesFetchMsRef.current = Date.now();
+      backend
+        .getPlotSeries(activeDataset.id, xCol, yCol, null, 3000)
+        .then((series) => {
+          if (cancelled) return;
+          setLiveSeries({
+            series,
+            xCol,
+            yCol,
+            isNyquist,
+            label: activeDataset.name,
+            technique: activeDatasetTech,
+          });
+        })
+        .catch(() => {});
+    };
+
+    const elapsed = Date.now() - lastSeriesFetchMsRef.current;
+    if (elapsed >= 300) {
+      executeFetch();
+    } else {
+      if (seriesFetchTimerRef.current !== null) {
+        window.clearTimeout(seriesFetchTimerRef.current);
+      }
+      seriesFetchTimerRef.current = window.setTimeout(() => {
+        seriesFetchTimerRef.current = null;
+        if (!cancelled) executeFetch();
+      }, Math.max(20, 300 - elapsed));
+    }
+
     return () => {
       cancelled = true;
+      if (seriesFetchTimerRef.current !== null) {
+        window.clearTimeout(seriesFetchTimerRef.current);
+        seriesFetchTimerRef.current = null;
+      }
     };
   }, [activeDataset, activeDatasetRows, activeDatasetTech, chartCleared]);
 
@@ -623,6 +671,46 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
     }
   };
 
+  const handleLoadCustomMps = async () => {
+    if (!isTauriRuntime()) return;
+    const p = await pickMpsFileNative();
+    if (!p) return;
+    setErrorMsg(null);
+    try {
+      const summary = await backend.halInspectMpsTemplate(p);
+      setSequence({
+        schema_version: "1.8.0",
+        name: summary.file_name,
+        description: summary.techniques.join(" → ") || "Custom EC-Lab .mps template",
+        preset_id: null,
+        category: "basic",
+        steps: [
+          {
+            technique: "CUSTOM_MPS",
+            template_path: summary.path,
+            summary_techniques: summary.techniques,
+          },
+        ],
+        created_at_iso8601: new Date().toISOString(),
+      });
+    } catch (err) {
+      setErrorMsg(formatInstrumentError(String(err), dict));
+    }
+  };
+
+  const filteredPresets = useMemo(() => {
+    const q = recipeSearch.trim().toLowerCase();
+    return DEFAULT_RECIPE_PRESETS.filter((preset) => {
+      if (recipeCategory !== "all" && preset.category !== recipeCategory) return false;
+      if (!q) return true;
+      return (
+        preset.name.toLowerCase().includes(q) ||
+        preset.description.toLowerCase().includes(q) ||
+        preset.steps.some((s) => s.technique.toLowerCase().includes(q))
+      );
+    });
+  }, [recipeCategory, recipeSearch]);
+
   const updateStep = (idx: number, next: ExperimentStep) => {
     setSequence((prev) => ({
       ...prev,
@@ -745,6 +833,9 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
           showSymbol: isNyquist,
           symbolSize: isNyquist ? 6 : 3,
           smooth: false,
+          large: true,
+          largeThreshold: 500,
+          sampling: "lttb",
           lineStyle: { width: 2 },
           data,
         },
@@ -760,155 +851,26 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
     };
   }, [liveSeries]);
 
-  // Inline parameter editor helper for Quick Run & Sequence tabs
-  const renderStepFields = (step: ExperimentStep, idx: number, compact: boolean) => {
-    const numInput = (
-      label: string,
-      value: number,
-      stepAmt: number,
-      onChange: (val: number) => void
-    ) => (
-      <label className="flex flex-col gap-0.5 text-[10px]">
-        <span style={{ color: "var(--ec-text-muted)" }}>{label}</span>
-        <input
-          type="number"
-          step={stepAmt}
-          value={Number.isFinite(value) ? value : 0}
-          onChange={(e) => {
-            const parsed = Number(e.target.value);
-            if (Number.isFinite(parsed)) onChange(parsed);
-          }}
-          className={`ec-input !py-1 !text-[11px] font-mono ${compact ? "w-full" : ""}`}
-        />
-      </label>
-    );
-
-    switch (step.technique) {
-      case "OCV":
-        return (
-          <div className="grid grid-cols-2 gap-1.5">
-            {numInput(t("workbench.stepDuration"), step.duration_s, 1, (v) =>
-              updateStep(idx, { ...step, duration_s: Math.max(0.5, v) })
-            )}
-            {numInput(t("workbench.stepInterval"), step.sample_interval_s, 0.1, (v) =>
-              updateStep(idx, { ...step, sample_interval_s: Math.max(0.05, v) })
-            )}
-          </div>
-        );
-      case "CV":
-        return (
-          <div className="grid grid-cols-2 gap-1.5">
-            {numInput(t("workbench.stepEStart"), step.e_start_v, 0.05, (v) =>
-              updateStep(idx, { ...step, e_start_v: v })
-            )}
-            {numInput(t("workbench.stepEVertex1"), step.e_vertex1_v, 0.05, (v) =>
-              updateStep(idx, { ...step, e_vertex1_v: v })
-            )}
-            {numInput(t("workbench.stepEVertex2"), step.e_vertex2_v, 0.05, (v) =>
-              updateStep(idx, { ...step, e_vertex2_v: v })
-            )}
-            {numInput(t("workbench.stepEEnd"), step.e_end_v, 0.05, (v) =>
-              updateStep(idx, { ...step, e_end_v: v })
-            )}
-            {numInput(
-              t("workbench.stepScanRate"),
-              Number((step.scan_rate_v_s * 1000).toFixed(3)),
-              5,
-              (v) => updateStep(idx, { ...step, scan_rate_v_s: Math.max(0.0001, v / 1000) })
-            )}
-            {numInput(t("workbench.stepCycles"), step.cycles, 1, (v) =>
-              updateStep(idx, { ...step, cycles: Math.max(1, Math.round(v)) })
-            )}
-          </div>
-        );
-      case "LSV":
-        return (
-          <div className="grid grid-cols-3 gap-1.5">
-            {numInput(t("workbench.stepEStart"), step.e_start_v, 0.05, (v) =>
-              updateStep(idx, { ...step, e_start_v: v })
-            )}
-            {numInput(t("workbench.stepEEnd"), step.e_end_v, 0.05, (v) =>
-              updateStep(idx, { ...step, e_end_v: v })
-            )}
-            {numInput(
-              t("workbench.stepScanRate"),
-              Number((step.scan_rate_v_s * 1000).toFixed(3)),
-              5,
-              (v) => updateStep(idx, { ...step, scan_rate_v_s: Math.max(0.0001, v / 1000) })
-            )}
-          </div>
-        );
-      case "GCD":
-        return (
-          <div className="grid grid-cols-2 gap-1.5">
-            {numInput(
-              t("workbench.stepCurrent"),
-              Number((step.current_a * 1000).toFixed(3)),
-              0.5,
-              (v) => updateStep(idx, { ...step, current_a: v / 1000 })
-            )}
-            {numInput(t("workbench.stepCycles"), step.cycles, 1, (v) =>
-              updateStep(idx, { ...step, cycles: Math.max(1, Math.round(v)) })
-            )}
-            {numInput(t("workbench.stepEMin"), step.e_min_v, 0.05, (v) =>
-              updateStep(idx, { ...step, e_min_v: v })
-            )}
-            {numInput(t("workbench.stepEMax"), step.e_max_v, 0.05, (v) =>
-              updateStep(idx, { ...step, e_max_v: v })
-            )}
-            {numInput(t("workbench.stepRest"), step.rest_s, 1, (v) =>
-              updateStep(idx, { ...step, rest_s: Math.max(0, v) })
-            )}
-          </div>
-        );
-      case "PEIS":
-        return (
-          <div className="grid grid-cols-2 gap-1.5">
-            {numInput(t("workbench.stepDcPotential"), step.dc_potential_v, 0.05, (v) =>
-              updateStep(idx, { ...step, dc_potential_v: v })
-            )}
-            {numInput(t("workbench.stepAmpMv"), step.amplitude_mv, 1, (v) =>
-              updateStep(idx, { ...step, amplitude_mv: Math.max(0.5, v) })
-            )}
-            {numInput(t("workbench.stepFStart"), step.f_start_hz, 100, (v) =>
-              updateStep(idx, { ...step, f_start_hz: Math.max(0.001, v) })
-            )}
-            {numInput(t("workbench.stepFEnd"), step.f_end_hz, 0.1, (v) =>
-              updateStep(idx, { ...step, f_end_hz: Math.max(0.0001, v) })
-            )}
-            {numInput(t("workbench.stepPtsDec"), step.points_per_decade, 1, (v) =>
-              updateStep(idx, { ...step, points_per_decade: Math.max(1, Math.round(v)) })
-            )}
-          </div>
-        );
-      case "GEIS":
-        return (
-          <div className="grid grid-cols-2 gap-1.5">
-            {numInput(
-              t("workbench.stepDcCurrent"),
-              Number((step.dc_current_a * 1000).toFixed(3)),
-              0.5,
-              (v) => updateStep(idx, { ...step, dc_current_a: v / 1000 })
-            )}
-            {numInput(
-              t("workbench.stepAmpMa"),
-              Number((step.amplitude_a * 1000).toFixed(3)),
-              0.5,
-              (v) => updateStep(idx, { ...step, amplitude_a: Math.max(0.0001, v / 1000) })
-            )}
-            {numInput(t("workbench.stepFStart"), step.f_start_hz, 100, (v) =>
-              updateStep(idx, { ...step, f_start_hz: Math.max(0.001, v) })
-            )}
-            {numInput(t("workbench.stepFEnd"), step.f_end_hz, 0.1, (v) =>
-              updateStep(idx, { ...step, f_end_hz: Math.max(0.0001, v) })
-            )}
-            {numInput(t("workbench.stepPtsDec"), step.points_per_decade, 1, (v) =>
-              updateStep(idx, { ...step, points_per_decade: Math.max(1, Math.round(v)) })
-            )}
-          </div>
-        );
+  const showProgressBar =
+    effectiveChannelState === "Running" ||
+    effectiveChannelState === "Armed" ||
+    effectiveChannelState === "Paused" ||
+    (activeChannel?.progress_pct ?? 0) > 0;
+  const totalSteps = Math.max(1, sequence.steps.length);
+  const currentStepIdx = Math.min(
+    totalSteps - 1,
+    Math.max(0, activeChannel?.current_step_index ?? 0)
+  );
+  const progressPct = (() => {
+    if (activeChannel?.progress_pct != null && activeChannel.progress_pct > 0) {
+      return Math.min(100, Math.max(0, activeChannel.progress_pct));
     }
-  };
+    if (safetyReport.estimated_duration_s > 0 && meterElapsed > 0) {
+      return Math.min(99, (meterElapsed / safetyReport.estimated_duration_s) * 100);
+    }
+    return 0;
+  })();
+  const etaSeconds = Math.max(0, safetyReport.estimated_duration_s - meterElapsed);
 
   return (
     <div
@@ -994,6 +956,19 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
+            data-testid="workbench-focus-toggle-btn"
+            onClick={() => setFocusMode((v) => !v)}
+            className={`ec-btn !py-1 !px-2 !text-xs ${focusMode ? "ec-btn-primary" : ""}`}
+            title={focusMode ? t("workbench.focusModeExit") : t("workbench.focusModeEnter")}
+          >
+            {focusMode ? <PanelLeftOpen size={13} /> : <PanelLeftClose size={13} />}
+            <span className="hidden xl:inline">
+              {focusMode ? t("workbench.focusModeExit") : t("workbench.focusModeEnter")}
+            </span>
+          </button>
+
+          <button
+            type="button"
             data-testid="workbench-settings-btn"
             onClick={() => setSettingsOpen(true)}
             className="ec-btn !py-1 !px-2.5 !text-xs relative"
@@ -1077,13 +1052,18 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
         </div>
       )}
 
-      {/* Main 2-Column Content: Left Control Column (~344px) + Right Full-Size Live Area (~70%) */}
+      {/* Main 2-Column Content: Resizable Left Control Column + Right Full-Size Live Area */}
       <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
         {/* Zone 2: Left Control Column */}
+        {!focusMode && (
+        <>
         <aside
           data-testid="workbench-left-column"
-          className="ec-panel lg:w-[344px] w-full shrink-0 border-b lg:border-b-0 lg:border-r overflow-y-auto p-3 space-y-3"
-          style={{ borderColor: "var(--ec-border)" }}
+          className="ec-panel w-full lg:shrink-0 border-b lg:border-b-0 lg:border-r overflow-y-auto p-3.5 space-y-3.5"
+          style={{
+            borderColor: "var(--ec-border)",
+            width: typeof window !== "undefined" && window.innerWidth >= 1024 ? `${leftWidth}px` : undefined,
+          }}
         >
           {isWatchOnly ? (
             /* Occam's Razor Watch-Folder-Only Mode */
@@ -1368,12 +1348,70 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
 
               {controlTab === "quick" ? (
                 <div className="space-y-2.5">
-                  <div className="space-y-1">
-                    <div className="text-[10px] font-semibold" style={{ color: "var(--ec-text-muted)" }}>
-                      {t("workbench.recipePresets")}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[10px] font-semibold" style={{ color: "var(--ec-text-muted)" }}>
+                        {t("workbench.recipePresets")}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="workbench-custom-mps-btn"
+                        disabled={!isTauriRuntime()}
+                        onClick={() => void handleLoadCustomMps()}
+                        className="ec-btn !py-0.5 !px-2 !text-[10px] disabled:opacity-50"
+                      >
+                        <FileCode2 size={11} />
+                        <span>{t("workbench.customMpsBtn")}</span>
+                      </button>
                     </div>
-                    <div className="grid grid-cols-2 gap-1">
-                      {DEFAULT_RECIPE_PRESETS.map((preset) => {
+
+                    {/* Category pills */}
+                    <div className="flex flex-wrap gap-1">
+                      {RECIPE_CATEGORIES.map((cat) => {
+                        const catKey: TranslationKey =
+                          cat === "basic"
+                            ? "workbench.catBasic"
+                            : cat === "storage"
+                            ? "workbench.catStorage"
+                            : cat === "impedance"
+                            ? "workbench.catImpedance"
+                            : cat === "catalysis"
+                            ? "workbench.catCatalysis"
+                            : "workbench.catAll";
+                        return (
+                          <button
+                            key={cat}
+                            type="button"
+                            data-testid={`workbench-cat-${cat}`}
+                            onClick={() => setRecipeCategory(cat)}
+                            className={`ec-btn !py-0.5 !px-2 !text-[10px] ${
+                              recipeCategory === cat ? "ec-btn-primary" : ""
+                            }`}
+                          >
+                            {t(catKey)}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Search filter */}
+                    <div className="relative">
+                      <Search
+                        size={11}
+                        className="absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"
+                        style={{ color: "var(--ec-text-muted)" }}
+                      />
+                      <input
+                        type="text"
+                        value={recipeSearch}
+                        onChange={(e) => setRecipeSearch(e.target.value)}
+                        placeholder={t("workbench.recipeSearchPlaceholder")}
+                        className="ec-input w-full !pl-6 !py-1 !text-[11px]"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5 max-h-48 overflow-y-auto pr-0.5">
+                      {filteredPresets.map((preset) => {
                         const active = sequence.preset_id === preset.preset_id;
                         return (
                           <button
@@ -1385,12 +1423,12 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                                 steps: preset.steps.map((s) => ({ ...s })),
                               })
                             }
-                            className={`ec-btn !py-1 !px-2 !text-[10px] justify-start truncate ${
+                            className={`ec-btn !py-1.5 !px-2 !text-[10px] justify-start truncate ${
                               active ? "ec-btn-primary" : ""
                             }`}
                             title={preset.description}
                           >
-                            <span className="truncate">{preset.steps[0]?.technique ?? "EXP"} · {preset.name.split(" ")[0]}</span>
+                            <span className="truncate">{preset.name}</span>
                           </button>
                         );
                       })}
@@ -1407,7 +1445,12 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                         <span>{t("workbench.primaryParams")}</span>
                         <span className="font-mono text-[10px]">{sequence.steps[0].technique}</span>
                       </div>
-                      {renderStepFields(sequence.steps[0], 0, true)}
+                      <StepParamEditor
+                        step={sequence.steps[0]}
+                        compact
+                        onChange={(next) => updateStep(0, next)}
+                        onPickCustomMps={() => void handleLoadCustomMps()}
+                      />
                     </div>
                   )}
 
@@ -1526,7 +1569,12 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                             </button>
                           </div>
                         </div>
-                        {renderStepFields(step, idx, false)}
+                        <StepParamEditor
+                          step={step}
+                          compact={false}
+                          onChange={(next) => updateStep(idx, next)}
+                          onPickCustomMps={() => void handleLoadCustomMps()}
+                        />
                       </div>
                     ))}
                   </div>
@@ -1534,7 +1582,7 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                   <div className="flex flex-wrap gap-1">
                     {STEP_TECHNIQUES.map((tech) => {
                       const eisBlocked =
-                        (tech === "PEIS" || tech === "GEIS") &&
+                        requiresEisTechnique(tech) &&
                         activeChannel !== null &&
                         !activeChannel.has_eis;
                       return (
@@ -1542,13 +1590,17 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                           key={tech}
                           type="button"
                           disabled={eisBlocked}
-                          onClick={() =>
+                          onClick={() => {
+                            if (tech === "CUSTOM_MPS" && isTauriRuntime()) {
+                              void handleLoadCustomMps();
+                              return;
+                            }
                             setSequence((prev) => ({
                               ...prev,
                               preset_id: null,
                               steps: [...prev.steps, createDefaultStep(tech)],
-                            }))
-                          }
+                            }));
+                          }}
                           title={eisBlocked ? t("workbench.noEisWarning") : t("workbench.addStep")}
                           className="ec-btn !py-0.5 !px-1.5 !text-[10px] disabled:opacity-35"
                         >
@@ -1619,9 +1671,18 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
             </>
           )}
         </aside>
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          onMouseDown={startResizeLeft}
+          className="hidden lg:block w-1 shrink-0 cursor-col-resize hover:bg-blue-500/40 transition-colors"
+          style={{ backgroundColor: "transparent" }}
+        />
+        </>
+        )}
 
-        {/* Zone 3: Right Full-Size Digital Meters & Live ECharts Viewport (~70%) */}
-        <section className="flex-1 min-w-0 flex flex-col overflow-hidden p-3 gap-2.5">
+        {/* Zone 3: Right Full-Size Digital Meters & Live ECharts Viewport */}
+        <section className="flex-1 min-w-0 flex flex-col overflow-hidden p-3.5 gap-3">
           {/* 5 High-Contrast Monospace Digital Meter Cards */}
           <div
             data-testid="workbench-digital-meters"
@@ -1707,6 +1768,35 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Live Experiment Progress Bar */}
+          {showProgressBar && (
+            <div
+              data-testid="workbench-progress-bar"
+              className="ec-panel rounded-lg border px-3 py-2 space-y-1.5 shrink-0"
+              style={{ borderColor: "var(--ec-border)" }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                <span className="font-semibold">
+                  {t("workbench.progressStep")} {currentStepIdx + 1}/{totalSteps} · {activeDatasetTech}
+                </span>
+                <span style={{ color: "var(--ec-text-muted)" }}>
+                  {progressPct.toFixed(1)}% · {formatElapsedClock(meterElapsed)} · {t("workbench.progressEta")}{" "}
+                  {formatDurationHuman(etaSeconds)}
+                </span>
+              </div>
+              <div className="h-2 rounded-full overflow-hidden bg-black/20">
+                <div
+                  className="h-full transition-all duration-300"
+                  style={{
+                    width: `${Math.max(2, Math.min(100, progressPct))}%`,
+                    backgroundColor:
+                      effectiveChannelState === "Paused" ? "#F59E0B" : "#10B981",
+                  }}
+                />
+              </div>
+            </div>
+          )}
 
           {/* Completion Banner */}
           {showCompletedBanner && (

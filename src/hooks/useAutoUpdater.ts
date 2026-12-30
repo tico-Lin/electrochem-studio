@@ -12,7 +12,7 @@ export function useAutoUpdater() {
     has_token: false,
     auto_check_on_startup: true,
     repo: "tico-Lin/electrochem-studio",
-    current_version: "1.7.0",
+    current_version: "1.8.0",
   });
   const [checkResult, setCheckResult] = useState<UpdateCheckResult | null>(null);
   const [checking, setChecking] = useState(false);
@@ -95,6 +95,32 @@ export function useAutoUpdater() {
     }
   }, [checkResult]);
 
+  const applySeamlessUpdate = useCallback(async () => {
+    if (!isTauriRuntime() || !checkResult) return false;
+    if (checkResult.has_in_place_signature && checkResult.manifest_url) {
+      return installInPlace();
+    }
+    if (!checkResult.asset_download_url) return false;
+    setDownloading(true);
+    setError(null);
+    setSavedPath(null);
+    setProgress({ stage: "downloading", downloaded_bytes: 0, total_bytes: null, percent: 0 });
+    try {
+      return await backend.updaterDownloadAndApplySilent({
+        url: checkResult.asset_download_url,
+        apiAssetUrl: checkResult.asset_api_url,
+        expectedSha256: checkResult.asset_sha256,
+        sha256sumsUrl: checkResult.sha256sums_url ?? null,
+        assetName: checkResult.asset_name,
+      });
+    } catch (err) {
+      setError(String(err));
+      return false;
+    } finally {
+      setDownloading(false);
+    }
+  }, [checkResult, installInPlace]);
+
   const openReleasePage = useCallback(async () => {
     const url = checkResult?.release_url ?? "https://github.com/tico-Lin/electrochem-studio/releases";
     if (!isTauriRuntime()) {
@@ -153,6 +179,7 @@ export function useAutoUpdater() {
     saveSettings,
     downloadInstaller,
     installInPlace,
+    applySeamlessUpdate,
     openReleasePage,
   };
 }

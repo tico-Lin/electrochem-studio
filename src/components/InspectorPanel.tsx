@@ -30,7 +30,7 @@ const SOURCE_BADGE_STYLES: Record<ParamSource, { bg: string; fg: string }> = {
   UserOverride: { bg: "rgba(139, 92, 246, 0.16)", fg: "#8B5CF6" },
 };
 
-export const InspectorPanel: React.FC<InspectorPanelProps> = ({
+export const InspectorPanel: React.FC<InspectorPanelProps> = React.memo(({
   dataset,
   results,
   gcdNormBasis = "mass",
@@ -772,4 +772,4 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       )}
     </div>
   );
-};
+});

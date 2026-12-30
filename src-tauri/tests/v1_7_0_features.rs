@@ -105,9 +105,11 @@ fn safety_interlock_allows_starting_after_completed() {
         name: "OCV".to_string(),
         description: "Test".to_string(),
         preset_id: Some("ocv_rest".to_string()),
+        category: Some("basic".to_string()),
         steps: vec![ExperimentStep::Ocv {
             duration_s: 10.0,
             sample_interval_s: 0.5,
+            advanced: Default::default(),
         }],
         created_at_iso8601: String::new(),
     };

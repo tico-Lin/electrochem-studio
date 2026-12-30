@@ -423,7 +423,57 @@ impl InstrumentHubManager {
             let mut telemetry_out: Vec<ChannelTelemetrySnapshot> = Vec::with_capacity(batch.len());
             let mut state_changed = false;
 
-            // Grab emitter Arcs and update channel snapshots cleanly under lock.
+            // Step 1: Under short hub.inner lock, inspect which channels need workspace.datasets fallback
+            let fallback_ids: Vec<(u32, String)> = {
+                let g = lock_unpoisoned(&inner_ref);
+                g.capabilities
+                    .as_ref()
+                    .map(|caps| {
+                        batch
+                            .iter()
+                            .filter_map(|tel| {
+                                let ch = caps.channels.iter().find(|c| {
+                                    c.device_index == Some(tel.device_index)
+                                        && c.hardware_channel_index == Some(tel.hardware_channel_index)
+                                })?;
+                                let needs = tel.e_we_v.is_none()
+                                    || tel.current_a.is_none()
+                                    || tel.elapsed_s <= 0.0
+                                    || tel.point_count == 0;
+                                if needs {
+                                    ch.active_dataset_id.clone().map(|id| (ch.channel_id, id))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+
+            // Step 2: Read fallback samples from workspace.datasets WITHOUT holding hub.inner
+            let mut fallback_map: std::collections::HashMap<
+                u32,
+                (Option<f64>, Option<f64>, f64, usize),
+            > = std::collections::HashMap::new();
+            if !fallback_ids.is_empty() {
+                let ws_map = lock_unpoisoned(&workspace.datasets);
+                for (ch_id, ds_id) in fallback_ids {
+                    if let Some(ds) = ws_map.get(&ds_id) {
+                        let e = ds.e_we_v.last().copied().filter(|v| v.is_finite());
+                        let i = ds.current_a.last().copied().filter(|v| v.is_finite());
+                        let t = ds
+                            .time_s
+                            .last()
+                            .copied()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .unwrap_or(0.0);
+                        fallback_map.insert(ch_id, (e, i, t, ds.row_count()));
+                    }
+                }
+            }
+
+            // Step 3: Briefly lock hub.inner to merge telemetry + pre-fetched fallback values
             let (tel_cb, comp_cb, snap_status) = {
                 let mut g = lock_unpoisoned(&inner_ref);
                 let now_iso = Utc::now().to_rfc3339();
@@ -476,31 +526,24 @@ impl InstrumentHubManager {
                         ch.safety_flag = tel.safety_flag;
                         let mut eff_source = tel.telemetry_source.clone();
                         if ch.current_e_we_v.is_none() || ch.current_i_a.is_none() {
-                            if let Some(ref ds_id) = ch.active_dataset_id {
-                                let ws_map = lock_unpoisoned(&workspace.datasets);
-                                if let Some(ds) = ws_map.get(ds_id) {
-                                    if ch.current_e_we_v.is_none() {
-                                        ch.current_e_we_v = ds.e_we_v.last().copied().filter(|v| v.is_finite());
-                                    }
-                                    if ch.current_i_a.is_none() {
-                                        ch.current_i_a = ds.current_a.last().copied().filter(|v| v.is_finite());
-                                    }
-                                    if ch.elapsed_s <= 0.0 {
-                                        if let Some(&t_last) = ds.time_s.last() {
-                                            if t_last.is_finite() && t_last > 0.0 {
-                                                ch.elapsed_s = t_last;
-                                            }
-                                        }
-                                    }
-                                    if ch.points_streamed == 0 {
-                                        ch.points_streamed = ds.row_count();
-                                    }
-                                    eff_source = if eff_source == "com" {
-                                        "com+file".to_string()
-                                    } else {
-                                        "file".to_string()
-                                    };
+                            if let Some(&(fe, fi, ft, frows)) = fallback_map.get(&ch.channel_id) {
+                                if ch.current_e_we_v.is_none() {
+                                    ch.current_e_we_v = fe;
                                 }
+                                if ch.current_i_a.is_none() {
+                                    ch.current_i_a = fi;
+                                }
+                                if ch.elapsed_s <= 0.0 && ft > 0.0 {
+                                    ch.elapsed_s = ft;
+                                }
+                                if ch.points_streamed == 0 {
+                                    ch.points_streamed = frows;
+                                }
+                                eff_source = if eff_source == "com" {
+                                    "com+file".to_string()
+                                } else {
+                                    "file".to_string()
+                                };
                             }
                         }
                         ch.telemetry_source = Some(eff_source);
@@ -897,11 +940,24 @@ impl InstrumentHubManager {
                     return Err(err);
                 }
                 let stamp = Utc::now().format("%Y%m%d_%H%M%S");
-                // Keep temporary .mps prefixed with `electrochem_d*_c*_` so Watch Folder ignores it.
-                let mps_path = export_dir.join(format!(
-                    "electrochem_d{dev_idx}_c{:02}_{stamp}.mps",
-                    hw_ch_idx + 1
-                ));
+                let custom_template_path = if sequence.steps.len() == 1 {
+                    match sequence.steps.first() {
+                        Some(ExperimentStep::CustomMps { template_path, .. }) => {
+                            Some(PathBuf::from(template_path.trim()))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                // Keep auto-generated temporary .mps prefixed with `electrochem_d*_c*_` so Watch Folder ignores it.
+                let mps_path = custom_template_path.clone().unwrap_or_else(|| {
+                    export_dir.join(format!(
+                        "electrochem_d{dev_idx}_c{:02}_{stamp}.mps",
+                        hw_ch_idx + 1
+                    ))
+                });
                 let mpr_stem = custom_file_prefix
                     .as_deref()
                     .map(sanitize_mps_ascii)
@@ -922,13 +978,28 @@ impl InstrumentHubManager {
                         format!("electrochem_d{dev_idx}_c{:02}_{stamp}.mpr", hw_ch_idx + 1)
                     });
                 let out_mpr_path = export_dir.join(mpr_stem);
-                if let Err(err) = generate_biologic_mps_for_device(
-                    &sequence,
-                    hw_ch_idx + 1,
-                    &mps_path,
-                    device_model_opt.as_deref(),
-                    None,
-                ) {
+
+                if custom_template_path.is_none() {
+                    if let Err(err) = generate_biologic_mps_for_device(
+                        &sequence,
+                        hw_ch_idx + 1,
+                        &mps_path,
+                        device_model_opt.as_deref(),
+                        None,
+                    ) {
+                        let mut g = lock_unpoisoned(&self.inner);
+                        g.channel_stop_flags.remove(&channel_id);
+                        if let Some(ref mut caps) = g.capabilities {
+                            if let Some(ch) =
+                                caps.channels.iter_mut().find(|c| c.channel_id == channel_id)
+                            {
+                                ch.state = InstrumentState::Idle;
+                            }
+                        }
+                        g.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                } else if !mps_path.is_file() {
                     let mut g = lock_unpoisoned(&self.inner);
                     g.channel_stop_flags.remove(&channel_id);
                     if let Some(ref mut caps) = g.capabilities {
@@ -938,6 +1009,10 @@ impl InstrumentHubManager {
                             ch.state = InstrumentState::Idle;
                         }
                     }
+                    let err = format!(
+                        "instErr.MPS_WRITE_FAILED|custom template not found: {}",
+                        mps_path.display()
+                    );
                     g.last_error = Some(err.clone());
                     return Err(err);
                 }
@@ -1204,10 +1279,21 @@ impl InstrumentHubManager {
                     ds.metadata.technique = match first {
                         ExperimentStep::Peis { .. } => Technique::PEIS,
                         ExperimentStep::Geis { .. } => Technique::GEIS,
-                        ExperimentStep::Gcd { .. } => Technique::GCD,
-                        ExperimentStep::Lsv { .. } => Technique::LSV,
-                        ExperimentStep::Ocv { .. } => Technique::OCV,
-                        ExperimentStep::Cv { .. } => Technique::CV,
+                        ExperimentStep::Gcd { .. } | ExperimentStep::ModuloBat { .. } => {
+                            Technique::GCD
+                        }
+                        ExperimentStep::Lsv { .. } | ExperimentStep::Tafel { .. } => Technique::LSV,
+                        ExperimentStep::Ocv { .. } | ExperimentStep::Wait { .. } => Technique::OCV,
+                        ExperimentStep::Cv { .. }
+                        | ExperimentStep::Dpv { .. }
+                        | ExperimentStep::Swv { .. } => Technique::CV,
+                        ExperimentStep::Ca { .. } => Technique::CA,
+                        ExperimentStep::Cp { .. } => Technique::CP,
+                        ExperimentStep::Gitt { .. } => Technique::GITT,
+                        ExperimentStep::Pitt { .. } => Technique::PITT,
+                        ExperimentStep::Zir { .. } => Technique::ZIR,
+                        ExperimentStep::MottSchottky { .. } => Technique::MottSchottky,
+                        ExperimentStep::CustomMps { .. } => Technique::Generic,
                     };
                 }
                 workspace.upsert_by_id(ds);

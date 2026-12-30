@@ -37,6 +37,7 @@ import type {
   LogEntry,
   LsvTafelResult,
   MissingProjectFile,
+  MpsTemplateSummary,
   OleComRegistrationResult,
   PhysicalMetadata,
   ProjectFile,
@@ -132,6 +133,16 @@ export async function pickRecipeSaveNative(
     filters: [{ name: "ElectroChem Recipe", extensions: ["json"] }],
   });
   return chosen ?? null;
+}
+
+export async function pickMpsFileNative(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "BioLogic EC-Lab Setting File (.mps)", extensions: ["mps"] }],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected[0] ?? null : selected;
 }
 
 export async function pickDllFileNative(): Promise<string | null> {
@@ -611,6 +622,9 @@ export const backend = {
   halLoadRecipe: (path: string): Promise<ExperimentSequence> =>
     invoke("hal_load_recipe_cmd", { path }),
 
+  halInspectMpsTemplate: (path: string): Promise<MpsTemplateSummary> =>
+    invoke("hal_inspect_mps_template_cmd", { path }),
+
   registerBiologicOlecom: (
     eclabExePath: string,
     unregister = false
@@ -672,6 +686,21 @@ export const backend = {
       apiAssetUrl,
       expectedSha256,
       targetPath,
+    }),
+
+  updaterDownloadAndApplySilent: (opts: {
+    url: string;
+    apiAssetUrl: string | null;
+    expectedSha256: string | null;
+    sha256sumsUrl: string | null;
+    assetName: string | null;
+  }): Promise<boolean> =>
+    invoke("updater_download_and_apply_silent_cmd", {
+      url: opts.url,
+      apiAssetUrl: opts.apiAssetUrl,
+      expectedSha256: opts.expectedSha256,
+      sha256sumsUrl: opts.sha256sumsUrl,
+      assetName: opts.assetName,
     }),
 
   updaterInstallInPlace: (manifestUrl: string): Promise<boolean> =>

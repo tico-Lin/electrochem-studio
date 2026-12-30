@@ -19,7 +19,6 @@ import { MobileNav, type MobileTab } from "./components/MobileNav";
 import { ThemeStudioModal } from "./components/ThemeStudioModal";
 import { ExportModal } from "./components/ExportModal";
 import { FormatWizardModal } from "./components/FormatWizardModal";
-import { InstrumentModal } from "./components/InstrumentModal";
 import { LogConsoleDrawer } from "./components/LogConsoleDrawer";
 import { LiveWorkbench } from "./components/LiveWorkbench";
 import { UpdaterModal } from "./components/UpdaterModal";
@@ -57,7 +56,6 @@ export const App: React.FC = () => {
   const [themeModalOpen, setThemeModalOpen] = useState(false);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [wizardModalOpen, setWizardModalOpen] = useState(false);
-  const [instrumentModalOpen, setInstrumentModalOpen] = useState(false);
   const [updaterModalOpen, setUpdaterModalOpen] = useState(false);
 
   const focusPlot = useCallback(() => setMobileTab("plot"), []);
@@ -193,7 +191,6 @@ export const App: React.FC = () => {
         onLoadDemo={() => void ws.handleLoadDemo()}
         onOpenExport={() => setExportModalOpen(true)}
         onOpenThemeStudio={() => setThemeModalOpen(true)}
-        onOpenInstrument={() => setWorkspaceView("live")}
         liveInstrumentActive={inst.liveInstrumentActive}
         halConnected={inst.halConnected}
         halAnyRunning={inst.halAnyRunning}
@@ -341,7 +338,6 @@ export const App: React.FC = () => {
           onWatchStatusChange={inst.setWatchStatus}
           halStatus={inst.halStatus}
           onHalStatusChange={inst.setHalStatus}
-          telemetryByChannel={inst.telemetryByChannel}
           lastCompletedEvent={inst.lastCompletedEvent}
           onDismissCompletedEvent={inst.dismissCompletedEvent}
           lastLiveDataset={inst.lastLiveDataset}
@@ -606,21 +602,6 @@ export const App: React.FC = () => {
         onClose={() => setWizardModalOpen(false)}
         onImportWithProfile={ws.handleImportWithProfile}
       />
-      <InstrumentModal
-        open={instrumentModalOpen}
-        onClose={() => setInstrumentModalOpen(false)}
-        watchStatus={inst.watchStatus}
-        onWatchStatusChange={inst.setWatchStatus}
-        sessionStatus={inst.sessionStatus}
-        onSessionStatusChange={inst.setSessionStatus}
-        halStatus={inst.halStatus}
-        onHalStatusChange={inst.setHalStatus}
-        onSelectDataset={(datasetId) => {
-          ws.setActiveChainId(null);
-          ws.setActiveId(datasetId);
-          setMobileTab("plot");
-        }}
-      />
       <UpdaterModal
         open={updaterModalOpen}
         onClose={() => setUpdaterModalOpen(false)}
@@ -635,6 +616,7 @@ export const App: React.FC = () => {
         onSaveSettings={(tok, clear, auto) => void updater.saveSettings(tok, clear, auto)}
         onDownloadInstaller={() => void updater.downloadInstaller()}
         onInstallInPlace={() => void updater.installInPlace()}
+        onApplySeamlessUpdate={() => void updater.applySeamlessUpdate()}
         onOpenReleasePage={() => void updater.openReleasePage()}
       />
     </div>

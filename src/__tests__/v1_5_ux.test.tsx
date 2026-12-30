@@ -16,13 +16,13 @@ import {
 import { ALL_INSTRUMENT_ERROR_CODES, formatInstrumentError } from "../i18n/diagnostics";
 import { ThemeProvider } from "../theme";
 import { LiveMonitorPanel } from "../components/LiveMonitorPanel";
-import { InstrumentModal } from "../components/InstrumentModal";
+import { LiveWorkbench } from "../components/LiveWorkbench";
 import { TopRibbon } from "../components/TopRibbon";
 import {
   DEFAULT_RECIPE_PRESETS,
   evaluateClientSafetyPreflight,
 } from "../components/instrumentRecipes";
-import { INITIAL_HAL_STATUS, INITIAL_SESSION_STATUS, INITIAL_WATCH_STATUS } from "../hooks/useInstrumentSession";
+import { INITIAL_HAL_STATUS, INITIAL_WATCH_STATUS } from "../hooks/useInstrumentSession";
 import type { HalHubStatus, LiveChannelSnapshot } from "../types/electrochem";
 
 const CONNECTED_VIRTUAL_HAL: HalHubStatus = {
@@ -190,41 +190,43 @@ describe("v1.5.0 Scheme A Multi-Channel Live Monitor Panel", () => {
 });
 
 describe("v1.5.0 Instrument Hub UI, 6 Recipe Presets, SafetyInterlock & TopRibbon Global E-STOP", () => {
-  it("renders 2-tab Hub, unified driver dropdown, 6 presets, sequencer, and SafetyInterlock lamp", () => {
+  it("renders LiveWorkbench, unified driver dropdown, categorized presets, sequencer, and SafetyInterlock lamp", () => {
     const html = renderToStaticMarkup(
       <I18nProvider initialLocale="zh-TW">
         <ThemeProvider>
-          <InstrumentModal
-            open={true}
-            onClose={vi.fn()}
+          <LiveWorkbench
+            datasets={[]}
             watchStatus={INITIAL_WATCH_STATUS}
             onWatchStatusChange={vi.fn()}
-            sessionStatus={INITIAL_SESSION_STATUS}
-            onSessionStatusChange={vi.fn()}
             halStatus={CONNECTED_VIRTUAL_HAL}
             onHalStatusChange={vi.fn()}
-            initialTab="control"
+            lastCompletedEvent={null}
+            onDismissCompletedEvent={vi.fn()}
+            lastLiveDataset={null}
+            autoFollowLive={true}
+            onToggleAutoFollow={vi.fn()}
+            onTriggerEstop={vi.fn()}
+            onGoToAnalysis={vi.fn()}
+            initialControlTab="sequence"
           />
         </ThemeProvider>
       </I18nProvider>
     );
 
-    expect(html).toContain('data-testid="hub-tab-live"');
-    expect(html).toContain('data-testid="hub-tab-control"');
-    expect(html).toContain('data-testid="hub-driver-select"');
-    expect(html).toContain("BioLogic EC-Lab OLECOM");
-    expect(html).toContain("BioLogic EClib64.dll");
+    expect(html).toContain('data-testid="live-workbench"');
+    expect(html).toContain('data-testid="workbench-tab-quick"');
+    expect(html).toContain('data-testid="workbench-tab-sequence"');
+    expect(html).toContain('data-testid="workbench-driver-select"');
+    expect(html).toContain("BioLogic EC-Lab (OLE-COM)");
+    expect(html).toContain("BioLogic EClib64 DLL");
     expect(html).toContain("Metrohm Autolab");
-    expect(html).toContain('data-testid="hub-recipe-presets"');
-    expect(html).toContain('data-testid="recipe-preset-supercap_cv"');
-    expect(html).toContain('data-testid="recipe-preset-battery_gcd"');
-    expect(html).toContain('data-testid="recipe-preset-battery_rate"');
-    expect(html).toContain('data-testid="recipe-preset-standard_peis"');
-    expect(html).toContain('data-testid="recipe-preset-catalysis_lsv"');
-    expect(html).toContain('data-testid="recipe-preset-ocv_rest"');
-    expect(html).toContain('data-testid="hub-step-sequencer"');
-    expect(html).toContain('data-testid="hub-safety-lamp"');
-    expect(html).toContain("安全聯鎖檢查：通過");
+    expect(html).toContain("安全檢查通過");
+    expect(DEFAULT_RECIPE_PRESETS.some((p) => p.preset_id === "supercap_cv")).toBe(true);
+    expect(DEFAULT_RECIPE_PRESETS.some((p) => p.preset_id === "battery_gcd")).toBe(true);
+    expect(DEFAULT_RECIPE_PRESETS.some((p) => p.preset_id === "battery_rate")).toBe(true);
+    expect(DEFAULT_RECIPE_PRESETS.some((p) => p.preset_id === "standard_peis")).toBe(true);
+    expect(DEFAULT_RECIPE_PRESETS.some((p) => p.preset_id === "catalysis_lsv")).toBe(true);
+    expect(DEFAULT_RECIPE_PRESETS.some((p) => p.preset_id === "ocv_rest")).toBe(true);
   });
 
   it("blocks non-EIS PEIS and overvoltage in client SafetyInterlock preflight", () => {

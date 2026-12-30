@@ -172,7 +172,7 @@ interface PlotDeckProps {
   nowMsOverride?: number;
 }
 
-export const PlotDeck: React.FC<PlotDeckProps> = ({
+export const PlotDeck: React.FC<PlotDeckProps> = React.memo(({
   analysisTab,
   activeSubTab,
   onChangeSubTab,
@@ -594,4 +594,4 @@ export const PlotDeck: React.FC<PlotDeckProps> = ({
       <div className="flex-1 min-h-0 overflow-hidden">{renderDeckBody()}</div>
     </div>
   );
-};
+});

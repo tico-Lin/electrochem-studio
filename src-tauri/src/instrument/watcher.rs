@@ -942,25 +942,69 @@ impl WatchFolderManager {
 
         thread::spawn(move || {
             let mut known = initial_snapshot;
+            let mut tick: u64 = 0;
 
             while !stop_ref.load(Ordering::Relaxed) {
                 thread::sleep(interval);
                 if stop_ref.load(Ordering::Relaxed) {
                     break;
                 }
-                let current = scan_dir_fingerprints(&folder);
+                tick = tick.wrapping_add(1);
+                let locked_opt = {
+                    let guard = lock_unpoisoned(&inner_ref);
+                    guard.locked_file_path.clone()
+                };
+
                 let mut changed: Vec<(PathBuf, &'static str)> = Vec::new();
-                for (path, fp) in &current {
-                    match known.get(path) {
-                        None => changed.push((path.clone(), "created")),
-                        Some(prev) if prev != fp => changed.push((path.clone(), "updated")),
-                        _ => {}
+                let next_known = if let Some(ref locked_path) = locked_opt {
+                    if tick % 10 != 0 && locked_path.is_file() && !is_ignored_temp_watch_file(locked_path) {
+                        if let Ok(meta) = fs::metadata(locked_path) {
+                            let mtime_ms = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0);
+                            let fp = (meta.len(), mtime_ms);
+                            match known.get(locked_path) {
+                                None => changed.push((locked_path.clone(), "created")),
+                                Some(prev) if *prev != fp => {
+                                    changed.push((locked_path.clone(), "updated"))
+                                }
+                                _ => {}
+                            }
+                            let mut updated = known;
+                            updated.insert(locked_path.clone(), fp);
+                            updated
+                        } else {
+                            known
+                        }
+                    } else {
+                        let current = scan_dir_fingerprints(&folder);
+                        for (path, fp) in &current {
+                            match known.get(path) {
+                                None => changed.push((path.clone(), "created")),
+                                Some(prev) if prev != fp => changed.push((path.clone(), "updated")),
+                                _ => {}
+                            }
+                        }
+                        let mut guard = lock_unpoisoned(&inner_ref);
+                        guard.watched_files_count = current.len();
+                        current
                     }
-                }
-                {
+                } else {
+                    let current = scan_dir_fingerprints(&folder);
+                    for (path, fp) in &current {
+                        match known.get(path) {
+                            None => changed.push((path.clone(), "created")),
+                            Some(prev) if prev != fp => changed.push((path.clone(), "updated")),
+                            _ => {}
+                        }
+                    }
                     let mut guard = lock_unpoisoned(&inner_ref);
                     guard.watched_files_count = current.len();
-                }
+                    current
+                };
 
                 for (path, action) in changed {
                     let sync_t0 = std::time::Instant::now();
@@ -1015,7 +1059,7 @@ impl WatchFolderManager {
                         }
                     }
                 }
-                known = current;
+                known = next_known;
             }
         });
 

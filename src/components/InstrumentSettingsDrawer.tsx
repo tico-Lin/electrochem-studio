@@ -46,7 +46,7 @@ export interface InstrumentSettingsDrawerProps {
  * Houses BioLogic OLE-COM Pre-flight pills, one-click Admin UAC /regserver & /unregserver wizard,
  * SDK/DLL/HardwareSetup/NOVA path pickers, external JSON-RPC driver manifests, and explicit re-probe.
  */
-export const InstrumentSettingsDrawer: React.FC<InstrumentSettingsDrawerProps> = ({
+export const InstrumentSettingsDrawer: React.FC<InstrumentSettingsDrawerProps> = React.memo(({
   open,
   onClose,
   probe,
@@ -417,4 +417,4 @@ export const InstrumentSettingsDrawer: React.FC<InstrumentSettingsDrawerProps> =
       </div>
     </div>
   );
-};
+});

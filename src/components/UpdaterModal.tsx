@@ -31,6 +31,7 @@ interface UpdaterModalProps {
   onSaveSettings: (token: string | null, clearToken: boolean, autoCheckOnStartup: boolean) => void;
   onDownloadInstaller: () => void;
   onInstallInPlace: () => void;
+  onApplySeamlessUpdate?: () => void;
   onOpenReleasePage: () => void;
 }
 
@@ -48,6 +49,7 @@ export const UpdaterModal: React.FC<UpdaterModalProps> = ({
   onSaveSettings,
   onDownloadInstaller,
   onInstallInPlace,
+  onApplySeamlessUpdate,
   onOpenReleasePage,
 }) => {
   const { t } = useI18n();
@@ -58,7 +60,16 @@ export const UpdaterModal: React.FC<UpdaterModalProps> = ({
 
   const hasUpdate = Boolean(checkResult?.update_available && checkResult.latest_version);
   const canInPlace = Boolean(hasUpdate && checkResult?.has_in_place_signature && checkResult.manifest_url);
+  const canSeamless = Boolean(
+    hasUpdate && (canInPlace || (checkResult?.asset_download_url && onApplySeamlessUpdate))
+  );
   const pct = progress?.percent ?? 0;
+  const stageLabel =
+    progress?.stage === "verifying"
+      ? t("updater.stageVerifying")
+      : progress?.stage === "restarting"
+      ? t("updater.stageRestarting")
+      : t("updater.stageDownloading");
 
   return (
     <div
@@ -166,21 +177,37 @@ export const UpdaterModal: React.FC<UpdaterModalProps> = ({
             </div>
           )}
 
-          {/* Progress Bar */}
+          {/* Multi-Stage Progress Bar (downloading -> verifying -> restarting) */}
           {downloading && (
-            <div className="space-y-1" data-testid="updater-progress-bar">
+            <div className="space-y-1.5" data-testid="updater-progress-bar">
               <div className="flex justify-between text-[11px] font-mono">
-                <span>{t("updater.downloading")}</span>
+                <span data-testid="updater-progress-stage">{stageLabel}</span>
                 <span>{progress?.percent != null ? `${pct.toFixed(1)}%` : "…"}</span>
               </div>
               <div className="h-2 rounded-full overflow-hidden bg-black/20">
                 <div
                   className="h-full transition-all"
                   style={{
-                    width: `${Math.max(4, Math.min(100, pct))}%`,
-                    backgroundColor: "var(--ec-accent)",
+                    width: `${
+                      progress?.stage === "restarting"
+                        ? 100
+                        : Math.max(4, Math.min(100, pct))
+                    }%`,
+                    backgroundColor:
+                      progress?.stage === "restarting" ? "#10B981" : "var(--ec-accent)",
                   }}
                 />
+              </div>
+              <div className="flex justify-between text-[10px]" style={{ color: "var(--ec-text-muted)" }}>
+                <span className={progress?.stage === "downloading" ? "font-bold text-emerald-400" : ""}>
+                  1. {t("updater.stageDownloading")}
+                </span>
+                <span className={progress?.stage === "verifying" ? "font-bold text-emerald-400" : ""}>
+                  2. {t("updater.stageVerifying")}
+                </span>
+                <span className={progress?.stage === "restarting" ? "font-bold text-emerald-400" : ""}>
+                  3. {t("updater.stageRestarting")}
+                </span>
               </div>
             </div>
           )}
@@ -215,16 +242,18 @@ export const UpdaterModal: React.FC<UpdaterModalProps> = ({
           {/* Action Buttons */}
           {hasUpdate && (
             <div className="flex flex-wrap gap-2">
-              {canInPlace && (
+              {canSeamless && (
                 <button
                   type="button"
-                  data-testid="updater-install-inplace-btn"
+                  data-testid="updater-apply-seamless-btn"
                   disabled={downloading}
-                  onClick={onInstallInPlace}
-                  className="ec-btn ec-btn-primary flex-1"
+                  onClick={() =>
+                    onApplySeamlessUpdate ? onApplySeamlessUpdate() : onInstallInPlace()
+                  }
+                  className="ec-btn ec-btn-primary flex-1 font-semibold"
                 >
                   <ShieldCheck size={14} />
-                  {t("updater.installInPlace")}
+                  {t("updater.applySeamless")}
                 </button>
               )}
               {checkResult?.asset_download_url && (
@@ -233,7 +262,7 @@ export const UpdaterModal: React.FC<UpdaterModalProps> = ({
                   data-testid="updater-download-btn"
                   disabled={downloading}
                   onClick={onDownloadInstaller}
-                  className={`ec-btn flex-1 ${!canInPlace ? "ec-btn-primary" : ""}`}
+                  className={`ec-btn flex-1 ${!canSeamless ? "ec-btn-primary" : ""}`}
                 >
                   <Download size={14} />
                   {t("updater.downloadExe")}

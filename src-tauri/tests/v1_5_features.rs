@@ -214,6 +214,7 @@ fn hal_safety_interlock_enforces_voltage_current_eis_busy_and_estop() {
         name: "Test".to_string(),
         description: String::new(),
         preset_id: None,
+        category: None,
         steps,
         created_at_iso8601: String::new(),
     };
@@ -223,6 +224,7 @@ fn hal_safety_interlock_enforces_voltage_current_eis_busy_and_estop() {
         ExperimentStep::Ocv {
             duration_s: 2.0,
             sample_interval_s: 0.5,
+            advanced: Default::default(),
         },
         ExperimentStep::Peis {
             dc_potential_v: 0.0,
@@ -230,6 +232,8 @@ fn hal_safety_interlock_enforces_voltage_current_eis_busy_and_estop() {
             f_start_hz: 10_000.0,
             f_end_hz: 1.0,
             points_per_decade: 5,
+            vs_eoc: None,
+            advanced: Default::default(),
         },
     ]);
     assert!(SafetyInterlock::enforce(&ch1_eis, &ok_seq, false).is_ok());
@@ -242,6 +246,9 @@ fn hal_safety_interlock_enforces_voltage_current_eis_busy_and_estop() {
         e_end_v: 0.0,
         scan_rate_v_s: 0.05,
         cycles: 1,
+        vs_eoc: None,
+        reverse_scan: None,
+        advanced: Default::default(),
     }]);
     let err_v = SafetyInterlock::enforce(&ch1_eis, &over_v, false).unwrap_err();
     assert!(err_v.starts_with("instErr.SAFETY_VOLTAGE_LIMIT"), "got {err_v}");
@@ -253,6 +260,7 @@ fn hal_safety_interlock_enforces_voltage_current_eis_busy_and_estop() {
         e_max_v: 1.0,
         cycles: 2,
         rest_s: 0.0,
+        advanced: Default::default(),
     }]);
     let err_i = SafetyInterlock::enforce(&ch1_eis, &over_i, false).unwrap_err();
     assert!(err_i.starts_with("instErr.SAFETY_CURRENT_LIMIT"), "got {err_i}");
@@ -296,10 +304,12 @@ fn virtual_potentiostat_multi_step_sequence_and_estop_abort() {
         name: "Full 4-Step".to_string(),
         description: String::new(),
         preset_id: None,
+        category: None,
         steps: vec![
             ExperimentStep::Ocv {
                 duration_s: 2.0,
                 sample_interval_s: 0.5,
+                advanced: Default::default(),
             },
             ExperimentStep::Peis {
                 dc_potential_v: 0.0,
@@ -307,6 +317,8 @@ fn virtual_potentiostat_multi_step_sequence_and_estop_abort() {
                 f_start_hz: 10_000.0,
                 f_end_hz: 1.0,
                 points_per_decade: 4,
+                vs_eoc: None,
+                advanced: Default::default(),
             },
             ExperimentStep::Cv {
                 e_start_v: 0.0,
@@ -315,6 +327,9 @@ fn virtual_potentiostat_multi_step_sequence_and_estop_abort() {
                 e_end_v: 0.0,
                 scan_rate_v_s: 0.05,
                 cycles: 1,
+                vs_eoc: None,
+                reverse_scan: None,
+                advanced: Default::default(),
             },
             ExperimentStep::Gcd {
                 current_a: 0.002,
@@ -322,6 +337,7 @@ fn virtual_potentiostat_multi_step_sequence_and_estop_abort() {
                 e_max_v: 1.0,
                 cycles: 1,
                 rest_s: 0.0,
+                advanced: Default::default(),
             },
         ],
         created_at_iso8601: String::new(),
@@ -390,7 +406,7 @@ fn virtual_potentiostat_multi_step_sequence_and_estop_abort() {
 fn biologic_mps_generation_round_trips_and_recipes_save_load() {
     let dir = tempfile::tempdir().unwrap();
     let presets = builtin_recipe_presets();
-    assert_eq!(presets.len(), 6, "Must ship 6 classic electrochemistry recipe presets");
+    assert!(presets.len() >= 6, "Must ship at least 6 classic electrochemistry recipe presets");
 
     // Save & load `.ecrecipe.json` round-trip
     let recipe_path = dir.path().join("lab_share.ecrecipe.json");
@@ -402,7 +418,11 @@ fn biologic_mps_generation_round_trips_and_recipes_save_load() {
 
     // Generate `.mps` from Battery GCD preset and verify parse_mps_metadata parses current accurately
     let mps_path = dir.path().join("auto_generated.mps");
-    let _written = generate_biologic_mps(&presets[1], 1, &mps_path).unwrap();
+    let gcd_preset = presets
+        .iter()
+        .find(|p| p.preset_id.as_deref() == Some("battery_gcd"))
+        .expect("battery_gcd preset must exist");
+    let _written = generate_biologic_mps(gcd_preset, 1, &mps_path).unwrap();
     let mps_text = fs::read_to_string(&mps_path).unwrap();
     assert!(mps_text.contains("EC-LAB SETTING FILE"));
     assert!(mps_text.contains("Galvanostatic Cycling with Potential Limitation"));
@@ -457,6 +477,7 @@ fn external_json_rpc_manifest_and_sample_python_driver_e2e() {
         name: "Python Sidecar CV+PEIS".to_string(),
         description: String::new(),
         preset_id: None,
+        category: None,
         steps: vec![
             ExperimentStep::Cv {
                 e_start_v: 0.0,
@@ -465,6 +486,9 @@ fn external_json_rpc_manifest_and_sample_python_driver_e2e() {
                 e_end_v: 0.0,
                 scan_rate_v_s: 0.05,
                 cycles: 1,
+                vs_eoc: None,
+                reverse_scan: None,
+                advanced: Default::default(),
             },
             ExperimentStep::Peis {
                 dc_potential_v: 0.0,
@@ -472,6 +496,8 @@ fn external_json_rpc_manifest_and_sample_python_driver_e2e() {
                 f_start_hz: 10_000.0,
                 f_end_hz: 0.1,
                 points_per_decade: 5,
+                vs_eoc: None,
+                advanced: Default::default(),
             },
         ],
         created_at_iso8601: String::new(),

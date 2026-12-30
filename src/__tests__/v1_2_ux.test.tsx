@@ -16,7 +16,8 @@ import { CircuitPuzzleBuilder } from "../components/CircuitPuzzleBuilder";
 import { CvPeakManagerTable } from "../components/CvPeakManagerTable";
 import { HelpTooltip } from "../components/HelpTooltip";
 import { InspectorPanel } from "../components/InspectorPanel";
-import { InstrumentModal } from "../components/InstrumentModal";
+import { LiveWorkbench } from "../components/LiveWorkbench";
+import { INITIAL_HAL_STATUS } from "../hooks/useInstrumentSession";
 import { ProjectExplorer } from "../components/ProjectExplorer";
 import { DEFAULT_DISPLAY_UNITS } from "../utils/units";
 import type {
@@ -355,12 +356,11 @@ describe("v1.2.0 CV Per-Dataset Cycles, Interactive Peak Table, HelpTooltip, Pro
     );
     expect(helpHtml).toContain("科学说明: 扫速");
 
-    const modalHtml = renderToStaticMarkup(
+    const workbenchHtml = renderToStaticMarkup(
       <I18nProvider initialLocale="zh-TW">
         <ThemeProvider>
-          <InstrumentModal
-            open={true}
-            onClose={vi.fn()}
+          <LiveWorkbench
+            datasets={[]}
             watchStatus={{
               supported: true,
               active: false,
@@ -369,23 +369,22 @@ describe("v1.2.0 CV Per-Dataset Cycles, Interactive Peak Table, HelpTooltip, Pro
               recent_events: [],
             }}
             onWatchStatusChange={vi.fn()}
-            sessionStatus={{
-              connected: false,
-              running: false,
-              mode: null,
-              sdk_path: null,
-              active_dataset_id: null,
-              points_streamed: 0,
-              progress_pct: 0,
-              last_error: null,
-            }}
-            onSessionStatusChange={vi.fn()}
+            halStatus={INITIAL_HAL_STATUS}
+            onHalStatusChange={vi.fn()}
+            lastCompletedEvent={null}
+            onDismissCompletedEvent={vi.fn()}
+            lastLiveDataset={null}
+            autoFollowLive={true}
+            onToggleAutoFollow={vi.fn()}
+            onTriggerEstop={vi.fn()}
+            onGoToAnalysis={vi.fn()}
+            initialDriver="watch"
           />
         </ThemeProvider>
       </I18nProvider>
     );
-    expect(modalHtml).toContain('data-testid="instrument-modal"');
-    expect(modalHtml).toContain("資料夾即時監看");
-    expect(modalHtml).toContain("Metrohm Autolab");
+    expect(workbenchHtml).toContain('data-testid="live-workbench"');
+    expect(workbenchHtml).toContain("資料夾即時監看");
+    expect(workbenchHtml).toContain("Metrohm Autolab");
   });
 });

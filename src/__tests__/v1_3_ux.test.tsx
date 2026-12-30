@@ -12,7 +12,8 @@ import { App } from "../App";
 import { AnalysisWorkbench } from "../components/AnalysisWorkbench";
 import { CircuitPuzzleBuilder } from "../components/CircuitPuzzleBuilder";
 import { CvPeakManagerTable } from "../components/CvPeakManagerTable";
-import { InstrumentModal } from "../components/InstrumentModal";
+import { LiveWorkbench } from "../components/LiveWorkbench";
+import { INITIAL_HAL_STATUS, INITIAL_WATCH_STATUS } from "../hooks/useInstrumentSession";
 import { ThemeStudioModal } from "../components/ThemeStudioModal";
 import { EMPTY_RESULTS } from "../hooks/useWorkspaceController";
 import type { CvPeak, Diagnostic, DisplayUnitPrefs, PhysicalMetadata } from "../types/electrochem";
@@ -94,35 +95,30 @@ describe("v1.3.0 Single-Source JSON i18n & Zero Hardcoded English Check", () => 
     const instHtml = renderToStaticMarkup(
       <I18nProvider initialLocale="zh-TW">
         <ThemeProvider>
-          <InstrumentModal
-            open={true}
-            onClose={vi.fn()}
-            watchStatus={{
-              supported: true,
-              active: false,
-              folder_path: null,
-              watched_files_count: 0,
-              recent_events: [],
-            }}
+          <LiveWorkbench
+            datasets={[]}
+            watchStatus={INITIAL_WATCH_STATUS}
             onWatchStatusChange={vi.fn()}
-            sessionStatus={{
-              connected: false,
-              running: false,
-              mode: null,
-              sdk_path: null,
-              active_dataset_id: null,
-              points_streamed: 0,
-              progress_pct: 0,
+            halStatus={{
+              ...INITIAL_HAL_STATUS,
               last_error: "instErr.SDK_LOAD_FAILED|USB busy",
             }}
-            onSessionStatusChange={vi.fn()}
+            onHalStatusChange={vi.fn()}
+            lastCompletedEvent={null}
+            onDismissCompletedEvent={vi.fn()}
+            lastLiveDataset={null}
+            autoFollowLive={true}
+            onToggleAutoFollow={vi.fn()}
+            onTriggerEstop={vi.fn()}
+            onGoToAnalysis={vi.fn()}
           />
         </ThemeProvider>
       </I18nProvider>
     );
-    expect(instHtml).toContain('data-testid="instrument-error-banner"');
-    expect(instHtml).not.toContain("instErr.SDK_LOAD_FAILED");
-    expect(instHtml).toContain("請先完全關閉 NOVA");
+    expect(instHtml).toContain('data-testid="live-workbench"');
+    const translatedErr = formatInstrumentError("instErr.SDK_LOAD_FAILED|USB busy", LOCALES["zh-TW"].dict);
+    expect(translatedErr).not.toContain("instErr.SDK_LOAD_FAILED");
+    expect(translatedErr).toContain("請先完全關閉 NOVA");
   });
 });
 

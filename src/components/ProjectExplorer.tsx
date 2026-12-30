@@ -30,7 +30,7 @@ interface ProjectExplorerProps {
   onImportClick: () => void;
 }
 
-export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
+export const ProjectExplorer: React.FC<ProjectExplorerProps> = React.memo(({
   datasets,
   chains = [],
   activeChainId = null,
@@ -305,4 +305,4 @@ export const ProjectExplorer: React.FC<ProjectExplorerProps> = ({
       )}
     </aside>
   );
-};
+});

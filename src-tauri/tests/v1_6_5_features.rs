@@ -18,6 +18,7 @@ fn make_seq(name: &str, steps: Vec<ExperimentStep>) -> ExperimentSequence {
         name: name.to_string(),
         description: String::new(),
         preset_id: None,
+        category: None,
         steps,
         created_at_iso8601: String::new(),
     }
@@ -33,6 +34,7 @@ fn mps_all_six_techniques_strict_crlf_ascii_eclab_11_61_format() {
             ExperimentStep::Ocv {
                 duration_s: 30.0,
                 sample_interval_s: 0.5,
+                advanced: Default::default(),
             },
             ExperimentStep::Cv {
                 e_start_v: 0.0,
@@ -41,11 +43,16 @@ fn mps_all_six_techniques_strict_crlf_ascii_eclab_11_61_format() {
                 e_end_v: 0.0,
                 scan_rate_v_s: 0.05,
                 cycles: 3,
+                vs_eoc: None,
+                reverse_scan: None,
+                advanced: Default::default(),
             },
             ExperimentStep::Lsv {
                 e_start_v: 0.0,
                 e_end_v: 1.0,
                 scan_rate_v_s: 0.01,
+                vs_eoc: None,
+                advanced: Default::default(),
             },
             ExperimentStep::Gcd {
                 current_a: 0.002,
@@ -53,6 +60,7 @@ fn mps_all_six_techniques_strict_crlf_ascii_eclab_11_61_format() {
                 e_max_v: 1.0,
                 cycles: 5,
                 rest_s: 2.0,
+                advanced: Default::default(),
             },
             ExperimentStep::Peis {
                 dc_potential_v: 0.0,
@@ -60,6 +68,8 @@ fn mps_all_six_techniques_strict_crlf_ascii_eclab_11_61_format() {
                 f_start_hz: 100_000.0,
                 f_end_hz: 0.1,
                 points_per_decade: 10,
+                vs_eoc: None,
+                advanced: Default::default(),
             },
             ExperimentStep::Geis {
                 dc_current_a: 0.0,
@@ -67,6 +77,7 @@ fn mps_all_six_techniques_strict_crlf_ascii_eclab_11_61_format() {
                 f_start_hz: 50_000.0,
                 f_end_hz: 1.0,
                 points_per_decade: 8,
+                advanced: Default::default(),
             },
         ],
     );
@@ -188,6 +199,7 @@ fn mps_generator_rejects_empty_sequence_and_normalizes_ocv() {
         vec![ExperimentStep::Ocv {
             duration_s: 10.0,
             sample_interval_s: 0.5,
+            advanced: Default::default(),
         }],
     );
     generate_biologic_mps_for_device(&ocv, 1, &ocv_path, Some("SP-50e"), Some("11.61")).unwrap();

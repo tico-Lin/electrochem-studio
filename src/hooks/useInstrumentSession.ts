@@ -13,6 +13,7 @@ import type {
   WatchEvent,
   WatchFolderStatus,
 } from "../types/electrochem";
+import { clearLiveTelemetry, pushTelemetryBatch } from "./useLiveTelemetryStore";
 
 export const STREAM_THROTTLE_MS = 250;
 
@@ -71,9 +72,6 @@ export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
   const [liveStartedAtMs, setLiveStartedAtMs] = useState<number>(() => Date.now());
   const [lastLiveDataset, setLastLiveDataset] = useState<DatasetSummary | null>(null);
   const [lastStreamTickMs, setLastStreamTickMs] = useState<number>(() => Date.now());
-  const [telemetryByChannel, setTelemetryByChannel] = useState<
-    Record<number, ChannelTelemetrySnapshot>
-  >({});
   const [lastCompletedEvent, setLastCompletedEvent] =
     useState<ExperimentCompletedEvent | null>(null);
 
@@ -220,49 +218,46 @@ export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
       })
       .catch(() => {});
 
-    listen<ChannelTelemetrySnapshot>("instrument://telemetry", (ev) => {
-      if (disposed) return;
-      const snap = ev.payload;
-      setTelemetryByChannel((prev) => ({
-        ...prev,
-        [snap.channel_id]: snap,
-      }));
-      setLastStreamTickMs(Date.now());
-      setHalStatus((prev) => {
-        if (!prev.capabilities) return prev;
-        let changed = false;
-        const nextChannels = prev.capabilities.channels.map((ch) => {
-          if (ch.channel_id !== snap.channel_id) return ch;
-          changed = true;
+    listen<ChannelTelemetrySnapshot | ChannelTelemetrySnapshot[]>(
+      "instrument://telemetry",
+      (ev) => {
+        if (disposed) return;
+        const payload = ev.payload;
+        pushTelemetryBatch(payload);
+        const list = Array.isArray(payload) ? payload : [payload];
+        if (list.length === 0) return;
+
+        // Only update React halStatus state when a channel's lifecycle state actually transitions
+        // (prevents 1 Hz re-render storms across App.tsx / Analysis Studio).
+        setHalStatus((prev) => {
+          if (!prev.capabilities) return prev;
+          let stateChanged = false;
+          const nextChannels = prev.capabilities.channels.map((ch) => {
+            const snap = list.find((item) => item.channel_id === ch.channel_id);
+            if (!snap || snap.state === ch.state) return ch;
+            stateChanged = true;
+            return {
+              ...ch,
+              state: snap.state,
+              active_technique: snap.active_technique ?? ch.active_technique,
+              active_file_path: snap.active_file_path ?? ch.active_file_path,
+              active_dataset_id: snap.active_dataset_id ?? ch.active_dataset_id,
+            };
+          });
+          if (!stateChanged) return prev;
           return {
-            ...ch,
-            state: snap.state,
-            active_technique: snap.active_technique ?? ch.active_technique,
-            active_file_path: snap.active_file_path ?? ch.active_file_path,
-            active_dataset_id: snap.active_dataset_id ?? ch.active_dataset_id,
-            current_e_we_v: snap.e_we_v ?? ch.current_e_we_v,
-            current_i_a: snap.current_a ?? ch.current_i_a,
-            current_q_mah: snap.charge_mah ?? ch.current_q_mah,
-            elapsed_s: snap.elapsed_s,
-            points_streamed: snap.point_count,
-            current_cycle: snap.cycle_number ?? ch.current_cycle,
-            safety_flag: snap.safety_flag ?? ch.safety_flag,
-            telemetry_source: snap.telemetry_source ?? ch.telemetry_source,
+            ...prev,
+            any_running: nextChannels.some(
+              (c) => c.state === "Running" || c.state === "Armed"
+            ),
+            capabilities: {
+              ...prev.capabilities,
+              channels: nextChannels,
+            },
           };
         });
-        if (!changed) return prev;
-        return {
-          ...prev,
-          any_running: nextChannels.some(
-            (c) => c.state === "Running" || c.state === "Armed"
-          ),
-          capabilities: {
-            ...prev.capabilities,
-            channels: nextChannels,
-          },
-        };
-      });
-    })
+      }
+    )
       .then((fn) => {
         if (disposed) fn();
         else unlistenTelemetry = fn;
@@ -361,34 +356,26 @@ export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
       (c) => c.state === "Running" || c.state === "Armed"
     );
     if (halStatus.connected && runningHalCh) {
-      const snap = telemetryByChannel[runningHalCh.channel_id];
       const dsMatch =
-        lastLiveDataset && lastLiveDataset.id === (snap?.active_dataset_id ?? runningHalCh.active_dataset_id)
+        lastLiveDataset && lastLiveDataset.id === runningHalCh.active_dataset_id
           ? lastLiveDataset
           : lastLiveDataset;
       return {
         source: "hal",
         driverName: halStatus.capabilities?.model ?? String(halStatus.driver_kind ?? "HAL"),
         channelLabel: runningHalCh.label,
-        datasetId: snap?.active_dataset_id ?? runningHalCh.active_dataset_id ?? dsMatch?.id ?? null,
+        datasetId: runningHalCh.active_dataset_id ?? dsMatch?.id ?? null,
         datasetName: dsMatch?.name ?? `${runningHalCh.label} Live`,
         technique:
-          snap?.active_technique ??
-          runningHalCh.active_technique ??
-          dsMatch?.metadata.technique ??
-          "LIVE",
+          runningHalCh.active_technique ?? dsMatch?.metadata.technique ?? "LIVE",
         running: true,
         startedAtMs: liveStartedAtMs,
         lastUpdatedMs: lastStreamTickMs,
-        currentEWeV: snap?.e_we_v ?? runningHalCh.current_e_we_v ?? null,
+        currentEWeV: runningHalCh.current_e_we_v ?? null,
         currentIA:
-          snap?.current_a ??
-          runningHalCh.current_i_a ??
-          dsMatch?.metadata.applied_current_a ??
-          null,
-        pointCount:
-          snap?.point_count ?? runningHalCh.points_streamed ?? dsMatch?.row_count ?? 0,
-        cycleCount: snap?.cycle_number ?? runningHalCh.current_cycle ?? dsMatch?.cycles.length ?? 0,
+          runningHalCh.current_i_a ?? dsMatch?.metadata.applied_current_a ?? null,
+        pointCount: runningHalCh.points_streamed ?? dsMatch?.row_count ?? 0,
+        cycleCount: runningHalCh.current_cycle ?? dsMatch?.cycles.length ?? 0,
       };
     }
 
@@ -463,7 +450,6 @@ export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
     lastLiveDataset,
     liveStartedAtMs,
     lastStreamTickMs,
-    telemetryByChannel,
   ]);
 
   return {
@@ -476,11 +462,11 @@ export function useInstrumentSession(callbacks: UseInstrumentSessionCallbacks) {
     autoFollowLive,
     setAutoFollowLive,
     liveNowPlaying,
-    telemetryByChannel,
     lastCompletedEvent,
     dismissCompletedEvent,
     lastLiveDataset,
     triggerGlobalEstop,
+    clearLiveTelemetry,
     halConnected: halStatus.connected || sessionStatus.connected,
     halAnyRunning: halStatus.any_running || sessionStatus.running,
     estopLatched: halStatus.estop_latched,

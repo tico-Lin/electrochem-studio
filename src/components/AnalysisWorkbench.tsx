@@ -99,7 +99,7 @@ interface AnalysisWorkbenchProps {
   onGittAnalyze: (molarVol: number, molarMass: number) => void;
 }
 
-export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
+export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = React.memo(({
   activeTab,
   onChangeTab,
   activeDataset,
@@ -730,4 +730,4 @@ export const AnalysisWorkbench: React.FC<AnalysisWorkbenchProps> = ({
       )}
     </div>
   );
-};
+});

@@ -65,11 +65,12 @@ use crate::ingest::generic_text::{inspect_text_file, CustomImportProfile, TextPr
 use crate::ingest::load_dataset;
 #[cfg(feature = "gui")]
 use crate::instrument::{
-    builtin_recipe_presets, load_recipe_file, open_path_in_file_manager, register_biologic_olecom,
-    save_recipe_file, AutolabBridgeManager, ConnectionMode, DriverKind, ExperimentSequence,
-    HalConnectRequest, HalEnvironmentProbe, HalHubStatus, InstrumentBridgeStatus,
-    InstrumentHubManager, InstrumentSessionStatus, LiveMeasurementConfig, OleComRegistrationResult,
-    SafetyCheckReport, WatchFolderManager, WatchFolderStatus,
+    builtin_recipe_presets, inspect_mps_template, load_recipe_file, open_path_in_file_manager,
+    register_biologic_olecom, save_recipe_file, AutolabBridgeManager, ConnectionMode, DriverKind,
+    ExperimentSequence, HalConnectRequest, HalEnvironmentProbe, HalHubStatus,
+    InstrumentBridgeStatus, InstrumentHubManager, InstrumentSessionStatus, LiveMeasurementConfig,
+    MpsTemplateSummary, OleComRegistrationResult, SafetyCheckReport, WatchFolderManager,
+    WatchFolderStatus,
 };
 #[cfg(feature = "gui")]
 use crate::ir::{DownsampledSeries, PhysicalMetadata};
@@ -80,8 +81,8 @@ use crate::project::{
 };
 #[cfg(feature = "gui")]
 use crate::updater::{
-    check_for_updates, download_installer_streaming, open_release_url, UpdateCheckResult,
-    UpdaterConfigStore, UpdaterSettings,
+    check_for_updates, download_and_launch_silent_windows_update, download_installer_streaming,
+    open_release_url, UpdateCheckResult, UpdaterConfigStore, UpdaterSettings,
 };
 
 /// In-memory workspace state shared across Tauri IPC commands, Watch Folder, and live streaming.
@@ -1771,6 +1772,11 @@ mod tauri_commands {
     }
 
     #[tauri::command]
+    pub async fn hal_inspect_mps_template_cmd(path: String) -> Result<MpsTemplateSummary, String> {
+        run_blocking(move || inspect_mps_template(&PathBuf::from(&path))).await
+    }
+
+    #[tauri::command]
     pub async fn register_biologic_olecom_cmd(
         eclab_exe_path: String,
         unregister: bool,
@@ -2192,6 +2198,45 @@ mod tauri_commands {
     }
 
     #[tauri::command]
+    pub async fn updater_download_and_apply_silent_cmd(
+        app: tauri::AppHandle,
+        url: String,
+        api_asset_url: Option<String>,
+        expected_sha256: Option<String>,
+        sha256sums_url: Option<String>,
+        asset_name: Option<String>,
+    ) -> Result<bool, String> {
+        let store = updater_store_for_app(&app)?;
+        let app_handle = app.clone();
+        let res = run_blocking(move || {
+            let token = store.get_token();
+            download_and_launch_silent_windows_update(
+                &url,
+                api_asset_url.as_deref(),
+                token.as_deref(),
+                expected_sha256.as_deref(),
+                sha256sums_url.as_deref(),
+                asset_name.as_deref(),
+                move |evt| {
+                    let _ = app_handle.emit("updater-progress", evt);
+                },
+            )
+            .map_err(String::from)
+        })
+        .await;
+        match res {
+            Ok(_) => {
+                #[cfg(target_os = "windows")]
+                {
+                    app.exit(0);
+                }
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[tauri::command]
     pub async fn updater_open_url_cmd(url: String) -> Result<bool, String> {
         run_blocking(move || open_release_url(&url).map(|_| true).map_err(String::from)).await
     }
@@ -2309,6 +2354,7 @@ pub fn run() {
             tauri_commands::hal_builtin_recipes_cmd,
             tauri_commands::hal_save_recipe_cmd,
             tauri_commands::hal_load_recipe_cmd,
+            tauri_commands::hal_inspect_mps_template_cmd,
             tauri_commands::register_biologic_olecom_cmd,
             tauri_commands::get_app_logs_cmd,
             tauri_commands::clear_app_logs_cmd,
@@ -2322,6 +2368,7 @@ pub fn run() {
             tauri_commands::updater_check_cmd,
             tauri_commands::updater_download_installer_cmd,
             tauri_commands::updater_install_in_place_cmd,
+            tauri_commands::updater_download_and_apply_silent_cmd,
             tauri_commands::updater_open_url_cmd,
         ])
         .run(tauri::generate_context!())

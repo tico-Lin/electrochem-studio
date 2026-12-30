@@ -3,7 +3,6 @@ import {
   AlertOctagon,
   BarChart3,
   Contrast,
-  Cpu,
   Download,
   FileUp,
   FlaskConical,
@@ -33,7 +32,6 @@ interface TopRibbonProps {
   onLoadDemo: () => void;
   onOpenExport: () => void;
   onOpenThemeStudio: () => void;
-  onOpenInstrument?: () => void;
   liveInstrumentActive?: boolean;
   halConnected?: boolean;
   halAnyRunning?: boolean;
@@ -63,7 +61,6 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
   onLoadDemo,
   onOpenExport,
   onOpenThemeStudio,
-  onOpenInstrument,
   liveInstrumentActive = false,
   halConnected = false,
   halAnyRunning = false,
@@ -223,21 +220,6 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
           <Sparkles size={14} />
           <span className="hidden lg:inline">{t("ribbon.demo")}</span>
         </button>
-        {onOpenInstrument && !onChangeWorkspaceView && (
-          <button
-            type="button"
-            data-testid="ribbon-instrument-btn"
-            onClick={onOpenInstrument}
-            className="ec-btn relative"
-            title={t("inst.modalTitle")}
-          >
-            <Cpu size={14} />
-            <span className="hidden lg:inline">{t("ribbon.instrument")}</span>
-            {liveInstrumentActive && (
-              <span className="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            )}
-          </button>
-        )}
         {showGlobalEstop && (
           <button
             type="button"

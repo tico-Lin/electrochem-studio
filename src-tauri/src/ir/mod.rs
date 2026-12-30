@@ -96,9 +96,18 @@ impl Technique {
             Self::GITT
         } else if t.contains("pitt") || t.contains("potentiostatic intermittent") {
             Self::PITT
-        } else if t.contains("linear sweep") || t.contains("lsv") || t.contains("tafel") {
+        } else if t.contains("linear sweep")
+            || t.contains("linear polarization")
+            || t.contains("lsv")
+            || t.contains("tafel")
+            || t.split_whitespace().any(|w| w == "lp")
+        {
             Self::LSV
-        } else if t.contains("cyclic voltammetry") || t.split_whitespace().any(|w| w == "cv") {
+        } else if t.contains("cyclic voltammetry")
+            || t.contains("differential pulse")
+            || t.contains("square wave")
+            || t.split_whitespace().any(|w| w == "cv" || w == "dpv" || w == "swv")
+        {
             Self::CV
         } else if t.contains("gcpl")
             || t.contains("galvanostatic")
@@ -111,7 +120,9 @@ impl Technique {
             Self::CA
         } else if t.contains("chronopotentiometry") || t.split_whitespace().any(|w| w == "cp") {
             Self::CP
-        } else if t.contains("open circuit") || t.split_whitespace().any(|w| w == "ocv") {
+        } else if t.contains("open circuit")
+            || t.split_whitespace().any(|w| w == "ocv" || w == "wait")
+        {
             Self::OCV
         } else {
             Self::Generic

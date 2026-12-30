@@ -60,6 +60,7 @@ fn sp50e_real_78020_plus_15_empty_slots_returns_single_idle_dc_channel_and_passe
         name: "SP-50e CV".to_string(),
         description: String::new(),
         preset_id: None,
+        category: None,
         steps: vec![ExperimentStep::Cv {
             e_start_v: 0.0,
             e_vertex1_v: 0.5,
@@ -67,6 +68,9 @@ fn sp50e_real_78020_plus_15_empty_slots_returns_single_idle_dc_channel_and_passe
             e_end_v: 0.0,
             scan_rate_v_s: 0.05,
             cycles: 2,
+            vs_eoc: None,
+            reverse_scan: None,
+            advanced: Default::default(),
         }],
         created_at_iso8601: String::new(),
     };
@@ -83,12 +87,15 @@ fn sp50e_real_78020_plus_15_empty_slots_returns_single_idle_dc_channel_and_passe
         name: "PEIS".to_string(),
         description: String::new(),
         preset_id: None,
+        category: None,
         steps: vec![ExperimentStep::Peis {
             dc_potential_v: 0.0,
             amplitude_mv: 10.0,
             f_start_hz: 10000.0,
             f_end_hz: 1.0,
             points_per_decade: 5,
+            vs_eoc: None,
+            advanced: Default::default(),
         }],
         created_at_iso8601: String::new(),
     };

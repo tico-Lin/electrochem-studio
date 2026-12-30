@@ -824,8 +824,36 @@ export interface DeviceCapabilities {
   supports_pause: boolean;
 }
 
+export interface StepAdvancedConfig {
+  i_range?: string | null;
+  bandwidth?: number | null;
+  vs_eoc?: boolean | null;
+  e_safety_min_v?: number | null;
+  e_safety_max_v?: number | null;
+  i_safety_max_a?: number | null;
+}
+
+export interface ModuloBatSegment {
+  mode: "CC" | "CV" | "REST" | string;
+  value: number;
+  cutoff_v?: number | null;
+  duration_s: number;
+}
+
+export interface MpsTemplateSummary {
+  path: string;
+  file_name: string;
+  declared_count: number;
+  techniques: string[];
+}
+
 export type ExperimentStep =
-  | { technique: "OCV"; duration_s: number; sample_interval_s: number }
+  | {
+      technique: "OCV";
+      duration_s: number;
+      sample_interval_s: number;
+      advanced?: StepAdvancedConfig;
+    }
   | {
       technique: "CV";
       e_start_v: number;
@@ -834,8 +862,18 @@ export type ExperimentStep =
       e_end_v: number;
       scan_rate_v_s: number;
       cycles: number;
+      vs_eoc?: boolean | null;
+      reverse_scan?: boolean | null;
+      advanced?: StepAdvancedConfig;
     }
-  | { technique: "LSV"; e_start_v: number; e_end_v: number; scan_rate_v_s: number }
+  | {
+      technique: "LSV";
+      e_start_v: number;
+      e_end_v: number;
+      scan_rate_v_s: number;
+      vs_eoc?: boolean | null;
+      advanced?: StepAdvancedConfig;
+    }
   | {
       technique: "GCD";
       current_a: number;
@@ -843,6 +881,7 @@ export type ExperimentStep =
       e_max_v: number;
       cycles: number;
       rest_s: number;
+      advanced?: StepAdvancedConfig;
     }
   | {
       technique: "PEIS";
@@ -851,6 +890,8 @@ export type ExperimentStep =
       f_start_hz: number;
       f_end_hz: number;
       points_per_decade: number;
+      vs_eoc?: boolean | null;
+      advanced?: StepAdvancedConfig;
     }
   | {
       technique: "GEIS";
@@ -859,6 +900,109 @@ export type ExperimentStep =
       f_start_hz: number;
       f_end_hz: number;
       points_per_decade: number;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "CA";
+      e_step_v: number;
+      duration_s: number;
+      sample_interval_s: number;
+      e_step2_v?: number | null;
+      duration2_s?: number | null;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "CP";
+      current_a: number;
+      duration_s: number;
+      sample_interval_s: number;
+      e_min_v?: number | null;
+      e_max_v?: number | null;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "MODULO_BAT";
+      segments: ModuloBatSegment[];
+      cycles: number;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "GITT";
+      current_a: number;
+      pulse_duration_s: number;
+      relax_duration_s: number;
+      e_min_v: number;
+      e_max_v: number;
+      cycles: number;
+      sample_interval_s?: number;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "PITT";
+      e_start_v: number;
+      e_end_v: number;
+      step_v: number;
+      step_duration_s: number;
+      i_cutoff_a: number;
+      relax_duration_s: number;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "ZIR";
+      dc_potential_v: number;
+      amplitude_mv: number;
+      freq_hz: number;
+      comp_level_pct?: number;
+      average_n?: number;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "MOTT_SCHOTTKY";
+      e_start_v: number;
+      e_end_v: number;
+      step_count: number;
+      f_start_hz: number;
+      f_end_hz: number;
+      amplitude_mv: number;
+      points_per_decade: number;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "DPV";
+      e_start_v: number;
+      e_end_v: number;
+      pulse_height_mv: number;
+      pulse_width_ms: number;
+      step_height_mv: number;
+      step_time_ms: number;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "SWV";
+      e_start_v: number;
+      e_end_v: number;
+      pulse_height_mv: number;
+      pulse_width_ms: number;
+      step_height_mv: number;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "TAFEL";
+      e_start_vs_ocv_v: number;
+      e_end_vs_ocv_v: number;
+      scan_rate_v_s: number;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "WAIT";
+      duration_s: number;
+      advanced?: StepAdvancedConfig;
+    }
+  | {
+      technique: "CUSTOM_MPS";
+      template_path: string;
+      summary_techniques?: string[];
+      advanced?: StepAdvancedConfig;
     };
 
 export interface ExperimentSequence {
@@ -866,6 +1010,7 @@ export interface ExperimentSequence {
   name: string;
   description: string;
   preset_id?: string | null;
+  category?: string | null;
   steps: ExperimentStep[];
   created_at_iso8601: string;
 }
@@ -1109,6 +1254,7 @@ export interface UpdateCheckResult {
   asset_download_url: string | null;
   asset_api_url: string | null;
   asset_sha256: string | null;
+  sha256sums_url?: string | null;
   signature: string | null;
   has_in_place_signature: boolean;
   manifest_url: string | null;

@@ -997,6 +997,22 @@ pub fn generate_biologic_mps_for_device(
     lines.push("Ewe ctrl range : min = -10.00 V, max = 10.00 V".to_string());
     lines.push("Safety Limits :".to_string());
     lines.push("\tDo not start on E overload".to_string());
+    if let Some(first_adv) = sequence.steps.first().map(ExperimentStep::advanced) {
+        if first_adv.e_safety_min_v.is_some()
+            || first_adv.e_safety_max_v.is_some()
+            || first_adv.i_safety_max_a.is_some()
+        {
+            if let Some(emin) = first_adv.e_safety_min_v {
+                lines.push(format!("\tE min = {emin:.3} V"));
+            }
+            if let Some(emax) = first_adv.e_safety_max_v {
+                lines.push(format!("\tE max = {emax:.3} V"));
+            }
+            if let Some(imax) = first_adv.i_safety_max_a {
+                lines.push(format!("\tI max = {:.3} mA", imax.abs() * 1e3));
+            }
+        }
+    }
     lines.push("Electrode material : ".to_string());
     lines.push("Initial state : ".to_string());
     lines.push("Electrolyte : ".to_string());
@@ -1010,13 +1026,31 @@ pub fn generate_biologic_mps_for_device(
     lines.push("Turn to OCV between techniques".to_string());
     lines.push(String::new());
 
+    let resolve_i_range = |adv: &crate::instrument::hal::StepAdvancedConfig, fallback: &str| -> String {
+        adv.i_range
+            .as_deref()
+            .map(sanitize_mps_ascii)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    let resolve_bw = |adv: &crate::instrument::hal::StepAdvancedConfig| -> String {
+        adv.bandwidth.unwrap_or(5).clamp(1, 7).to_string()
+    };
+    let resolve_e_min = |adv: &crate::instrument::hal::StepAdvancedConfig| -> String {
+        format!("{:.3}", adv.e_safety_min_v.unwrap_or(-10.0))
+    };
+    let resolve_e_max = |adv: &crate::instrument::hal::StepAdvancedConfig| -> String {
+        format!("{:.3}", adv.e_safety_max_v.unwrap_or(10.0))
+    };
+
     for (idx, step) in sequence.steps.iter().enumerate() {
         let tech_num = idx + 1;
         lines.push(format!("Technique : {tech_num}"));
-        match *step {
+        match step {
             ExperimentStep::Ocv {
                 duration_s,
                 sample_interval_s,
+                advanced,
             } => {
                 lines.push("Open Circuit Voltage".to_string());
                 lines.push(mps_kv("tR (h:m:s)", &format_mps_duration(duration_s.max(0.1))));
@@ -1024,8 +1058,17 @@ pub fn generate_biologic_mps_for_device(
                 lines.push(mps_kv("record", "Ewe"));
                 lines.push(mps_kv("dER (mV)", "0.00"));
                 lines.push(mps_kv("dtR (s)", &format!("{:.4}", sample_interval_s.max(0.01))));
-                lines.push(mps_kv("E range min (V)", "-10.000"));
-                lines.push(mps_kv("E range max (V)", "10.000"));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+            }
+            ExperimentStep::Wait { duration_s, .. } => {
+                lines.push("Wait".to_string());
+                lines.push(mps_kv("select", "t"));
+                lines.push(mps_kv("td (h:m:s)", &format_mps_duration(duration_s.max(0.1))));
+                lines.push(mps_kv("from", "1"));
+                lines.push(mps_kv("tech. num.", "1"));
+                lines.push(mps_kv("ole", "0"));
+                lines.push(mps_kv("end", "0"));
             }
             ExperimentStep::Cv {
                 e_start_v,
@@ -1034,28 +1077,37 @@ pub fn generate_biologic_mps_for_device(
                 e_end_v,
                 scan_rate_v_s,
                 cycles,
+                vs_eoc,
+                reverse_scan,
+                advanced,
             } => {
                 let sr_mv_s = (scan_rate_v_s.abs() * 1e3).max(0.001);
+                let ref_str = if vs_eoc.or(advanced.vs_eoc).unwrap_or(false) {
+                    "Eoc"
+                } else {
+                    "Ref"
+                };
+                let rev_flag = if reverse_scan.unwrap_or(true) { "1" } else { "0" };
                 lines.push("Cyclic Voltammetry".to_string());
                 lines.push(mps_kv("Ei (V)", &format!("{e_start_v:.3}")));
-                lines.push(mps_kv("vs.", "Ref"));
+                lines.push(mps_kv("vs.", ref_str));
                 lines.push(mps_kv("dE/dt", &format!("{sr_mv_s:.3}")));
                 lines.push(mps_kv("dE/dt unit", "mV/s"));
                 lines.push(mps_kv("E1 (V)", &format!("{e_vertex1_v:.3}")));
                 lines.push(mps_kv("vs.", "Ref"));
                 lines.push(mps_kv("Step percent", "50"));
                 lines.push(mps_kv("N", "10"));
-                lines.push(mps_kv("E range min (V)", "-10.000"));
-                lines.push(mps_kv("E range max (V)", "10.000"));
-                lines.push(mps_kv("I Range", "Auto"));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &resolve_i_range(advanced, "Auto")));
                 lines.push(mps_kv("I Range min", "Unset"));
                 lines.push(mps_kv("I Range max", "Unset"));
                 lines.push(mps_kv("I Range init", "Unset"));
-                lines.push(mps_kv("Bandwidth", "5"));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
                 lines.push(mps_kv("E2 (V)", &format!("{e_vertex2_v:.3}")));
                 lines.push(mps_kv("vs.", "Ref"));
-                lines.push(mps_kv("nc cycles", &cycles.max(1).to_string()));
-                lines.push(mps_kv("Reverse Scan", "1"));
+                lines.push(mps_kv("nc cycles", &(*cycles).max(1).to_string()));
+                lines.push(mps_kv("Reverse Scan", rev_flag));
                 lines.push(mps_kv("Ef (V)", &format!("{e_end_v:.3}")));
                 lines.push(mps_kv("vs.", "Ref"));
             }
@@ -1063,8 +1115,15 @@ pub fn generate_biologic_mps_for_device(
                 e_start_v,
                 e_end_v,
                 scan_rate_v_s,
+                vs_eoc,
+                advanced,
             } => {
                 let sr_mv_s = (scan_rate_v_s.abs() * 1e3).max(0.001);
+                let ref_str = if vs_eoc.or(advanced.vs_eoc).unwrap_or(false) {
+                    "Eoc"
+                } else {
+                    "Ref"
+                };
                 lines.push("Linear Sweep Voltammetry".to_string());
                 lines.push(mps_kv("tR (h:m:s)", "00:00:00.0000"));
                 lines.push(mps_kv("dER/dt (mV/h)", "0.0"));
@@ -1073,7 +1132,7 @@ pub fn generate_biologic_mps_for_device(
                 lines.push(mps_kv("dE/dt", &format!("{sr_mv_s:.3}")));
                 lines.push(mps_kv("dE/dt unit", "mV/s"));
                 lines.push(mps_kv("Ei (V)", &format!("{e_start_v:.3}")));
-                lines.push(mps_kv("vs.", "Ref"));
+                lines.push(mps_kv("vs.", ref_str));
                 lines.push(mps_kv("EL (V)", &format!("{e_end_v:.3}")));
                 lines.push(mps_kv("vs.", "Ref"));
                 lines.push(mps_kv("record", "<I>"));
@@ -1082,13 +1141,37 @@ pub fn generate_biologic_mps_for_device(
                 lines.push(mps_kv("tI (s)", "0.0000"));
                 lines.push(mps_kv("step percent", "50"));
                 lines.push(mps_kv("N", "10"));
-                lines.push(mps_kv("E range min (V)", "-10.000"));
-                lines.push(mps_kv("E range max (V)", "10.000"));
-                lines.push(mps_kv("I Range", "Auto"));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &resolve_i_range(advanced, "Auto")));
                 lines.push(mps_kv("I Range min", "Unset"));
                 lines.push(mps_kv("I Range max", "Unset"));
                 lines.push(mps_kv("I Range init", "Unset"));
-                lines.push(mps_kv("Bandwidth", "5"));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
+            }
+            ExperimentStep::Tafel {
+                e_start_vs_ocv_v,
+                e_end_vs_ocv_v,
+                scan_rate_v_s,
+                advanced,
+            } => {
+                let sr_mv_s = (scan_rate_v_s.abs() * 1e3).max(0.01);
+                lines.push("Linear Polarization".to_string());
+                lines.push(mps_kv("tR (h:m:s)", "00:00:00.0000"));
+                lines.push(mps_kv("dER/dt (mV/h)", "0.0"));
+                lines.push(mps_kv("dER (mV)", "0"));
+                lines.push(mps_kv("dtR (s)", "0.0000"));
+                lines.push(mps_kv("dE/dt", &format!("{sr_mv_s:.3}")));
+                lines.push(mps_kv("dE/dt unit", "mV/s"));
+                lines.push(mps_kv("Ei (V)", &format!("{e_start_vs_ocv_v:.3}")));
+                lines.push(mps_kv("vs.", "Eoc"));
+                lines.push(mps_kv("EL (V)", &format!("{e_end_vs_ocv_v:.3}")));
+                lines.push(mps_kv("vs.", "Eoc"));
+                lines.push(mps_kv("record", "<I>"));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &resolve_i_range(advanced, "Auto")));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
             }
             ExperimentStep::Gcd {
                 current_a,
@@ -1096,10 +1179,14 @@ pub fn generate_biologic_mps_for_device(
                 e_max_v,
                 cycles,
                 rest_s,
+                advanced,
             } => {
                 let i_abs_a = current_a.abs().max(1e-6);
                 let i_ma = i_abs_a * 1e3;
-                let i_range = select_mps_ascii_i_range(i_abs_a);
+                let i_range = resolve_i_range(advanced, select_mps_ascii_i_range(i_abs_a));
+                let bw = resolve_bw(advanced);
+                let e_lo_s = resolve_e_min(advanced);
+                let e_hi_s = resolve_e_max(advanced);
                 let rest_str = format_mps_duration(rest_s.max(0.0));
                 let nc_repeat = cycles.saturating_sub(1).to_string();
                 let z = "0".to_string();
@@ -1108,95 +1195,247 @@ pub fn generate_biologic_mps_for_device(
                 let two_zero_t = ["00:00:00.0000".to_string(), "00:00:00.0000".to_string()];
                 let two_zero_f = ["0.000".to_string(), "0.000".to_string()];
                 let two_ma = ["mA".to_string(), "mA".to_string()];
-                let two_range = [i_range.to_string(), i_range.to_string()];
-                let two_bw = ["5".to_string(), "5".to_string()];
+                let two_range = [i_range.clone(), i_range];
+                let two_bw = [bw.clone(), bw];
 
                 lines.push("Galvanostatic Cycling with Potential Limitation".to_string());
-                lines.push(mps_multi_kv("Ns", &[z.clone(), one.clone()]));
+                lines.push(mps_multi_kv("Ns", &[z.clone(), one]));
                 lines.push(mps_multi_kv("Set I/C", &["I".to_string(), "I".to_string()]));
-                lines.push(mps_multi_kv(
-                    "Is",
-                    &[format!("{i_ma:.3}"), format!("-{i_ma:.3}")],
-                ));
+                lines.push(mps_multi_kv("Is", &[format!("{i_ma:.3}"), format!("-{i_ma:.3}")]));
                 lines.push(mps_multi_kv("unit Is", &two_ma));
-                lines.push(mps_multi_kv(
-                    "vs.",
-                    &["<None>".to_string(), "<None>".to_string()],
-                ));
+                lines.push(mps_multi_kv("vs.", &["<None>".to_string(), "<None>".to_string()]));
                 lines.push(mps_multi_kv("N", &["1.00".to_string(), "1.00".to_string()]));
-                lines.push(mps_multi_kv(
-                    "I sign",
-                    &["> 0".to_string(), "< 0".to_string()],
-                ));
-                lines.push(mps_multi_kv(
-                    "t1 (h:m:s)",
-                    &["24:00:00.0000".to_string(), "24:00:00.0000".to_string()],
-                ));
+                lines.push(mps_multi_kv("I sign", &["> 0".to_string(), "< 0".to_string()]));
+                lines.push(mps_multi_kv("t1 (h:m:s)", &["24:00:00.0000".to_string(), "24:00:00.0000".to_string()]));
                 lines.push(mps_multi_kv("I Range", &two_range));
                 lines.push(mps_multi_kv("Bandwidth", &two_bw));
-                lines.push(mps_multi_kv(
-                    "dE1 (mV)",
-                    &["0.00".to_string(), "0.00".to_string()],
-                ));
-                lines.push(mps_multi_kv(
-                    "dt1 (s)",
-                    &["1.0000".to_string(), "1.0000".to_string()],
-                ));
-                lines.push(mps_multi_kv(
-                    "EM (V)",
-                    &[format!("{e_max_v:.3}"), format!("{e_min_v:.3}")],
-                ));
+                lines.push(mps_multi_kv("dE1 (mV)", &["0.00".to_string(), "0.00".to_string()]));
+                lines.push(mps_multi_kv("dt1 (s)", &["1.0000".to_string(), "1.0000".to_string()]));
+                lines.push(mps_multi_kv("EM (V)", &[format!("{e_max_v:.3}"), format!("{e_min_v:.3}")]));
                 lines.push(mps_multi_kv("tM (h:m:s)", &two_zero_t));
                 lines.push(mps_multi_kv("Im", &two_zero_f));
                 lines.push(mps_multi_kv("unit Im", &two_ma));
                 lines.push(mps_multi_kv("dI/dt", &two_zero_f));
-                lines.push(mps_multi_kv(
-                    "dunit dI/dt",
-                    &["mA/s".to_string(), "mA/s".to_string()],
-                ));
-                lines.push(mps_multi_kv(
-                    "E range min (V)",
-                    &["-10.000".to_string(), "-10.000".to_string()],
-                ));
-                lines.push(mps_multi_kv(
-                    "E range max (V)",
-                    &["10.000".to_string(), "10.000".to_string()],
-                ));
+                lines.push(mps_multi_kv("dunit dI/dt", &["mA/s".to_string(), "mA/s".to_string()]));
+                lines.push(mps_multi_kv("E range min (V)", &[e_lo_s.clone(), e_lo_s]));
+                lines.push(mps_multi_kv("E range max (V)", &[e_hi_s.clone(), e_hi_s]));
                 lines.push(mps_multi_kv("dq", &two_zero_f));
-                lines.push(mps_multi_kv(
-                    "unit dq",
-                    &["A.h".to_string(), "A.h".to_string()],
-                ));
-                lines.push(mps_multi_kv(
-                    "dtq (s)",
-                    &["0.0000".to_string(), "0.0000".to_string()],
-                ));
+                lines.push(mps_multi_kv("unit dq", &["A.h".to_string(), "A.h".to_string()]));
+                lines.push(mps_multi_kv("dtq (s)", &["0.0000".to_string(), "0.0000".to_string()]));
                 lines.push(mps_multi_kv("dQM", &two_zero_f));
-                lines.push(mps_multi_kv(
-                    "unit dQM",
-                    &["mA.h".to_string(), "mA.h".to_string()],
-                ));
+                lines.push(mps_multi_kv("unit dQM", &["mA.h".to_string(), "mA.h".to_string()]));
                 lines.push(mps_multi_kv("dxM", &two_zero_f));
                 lines.push(mps_multi_kv("delta SoC (%)", &two_pass));
-                lines.push(mps_multi_kv(
-                    "tR (h:m:s)",
-                    &[rest_str.clone(), rest_str],
-                ));
-                lines.push(mps_multi_kv(
-                    "dER/dt (mV/h)",
-                    &["0.0".to_string(), "0.0".to_string()],
-                ));
-                lines.push(mps_multi_kv(
-                    "dER (mV)",
-                    &["0.00".to_string(), "0.00".to_string()],
-                ));
-                lines.push(mps_multi_kv(
-                    "dtR (s)",
-                    &["1.0000".to_string(), "1.0000".to_string()],
-                ));
+                lines.push(mps_multi_kv("tR (h:m:s)", &[rest_str.clone(), rest_str]));
+                lines.push(mps_multi_kv("dER/dt (mV/h)", &["0.0".to_string(), "0.0".to_string()]));
+                lines.push(mps_multi_kv("dER (mV)", &["0.00".to_string(), "0.00".to_string()]));
+                lines.push(mps_multi_kv("dtR (s)", &["1.0000".to_string(), "1.0000".to_string()]));
                 lines.push(mps_multi_kv("EL (V)", &two_pass));
                 lines.push(mps_multi_kv("goto Ns'", &[z.clone(), z.clone()]));
                 lines.push(mps_multi_kv("nc cycles", &[z, nc_repeat]));
+            }
+            ExperimentStep::Ca {
+                e_step_v,
+                duration_s,
+                sample_interval_s,
+                e_step2_v,
+                duration2_s,
+                advanced,
+            } => {
+                let mut e_vals = vec![format!("{e_step_v:.3}")];
+                let mut t_vals = vec![format_mps_duration(duration_s.max(0.1))];
+                let mut ns_vals = vec!["0".to_string()];
+                if let (Some(e2), Some(d2)) = (e_step2_v, duration2_s) {
+                    if *d2 > 0.0 {
+                        ns_vals.push("1".to_string());
+                        e_vals.push(format!("{e2:.3}"));
+                        t_vals.push(format_mps_duration(*d2));
+                    }
+                }
+                let n = ns_vals.len();
+                let ref_str = if advanced.vs_eoc.unwrap_or(false) { "Eoc" } else { "Ref" };
+                let bw = resolve_bw(advanced);
+                let ir = resolve_i_range(advanced, "Auto");
+                lines.push("Chronoamperometry / Chronocoulometry".to_string());
+                lines.push(mps_multi_kv("Ns", &ns_vals));
+                lines.push(mps_multi_kv("Ei (V)", &e_vals));
+                lines.push(mps_multi_kv("vs.", &vec![ref_str.to_string(); n]));
+                lines.push(mps_multi_kv("ti (h:m:s)", &t_vals));
+                lines.push(mps_multi_kv("Imax", &vec!["pass".to_string(); n]));
+                lines.push(mps_multi_kv("unit Imax", &vec!["mA".to_string(); n]));
+                lines.push(mps_multi_kv("dt (s)", &vec![format!("{:.4}", sample_interval_s.max(0.01)); n]));
+                lines.push(mps_multi_kv("E range min (V)", &vec![resolve_e_min(advanced); n]));
+                lines.push(mps_multi_kv("E range max (V)", &vec![resolve_e_max(advanced); n]));
+                lines.push(mps_multi_kv("I Range", &vec![ir; n]));
+                lines.push(mps_multi_kv("Bandwidth", &vec![bw; n]));
+            }
+            ExperimentStep::Cp {
+                current_a,
+                duration_s,
+                sample_interval_s,
+                e_min_v,
+                e_max_v,
+                advanced,
+            } => {
+                let i_range = resolve_i_range(advanced, select_mps_ascii_i_range(current_a.abs()));
+                let em_s = e_max_v.or(*e_min_v).map(|v| format!("{v:.3}")).unwrap_or_else(|| "pass".to_string());
+                lines.push("Chronopotentiometry".to_string());
+                lines.push(mps_kv("Ns", "0"));
+                lines.push(mps_kv("Is", &format!("{:.3}", current_a * 1e3)));
+                lines.push(mps_kv("unit Is", "mA"));
+                lines.push(mps_kv("vs.", "<None>"));
+                lines.push(mps_kv("ts (h:m:s)", &format_mps_duration(duration_s.max(0.1))));
+                lines.push(mps_kv("EM (V)", &em_s));
+                lines.push(mps_kv("dt (s)", &format!("{:.4}", sample_interval_s.max(0.01))));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &i_range));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
+            }
+            ExperimentStep::ModuloBat {
+                segments,
+                cycles,
+                advanced,
+            } => {
+                let n = segments.len().max(1);
+                let mut ns_vals = Vec::with_capacity(n);
+                let mut ctrl_types = Vec::with_capacity(n);
+                let mut ctrl_vals = Vec::with_capacity(n);
+                let mut ctrl_units = Vec::with_capacity(n);
+                let mut lim_types = Vec::with_capacity(n);
+                let mut lim_vals = Vec::with_capacity(n);
+                let mut lim_units = Vec::with_capacity(n);
+                let mut ti_vals = Vec::with_capacity(n);
+                let mut repeats = Vec::with_capacity(n);
+                for (si, seg) in segments.iter().enumerate() {
+                    ns_vals.push(si.to_string());
+                    let mode_up = seg.mode.to_ascii_uppercase();
+                    if mode_up == "CV" {
+                        ctrl_types.push("CV".to_string());
+                        ctrl_vals.push(format!("{:.3}", seg.value));
+                        ctrl_units.push("V".to_string());
+                        lim_types.push("Time".to_string());
+                        lim_vals.push(format!("{:.2}", seg.duration_s.max(0.1)));
+                        lim_units.push("s".to_string());
+                    } else if mode_up == "REST" {
+                        ctrl_types.push("OCV".to_string());
+                        ctrl_vals.push("0.000".to_string());
+                        ctrl_units.push("mA".to_string());
+                        lim_types.push("Time".to_string());
+                        lim_vals.push(format!("{:.2}", seg.duration_s.max(0.1)));
+                        lim_units.push("s".to_string());
+                    } else {
+                        ctrl_types.push("CC".to_string());
+                        ctrl_vals.push(format!("{:.3}", seg.value * 1e3));
+                        ctrl_units.push("mA".to_string());
+                        if let Some(cv) = seg.cutoff_v {
+                            lim_types.push("Ewe".to_string());
+                            lim_vals.push(format!("{cv:.3}"));
+                            lim_units.push("V".to_string());
+                        } else {
+                            lim_types.push("Time".to_string());
+                            lim_vals.push(format!("{:.2}", seg.duration_s.max(0.1)));
+                            lim_units.push("s".to_string());
+                        }
+                    }
+                    ti_vals.push(format_mps_duration(seg.duration_s.max(0.1)));
+                    repeats.push(if si + 1 == n {
+                        (*cycles).max(1).to_string()
+                    } else {
+                        "0".to_string()
+                    });
+                }
+                lines.push("Modulo Bat".to_string());
+                lines.push(mps_multi_kv("Ns", &ns_vals));
+                lines.push(mps_multi_kv("ctrl_type", &ctrl_types));
+                lines.push(mps_multi_kv("ctrl1_val", &ctrl_vals));
+                lines.push(mps_multi_kv("ctrl1_val_unit", &ctrl_units));
+                lines.push(mps_multi_kv("lim1_type", &lim_types));
+                lines.push(mps_multi_kv("lim1_value", &lim_vals));
+                lines.push(mps_multi_kv("lim1_value_unit", &lim_units));
+                lines.push(mps_multi_kv("ti (h:m:s)", &ti_vals));
+                lines.push(mps_multi_kv("E range min (V)", &vec![resolve_e_min(advanced); n]));
+                lines.push(mps_multi_kv("E range max (V)", &vec![resolve_e_max(advanced); n]));
+                lines.push(mps_multi_kv("I Range", &vec![resolve_i_range(advanced, "Auto"); n]));
+                lines.push(mps_multi_kv("Bandwidth", &vec![resolve_bw(advanced); n]));
+                lines.push(mps_multi_kv("ctrl_repeat", &repeats));
+            }
+            ExperimentStep::Gitt {
+                current_a,
+                pulse_duration_s,
+                relax_duration_s,
+                e_min_v,
+                e_max_v,
+                cycles,
+                sample_interval_s,
+                advanced,
+            } => {
+                let i_ma = current_a * 1e3;
+                let ir = resolve_i_range(advanced, select_mps_ascii_i_range(current_a.abs()));
+                let dt_s = format!("{:.4}", sample_interval_s.max(0.05));
+                lines.push("Galvanostatic Intermittent Titration Technique".to_string());
+                lines.push(mps_kv("Is", &format!("{i_ma:.3}")));
+                lines.push(mps_kv("unit Is", "mA"));
+                lines.push(mps_kv("tp (h:m:s)", &format_mps_duration(pulse_duration_s.max(0.1))));
+                lines.push(mps_kv("tR (h:m:s)", &format_mps_duration(relax_duration_s.max(0.0))));
+                lines.push(mps_kv("dt (s)", &dt_s));
+                lines.push(mps_kv("E min (V)", &format!("{e_min_v:.3}")));
+                lines.push(mps_kv("E max (V)", &format!("{e_max_v:.3}")));
+                lines.push(mps_kv("nc cycles", &(*cycles).max(1).to_string()));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &ir));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
+            }
+            ExperimentStep::Pitt {
+                e_start_v,
+                e_end_v,
+                step_v,
+                step_duration_s,
+                i_cutoff_a,
+                relax_duration_s,
+                advanced,
+            } => {
+                let ir = resolve_i_range(advanced, select_mps_ascii_i_range(i_cutoff_a.abs()));
+                lines.push("Potentiostatic Intermittent Titration Technique".to_string());
+                lines.push(mps_kv("Ei (V)", &format!("{e_start_v:.3}")));
+                lines.push(mps_kv("Ef (V)", &format!("{e_end_v:.3}")));
+                lines.push(mps_kv("dE (mV)", &format!("{:.2}", step_v.abs() * 1e3)));
+                lines.push(mps_kv("ti (h:m:s)", &format_mps_duration(step_duration_s.max(0.1))));
+                lines.push(mps_kv("Im", &format!("{:.3}", i_cutoff_a.abs() * 1e3)));
+                lines.push(mps_kv("unit Im", "mA"));
+                lines.push(mps_kv("tR (h:m:s)", &format_mps_duration(relax_duration_s.max(0.0))));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &ir));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
+            }
+            ExperimentStep::Zir {
+                dc_potential_v,
+                amplitude_mv,
+                freq_hz,
+                comp_level_pct,
+                average_n,
+                advanced,
+            } => {
+                let (fv, fu) = format_mps_freq(*freq_hz);
+                let ref_str = if advanced.vs_eoc.unwrap_or(dc_potential_v.abs() < 1e-9) {
+                    "Eoc"
+                } else {
+                    "Ref"
+                };
+                lines.push("ZIR".to_string());
+                lines.push(mps_kv("E (V)", &format!("{dc_potential_v:.4}")));
+                lines.push(mps_kv("vs.", ref_str));
+                lines.push(mps_kv("f", &fv));
+                lines.push(mps_kv("unit f", fu));
+                lines.push(mps_kv("Va (mV)", &format!("{amplitude_mv:.1}")));
+                lines.push(mps_kv("Na", &(*average_n).max(1).to_string()));
+                lines.push(mps_kv("Comp. level (%)", &format!("{comp_level_pct:.1}")));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &resolve_i_range(advanced, "Auto")));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
             }
             ExperimentStep::Peis {
                 dc_potential_v,
@@ -1204,10 +1443,12 @@ pub fn generate_biologic_mps_for_device(
                 f_start_hz,
                 f_end_hz,
                 points_per_decade,
+                vs_eoc,
+                advanced,
             } => {
-                let (fi_val, fi_unit) = format_mps_freq(f_start_hz);
-                let (ff_val, ff_unit) = format_mps_freq(f_end_hz);
-                let vs_ref = if dc_potential_v.abs() < 1e-9 {
+                let (fi_val, fi_unit) = format_mps_freq(*f_start_hz);
+                let (ff_val, ff_unit) = format_mps_freq(*f_end_hz);
+                let vs_ref = if vs_eoc.or(advanced.vs_eoc).unwrap_or(dc_potential_v.abs() < 1e-9) {
                     "Eoc"
                 } else {
                     "Ref"
@@ -1225,17 +1466,17 @@ pub fn generate_biologic_mps_for_device(
                 lines.push(mps_kv("unit fi", fi_unit));
                 lines.push(mps_kv("ff", &ff_val));
                 lines.push(mps_kv("unit ff", ff_unit));
-                lines.push(mps_kv("Nd", &points_per_decade.max(1).to_string()));
+                lines.push(mps_kv("Nd", &(*points_per_decade).max(1).to_string()));
                 lines.push(mps_kv("Points", "per decade"));
                 lines.push(mps_kv("spacing", "Logarithmic"));
                 lines.push(mps_kv("Va (mV)", &format!("{amplitude_mv:.1}")));
                 lines.push(mps_kv("pw", "0.10"));
                 lines.push(mps_kv("Na", "2"));
                 lines.push(mps_kv("corr", "0"));
-                lines.push(mps_kv("E range min (V)", "-10.000"));
-                lines.push(mps_kv("E range max (V)", "10.000"));
-                lines.push(mps_kv("I Range", "Auto"));
-                lines.push(mps_kv("Bandwidth", "5"));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &resolve_i_range(advanced, "Auto")));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
                 lines.push(mps_kv("nc cycles", "0"));
                 lines.push(mps_kv("goto Ns'", "0"));
                 lines.push(mps_kv("nr cycles", "0"));
@@ -1247,10 +1488,14 @@ pub fn generate_biologic_mps_for_device(
                 f_start_hz,
                 f_end_hz,
                 points_per_decade,
+                advanced,
             } => {
-                let (fi_val, fi_unit) = format_mps_freq(f_start_hz);
-                let (ff_val, ff_unit) = format_mps_freq(f_end_hz);
-                let i_range = select_mps_ascii_i_range(dc_current_a.abs().max(amplitude_a.abs()));
+                let (fi_val, fi_unit) = format_mps_freq(*f_start_hz);
+                let (ff_val, ff_unit) = format_mps_freq(*f_end_hz);
+                let i_range = resolve_i_range(
+                    advanced,
+                    select_mps_ascii_i_range(dc_current_a.abs().max(amplitude_a.abs())),
+                );
                 lines.push("Galvano Electrochemical Impedance Spectroscopy".to_string());
                 lines.push(mps_kv("Mode", "Single sine"));
                 lines.push(mps_kv("Is", &format!("{:.3}", dc_current_a * 1e3)));
@@ -1264,7 +1509,7 @@ pub fn generate_biologic_mps_for_device(
                 lines.push(mps_kv("unit fi", fi_unit));
                 lines.push(mps_kv("ff", &ff_val));
                 lines.push(mps_kv("unit ff", ff_unit));
-                lines.push(mps_kv("Nd", &points_per_decade.max(1).to_string()));
+                lines.push(mps_kv("Nd", &(*points_per_decade).max(1).to_string()));
                 lines.push(mps_kv("Points", "per decade"));
                 lines.push(mps_kv("spacing", "Logarithmic"));
                 lines.push(mps_kv("Ia/Va", "Ia"));
@@ -1274,14 +1519,87 @@ pub fn generate_biologic_mps_for_device(
                 lines.push(mps_kv("pw", "0.10"));
                 lines.push(mps_kv("Na", "2"));
                 lines.push(mps_kv("corr", "0"));
-                lines.push(mps_kv("E range min (V)", "-10.000"));
-                lines.push(mps_kv("E range max (V)", "10.000"));
-                lines.push(mps_kv("I Range", i_range));
-                lines.push(mps_kv("Bandwidth", "5"));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &i_range));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
                 lines.push(mps_kv("nc cycles", "0"));
                 lines.push(mps_kv("goto Ns'", "0"));
                 lines.push(mps_kv("nr cycles", "0"));
                 lines.push(mps_kv("inc. cycle", "0"));
+            }
+            ExperimentStep::MottSchottky {
+                e_start_v,
+                e_end_v,
+                step_count,
+                f_start_hz,
+                f_end_hz,
+                amplitude_mv,
+                points_per_decade,
+                advanced,
+            } => {
+                let (fi_val, fi_unit) = format_mps_freq(*f_start_hz);
+                let (ff_val, ff_unit) = format_mps_freq(*f_end_hz);
+                lines.push("Mott-Schottky".to_string());
+                lines.push(mps_kv("Ei (V)", &format!("{e_start_v:.3}")));
+                lines.push(mps_kv("Ef (V)", &format!("{e_end_v:.3}")));
+                lines.push(mps_kv("N", &(*step_count).max(2).to_string()));
+                lines.push(mps_kv("fi", &fi_val));
+                lines.push(mps_kv("unit fi", fi_unit));
+                lines.push(mps_kv("ff", &ff_val));
+                lines.push(mps_kv("unit ff", ff_unit));
+                lines.push(mps_kv("Nd", &(*points_per_decade).max(1).to_string()));
+                lines.push(mps_kv("Va (mV)", &format!("{amplitude_mv:.1}")));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &resolve_i_range(advanced, "Auto")));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
+            }
+            ExperimentStep::Dpv {
+                e_start_v,
+                e_end_v,
+                pulse_height_mv,
+                pulse_width_ms,
+                step_height_mv,
+                step_time_ms,
+                advanced,
+            } => {
+                lines.push("Differential Pulse Voltammetry".to_string());
+                lines.push(mps_kv("Ei (V)", &format!("{e_start_v:.3}")));
+                lines.push(mps_kv("Ef (V)", &format!("{e_end_v:.3}")));
+                lines.push(mps_kv("PH (mV)", &format!("{pulse_height_mv:.2}")));
+                lines.push(mps_kv("PW (ms)", &format!("{pulse_width_ms:.2}")));
+                lines.push(mps_kv("SH (mV)", &format!("{step_height_mv:.2}")));
+                lines.push(mps_kv("ST (ms)", &format!("{step_time_ms:.2}")));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &resolve_i_range(advanced, "Auto")));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
+            }
+            ExperimentStep::Swv {
+                e_start_v,
+                e_end_v,
+                pulse_height_mv,
+                pulse_width_ms,
+                step_height_mv,
+                advanced,
+            } => {
+                lines.push("Square Wave Voltammetry".to_string());
+                lines.push(mps_kv("Ei (V)", &format!("{e_start_v:.3}")));
+                lines.push(mps_kv("Ef (V)", &format!("{e_end_v:.3}")));
+                lines.push(mps_kv("PH (mV)", &format!("{pulse_height_mv:.2}")));
+                lines.push(mps_kv("PW (ms)", &format!("{pulse_width_ms:.2}")));
+                lines.push(mps_kv("SH (mV)", &format!("{step_height_mv:.2}")));
+                lines.push(mps_kv("E range min (V)", &resolve_e_min(advanced)));
+                lines.push(mps_kv("E range max (V)", &resolve_e_max(advanced)));
+                lines.push(mps_kv("I Range", &resolve_i_range(advanced, "Auto")));
+                lines.push(mps_kv("Bandwidth", &resolve_bw(advanced)));
+            }
+            ExperimentStep::CustomMps { .. } => {
+                return Err(
+                    "instErr.MPS_WRITE_FAILED|Custom .mps template must be dispatched directly via LoadSettings"
+                        .to_string(),
+                );
             }
         }
         lines.push(String::new());
@@ -1298,6 +1616,50 @@ pub fn generate_biologic_mps_for_device(
     })
     .map_err(|e| format!("instErr.MPS_WRITE_FAILED|{e}"))?;
     Ok(normalized_path)
+}
+
+/// Summary parsed from an existing EC-Lab `.mps` template file for direct execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MpsTemplateSummary {
+    pub path: String,
+    pub file_name: String,
+    pub declared_count: usize,
+    pub techniques: Vec<String>,
+}
+
+/// Inspect any user-provided `.mps` template file and extract its linked technique summary
+/// so `LiveWorkbench` can preview and pass it straight to EC-Lab `LoadSettings`.
+pub fn inspect_mps_template(path: &Path) -> std::result::Result<MpsTemplateSummary, String> {
+    if !path.is_file() {
+        return Err(format!(
+            "instErr.MPS_WRITE_FAILED|template file not found: {}",
+            path.display()
+        ));
+    }
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mps"));
+    if !ext_ok {
+        return Err(format!(
+            "instErr.MPS_WRITE_FAILED|expected .mps file: {}",
+            path.display()
+        ));
+    }
+    let (declared_count, specs) = crate::ingest::biologic::parse_mps_sequence(path)
+        .map_err(|e| format!("instErr.MPS_WRITE_FAILED|{e}"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("template.mps")
+        .to_string();
+    let techniques = specs.into_iter().map(|s| s.raw_name).collect();
+    Ok(MpsTemplateSummary {
+        path: path.to_string_lossy().to_string(),
+        file_name,
+        declared_count,
+        techniques,
+    })
 }
 
 /// Discovered EC-Lab channel payload returned by real `EClabCOM.EClabExe` queries.
@@ -1511,6 +1873,37 @@ pub fn is_virtual_eclab_device(device_type: Option<&str>) -> bool {
         let lower = dt.trim().to_ascii_lowercase();
         lower.contains("virtual") || lower.contains("demo") || lower.contains("sim")
     })
+}
+
+/// Probe up to `max_slots` EC-Lab device indices (`0..max_slots`), stopping early after
+/// `max_consecutive_misses` consecutive missing/empty slots (resetting the miss counter whenever
+/// a real device is discovered so non-contiguous setups like two SP-50e instruments are all found).
+pub fn collect_olecom_devices<F>(
+    max_slots: u32,
+    max_consecutive_misses: usize,
+    mut probe_device: F,
+) -> Vec<OleComDiscoveredDevice>
+where
+    F: FnMut(u32) -> Option<OleComDiscoveredDevice>,
+{
+    let mut devices = Vec::new();
+    let mut consecutive_misses = 0usize;
+    let miss_limit = max_consecutive_misses.max(1);
+    for dev_idx in 0..max_slots {
+        match probe_device(dev_idx) {
+            Some(dev) => {
+                consecutive_misses = 0;
+                devices.push(dev);
+            }
+            None => {
+                consecutive_misses += 1;
+                if consecutive_misses >= miss_limit {
+                    break;
+                }
+            }
+        }
+    }
+    devices
 }
 
 /// Native Rust Windows COM engine for BioLogic EC-Lab 11.61 (`EClabCOM.EClabExe` / `IEClabExe`).
@@ -2391,12 +2784,20 @@ pub fn query_biologic_olecom_capabilities(
         // Disable popup windows when supported (ignored on EC-Lab v11.50 where absent).
         let _ = sess.invoke_method("EnableMessagesWindows", &[olecom_native::ComInArg::Int(0)]);
 
-        let mut devices = Vec::new();
-        for dev_idx in 0u32..100 {
-            let res = sess.invoke_method(
+        let mut first_err: Option<String> = None;
+        let devices = collect_olecom_devices(8, 2, |dev_idx| {
+            let res = match sess.invoke_method(
                 "GetDeviceSN",
                 &[olecom_native::ComInArg::Int(dev_idx as i32)],
-            )?;
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    return None;
+                }
+            };
             let dev_sn = res.out_args.first().and_then(|v| v.as_i32()).unwrap_or(0);
             let ch_sns = res
                 .out_args
@@ -2410,7 +2811,7 @@ pub fn query_biologic_olecom_capabilities(
                 .or_else(|| res.retval.as_ref().and_then(|v| v.as_i32()))
                 .unwrap_or(0);
             if ok_code != 1 {
-                break;
+                return None;
             }
 
             let device_type = sess
@@ -2554,11 +2955,11 @@ pub fn query_biologic_olecom_capabilities(
             }
 
             if ch_list.is_empty() {
-                continue;
+                return None;
             }
 
             let is_online = dev_sn > 0 || test_conn_ok == Some(1) || !ch_list.is_empty();
-            devices.push(OleComDiscoveredDevice {
+            Some(OleComDiscoveredDevice {
                 device_index: dev_idx,
                 device_type,
                 device_serial: if dev_sn > 0 {
@@ -2568,7 +2969,13 @@ pub fn query_biologic_olecom_capabilities(
                 },
                 is_online,
                 channels: ch_list,
-            });
+            })
+        });
+
+        if devices.is_empty() {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
 
         Ok(OleComDiscoveryPayload {
@@ -3625,21 +4032,34 @@ where
         ds.metadata.active_mass_g = Some(2e-3);
         ds.metadata.electrode_area_cm2 = Some(1.0);
         ds.metadata.technique = match step {
-            ExperimentStep::Ocv { .. } => Technique::OCV,
-            ExperimentStep::Cv { .. } => Technique::CV,
-            ExperimentStep::Lsv { .. } => Technique::LSV,
-            ExperimentStep::Gcd { .. } => Technique::GCD,
+            ExperimentStep::Ocv { .. } | ExperimentStep::Wait { .. } => Technique::OCV,
+            ExperimentStep::Cv { .. } | ExperimentStep::Dpv { .. } | ExperimentStep::Swv { .. } => {
+                Technique::CV
+            }
+            ExperimentStep::Lsv { .. } | ExperimentStep::Tafel { .. } => Technique::LSV,
+            ExperimentStep::Gcd { .. } | ExperimentStep::ModuloBat { .. } => Technique::GCD,
             ExperimentStep::Peis { .. } => Technique::PEIS,
             ExperimentStep::Geis { .. } => Technique::GEIS,
+            ExperimentStep::Ca { .. } => Technique::CA,
+            ExperimentStep::Cp { .. } => Technique::CP,
+            ExperimentStep::Gitt { .. } => Technique::GITT,
+            ExperimentStep::Pitt { .. } => Technique::PITT,
+            ExperimentStep::Zir { .. } => Technique::ZIR,
+            ExperimentStep::MottSchottky { .. } => Technique::MottSchottky,
+            ExperimentStep::CustomMps { .. } => Technique::Generic,
         };
-        match *step {
-            ExperimentStep::Cv { scan_rate_v_s, .. } | ExperimentStep::Lsv { scan_rate_v_s, .. } => {
-                ds.metadata.scan_rate_v_s = Some(scan_rate_v_s);
+        match step {
+            ExperimentStep::Cv { scan_rate_v_s, .. }
+            | ExperimentStep::Lsv { scan_rate_v_s, .. }
+            | ExperimentStep::Tafel { scan_rate_v_s, .. } => {
+                ds.metadata.scan_rate_v_s = Some(*scan_rate_v_s);
                 ds.metadata
                     .param_sources
                     .insert("scan_rate_v_s".to_string(), ParamSource::NativeHeader);
             }
-            ExperimentStep::Gcd { current_a, .. } => {
+            ExperimentStep::Gcd { current_a, .. }
+            | ExperimentStep::Cp { current_a, .. }
+            | ExperimentStep::Gitt { current_a, .. } => {
                 ds.metadata.applied_current_a = Some(current_a.abs());
                 ds.metadata
                     .param_sources
@@ -3651,9 +4071,9 @@ where
                 amplitude_mv,
                 ..
             } => {
-                ds.metadata.eis_freq_min_hz = Some(f_start_hz.min(f_end_hz));
-                ds.metadata.eis_freq_max_hz = Some(f_start_hz.max(f_end_hz));
-                ds.metadata.eis_amplitude_v = Some(amplitude_mv * 1e-3);
+                ds.metadata.eis_freq_min_hz = Some(f_start_hz.min(*f_end_hz));
+                ds.metadata.eis_freq_max_hz = Some(f_start_hz.max(*f_end_hz));
+                ds.metadata.eis_amplitude_v = Some(*amplitude_mv * 1e-3);
             }
             _ => {}
         }
@@ -3661,7 +4081,7 @@ where
         workspace.upsert_by_id(ds);
         let delay = Duration::from_millis(step_delay_ms);
 
-        match *step {
+        match step.clone() {
             ExperimentStep::Peis {
                 f_start_hz,
                 f_end_hz,
@@ -3851,6 +4271,7 @@ where
                 e_start_v,
                 e_end_v,
                 scan_rate_v_s,
+                ..
             } => {
                 let n_pts = 80usize;
                 let sr = scan_rate_v_s.abs().max(1e-4);
@@ -3954,6 +4375,89 @@ where
                         bi.clear();
                         last_flush = Instant::now();
                         let pct = ((step_idx as f64 + (idx + 1) as f64 / total_pts as f64)
+                            / total_steps as f64)
+                            * 100.0;
+                        on_progress(VirtualStepProgress {
+                            channel_id,
+                            step_index: step_idx,
+                            points_streamed: total_points,
+                            progress_pct: pct,
+                            dataset: summary,
+                        });
+                    }
+                    if delay > Duration::ZERO {
+                        thread::sleep(delay);
+                    }
+                }
+            }
+            _ => {
+                // Representative transient / voltammetric simulation for v1.8.0 extended techniques
+                let n_pts = 40usize;
+                let dt = (step.estimated_duration_s().max(4.0) / n_pts as f64).clamp(0.05, 10.0);
+                let mut bt = Vec::with_capacity(VIRTUAL_BATCH_SIZE);
+                let mut be = Vec::with_capacity(VIRTUAL_BATCH_SIZE);
+                let mut bi = Vec::with_capacity(VIRTUAL_BATCH_SIZE);
+                let mut last_flush = Instant::now();
+                for k in 0..n_pts {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let frac = k as f64 / (n_pts - 1).max(1) as f64;
+                    let t = k as f64 * dt;
+                    let (e, i_a) = match step {
+                        ExperimentStep::Ca { e_step_v, .. } => {
+                            (*e_step_v, 1.5e-3 / (t + 0.25).sqrt())
+                        }
+                        ExperimentStep::Cp { current_a, .. } => {
+                            (0.15 + 0.65 * frac, *current_a)
+                        }
+                        ExperimentStep::Gitt {
+                            current_a,
+                            e_min_v,
+                            e_max_v,
+                            ..
+                        } => {
+                            let pulsing = (k % 10) < 4;
+                            let e = e_min_v + frac * (e_max_v - e_min_v);
+                            (if pulsing { e + 0.04 } else { e }, if pulsing { *current_a } else { 0.0 })
+                        }
+                        ExperimentStep::Dpv {
+                            e_start_v, e_end_v, ..
+                        }
+                        | ExperimentStep::Swv {
+                            e_start_v, e_end_v, ..
+                        } => {
+                            let e = e_start_v + frac * (e_end_v - e_start_v);
+                            let mid = 0.5 * (e_start_v + e_end_v);
+                            let peak = 3.0e-4 * (-((e - mid) / 0.08).powi(2)).exp();
+                            (e, peak)
+                        }
+                        ExperimentStep::Tafel {
+                            e_start_vs_ocv_v,
+                            e_end_vs_ocv_v,
+                            ..
+                        } => {
+                            let e = e_start_vs_ocv_v + frac * (e_end_vs_ocv_v - e_start_vs_ocv_v);
+                            let i_a = 1e-5 * (10f64.powf((e / 0.09).clamp(-3.0, 3.0)) - 1.0);
+                            (e, i_a)
+                        }
+                        _ => (0.28 + 0.02 * (frac * PI).sin(), 0.0),
+                    };
+                    bt.push(t);
+                    be.push(e);
+                    bi.push(i_a);
+                    total_points += 1;
+                    let is_last = k + 1 == n_pts;
+                    if bt.len() >= VIRTUAL_BATCH_SIZE
+                        || last_flush.elapsed() >= VIRTUAL_FLUSH_INTERVAL
+                        || is_last
+                    {
+                        let summary = workspace.append_live_cv_batch(&ds_id, &bt, &be, &bi);
+                        bt.clear();
+                        be.clear();
+                        bi.clear();
+                        last_flush = Instant::now();
+                        let pct = ((step_idx as f64 + (k + 1) as f64 / n_pts as f64)
                             / total_steps as f64)
                             * 100.0;
                         on_progress(VirtualStepProgress {

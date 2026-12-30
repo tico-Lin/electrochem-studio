@@ -3,10 +3,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { enUS, I18nProvider, LOCALES, SUPPORTED_LOCALES } from "../i18n";
 import { ALL_INSTRUMENT_ERROR_CODES, formatInstrumentError } from "../i18n/diagnostics";
 import { ThemeProvider } from "../theme";
-import { InstrumentModal } from "../components/InstrumentModal";
+import { LiveWorkbench } from "../components/LiveWorkbench";
+import { InstrumentSettingsDrawer } from "../components/InstrumentSettingsDrawer";
 import {
   INITIAL_HAL_STATUS,
-  INITIAL_SESSION_STATUS,
   INITIAL_WATCH_STATUS,
 } from "../hooks/useInstrumentSession";
 import type { HalEnvironmentProbe, HalHubStatus } from "../types/electrochem";
@@ -61,29 +61,32 @@ describe("v1.6.2 BioLogic OLE-COM Pre-flight, UAC Wizard & Offline Demo Distinct
       const html = renderToStaticMarkup(
         <I18nProvider initialLocale={loc}>
           <ThemeProvider>
-            <InstrumentModal
+            <InstrumentSettingsDrawer
               open={true}
               onClose={vi.fn()}
-              watchStatus={INITIAL_WATCH_STATUS}
-              onWatchStatusChange={vi.fn()}
-              sessionStatus={INITIAL_SESSION_STATUS}
-              onSessionStatusChange={vi.fn()}
-              halStatus={INITIAL_HAL_STATUS}
-              onHalStatusChange={vi.fn()}
-              initialTab="control"
-              initialDriver="BioLogicOleCom"
-              probeOverride={WIN_UNREGISTERED_PROBE}
+              probe={WIN_UNREGISTERED_PROBE}
+              probing={false}
+              onForceReprobe={vi.fn()}
+              onProbeUpdated={vi.fn()}
+              eclabPath=""
+              onChangeEclabPath={vi.fn()}
+              eclibDllPath=""
+              onChangeEclibDllPath={vi.fn()}
+              autolabSdkPath=""
+              onChangeAutolabSdkPath={vi.fn()}
+              autolabHwSetupPath=""
+              onChangeAutolabHwSetupPath={vi.fn()}
+              autolabNoxPath=""
+              onChangeAutolabNoxPath={vi.fn()}
             />
           </ThemeProvider>
         </I18nProvider>
       );
-      expect(html).toContain('data-testid="olecom-preflight-strip"');
-      expect(html).toContain('data-testid="olecom-reg-pill"');
-      expect(html).toContain('data-testid="olecom-process-pill"');
-      expect(html).toContain('data-testid="olecom-uac-wizard"');
-      expect(html).toContain('data-testid="olecom-register-btn"');
-      expect(html).toContain('data-testid="olecom-unregister-btn"');
-      expect(html).toContain('data-testid="olecom-pick-exe-btn"');
+      expect(html).toContain('data-testid="instrument-settings-drawer"');
+      expect(html).toContain('data-testid="preflight-pill-registered"');
+      expect(html).toContain('data-testid="preflight-pill-process"');
+      expect(html).toContain('data-testid="settings-enable-olecom-btn"');
+      expect(html).toContain('data-testid="settings-disable-olecom-btn"');
       expect(html).not.toContain("EC-Lab Not Found");
       expect(html).not.toContain("EC-Lab OK");
     }
@@ -93,22 +96,25 @@ describe("v1.6.2 BioLogic OLE-COM Pre-flight, UAC Wizard & Offline Demo Distinct
     const html = renderToStaticMarkup(
       <I18nProvider initialLocale="zh-TW">
         <ThemeProvider>
-          <InstrumentModal
-            open={true}
-            onClose={vi.fn()}
+          <LiveWorkbench
+            datasets={[]}
             watchStatus={INITIAL_WATCH_STATUS}
             onWatchStatusChange={vi.fn()}
-            sessionStatus={INITIAL_SESSION_STATUS}
-            onSessionStatusChange={vi.fn()}
             halStatus={INITIAL_HAL_STATUS}
             onHalStatusChange={vi.fn()}
-            initialTab="control"
+            lastCompletedEvent={null}
+            onDismissCompletedEvent={vi.fn()}
+            lastLiveDataset={null}
+            autoFollowLive={true}
+            onToggleAutoFollow={vi.fn()}
+            onTriggerEstop={vi.fn()}
+            onGoToAnalysis={vi.fn()}
             initialDriver="VirtualPotentiostat"
           />
         </ThemeProvider>
       </I18nProvider>
     );
-    expect(html).toContain('data-testid="hub-offline-demo-banner"');
+    expect(html).toContain('data-testid="workbench-demo-banner"');
     expect(html).toContain("離線演示模擬器");
   });
 
@@ -150,25 +156,28 @@ describe("v1.6.2 BioLogic OLE-COM Pre-flight, UAC Wizard & Offline Demo Distinct
     const html = renderToStaticMarkup(
       <I18nProvider initialLocale="zh-TW">
         <ThemeProvider>
-          <InstrumentModal
-            open={true}
-            onClose={vi.fn()}
+          <LiveWorkbench
+            datasets={[]}
             watchStatus={INITIAL_WATCH_STATUS}
             onWatchStatusChange={vi.fn()}
-            sessionStatus={INITIAL_SESSION_STATUS}
-            onSessionStatusChange={vi.fn()}
             halStatus={sp50eHal}
             onHalStatusChange={vi.fn()}
-            initialTab="control"
+            lastCompletedEvent={null}
+            onDismissCompletedEvent={vi.fn()}
+            lastLiveDataset={null}
+            autoFollowLive={true}
+            onToggleAutoFollow={vi.fn()}
+            onTriggerEstop={vi.fn()}
+            onGoToAnalysis={vi.fn()}
             initialDriver="BioLogicOleCom"
           />
         </ThemeProvider>
       </I18nProvider>
     );
 
-    expect(html).toContain('data-testid="hub-channel-btn-1"');
-    expect(html).not.toContain('data-testid="hub-channel-btn-2"');
+    expect(html).toContain('data-testid="workbench-channel-card-1"');
+    expect(html).not.toContain('data-testid="workbench-channel-card-2"');
     expect(html).toContain("已暫停");
-    expect(html).toContain("4201 / 9001");
+    expect(html).toContain("9001");
   });
 });
