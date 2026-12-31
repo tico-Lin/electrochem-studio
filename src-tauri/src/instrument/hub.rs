@@ -727,6 +727,37 @@ impl InstrumentHubManager {
     where
         F: Fn(HalStreamUpdate) + Send + Sync + 'static,
     {
+        self.start_sequence_with_options(
+            channel_id,
+            sequence,
+            workspace,
+            olecom_export_dir,
+            custom_file_prefix,
+            autolab_nox_path,
+            autolab_hw_setup_path,
+            false,
+            virtual_step_delay_ms,
+            on_update,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_sequence_with_options<F>(
+        &self,
+        channel_id: u32,
+        sequence: ExperimentSequence,
+        workspace: Arc<WorkspaceState>,
+        olecom_export_dir: Option<PathBuf>,
+        custom_file_prefix: Option<String>,
+        autolab_nox_path: Option<String>,
+        autolab_hw_setup_path: Option<String>,
+        allow_eis_override: bool,
+        virtual_step_delay_ms: u64,
+        on_update: F,
+    ) -> Result<HalHubStatus, String>
+    where
+        F: Fn(HalStreamUpdate) + Send + Sync + 'static,
+    {
         let (
             driver_kind,
             plugin_client,
@@ -742,13 +773,21 @@ impl InstrumentHubManager {
                 return Err("instErr.CONNECT_FIRST".to_string());
             }
             let estop_latched = guard.estop_latched;
+            // Only BioLogic OLE-COM allows letting EC-Lab perform final EIS hardware validation.
+            let effective_eis_override =
+                allow_eis_override && guard.driver_kind == Some(DriverKind::BioLogicOleCom);
             let Some(ref mut caps) = guard.capabilities else {
                 return Err("instErr.CONNECT_FIRST".to_string());
             };
             let Some(ch) = caps.channels.iter_mut().find(|c| c.channel_id == channel_id) else {
                 return Err(format!("instErr.CHANNEL_NOT_FOUND|Ch{channel_id}"));
             };
-            SafetyInterlock::enforce(ch, &sequence, estop_latched)?;
+            SafetyInterlock::enforce_with_options(
+                ch,
+                &sequence,
+                estop_latched,
+                effective_eis_override,
+            )?;
             let dev_idx_opt = ch.device_index;
             let hw_ch_idx_opt = ch.hardware_channel_index;
             let device_model_opt = ch.device_model.clone();

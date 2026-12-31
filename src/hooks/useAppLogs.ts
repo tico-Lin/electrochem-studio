@@ -4,7 +4,7 @@ import { backend, isTauriRuntime, pickLogSaveNative } from "../api/bridge";
 import type { LogEntry } from "../types/electrochem";
 
 export const MAX_FRONTEND_LOGS = 2000;
-export const APP_VERSION = "1.9.0";
+export const APP_VERSION = "1.9.1";
 
 /**
  * Format buffered logs + client environment + category timing telemetry into a copyable / exportable report.

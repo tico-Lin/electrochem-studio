@@ -62,10 +62,13 @@ import { InstrumentSettingsDrawer } from "./InstrumentSettingsDrawer";
 import { LiveMonitorPanel } from "./LiveMonitorPanel";
 import { StepParamEditor } from "./StepParamEditor";
 import {
+  COMMON_QUICK_TECHNIQUES,
   createDefaultStep,
   DEFAULT_RECIPE_PRESETS,
   evaluateClientSafetyPreflight,
   formatDurationHuman,
+  formatStepChainLabel,
+  presetTitleKey,
   RECIPE_CATEGORIES,
   type RecipeCategory,
   requiresEisTechnique,
@@ -87,6 +90,10 @@ export interface LiveWorkbenchProps {
   onToggleAutoFollow: () => void;
   onTriggerEstop: () => void;
   onGoToAnalysis: (datasetId: string | null) => void;
+  /** Controlled left control-column open state (synced with TopRibbon). */
+  leftOpen?: boolean;
+  /** Controlled left control-column toggle handler (synced with TopRibbon). */
+  onToggleLeft?: () => void;
   /** Optional test/caller override for environment probe snapshot. */
   probeOverride?: HalEnvironmentProbe;
   /** Optional test/caller override for initial driver selection. */
@@ -279,6 +286,8 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
   onToggleAutoFollow,
   onTriggerEstop,
   onGoToAnalysis,
+  leftOpen: controlledLeftOpen,
+  onToggleLeft: controlledOnToggleLeft,
   probeOverride,
   initialDriver,
   initialControlTab = "quick",
@@ -293,7 +302,14 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
   const [probe, setProbe] = useState<HalEnvironmentProbe>(probeOverride ?? DEFAULT_PROBE);
   const [probing, setProbing] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [focusMode, setFocusMode] = useState(false);
+  const [internalFocusMode, setInternalFocusMode] = useState(false);
+  const focusMode =
+    controlledLeftOpen !== undefined ? !controlledLeftOpen : internalFocusMode;
+  const toggleLeftSidebar = () => {
+    if (controlledOnToggleLeft) controlledOnToggleLeft();
+    else setInternalFocusMode((v) => !v);
+  };
+  const [allowEisOverride, setAllowEisOverride] = useState(false);
   const [leftWidth, setLeftWidth] = useState(352);
   const [recipeCategory, setRecipeCategory] = useState<RecipeCategory>("all");
   const [recipeSearch, setRecipeSearch] = useState("");
@@ -515,10 +531,28 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
     !probe.biologic.olecom_registered &&
     driverSel === "BioLogicOleCom";
 
+  const isOleComDriver = driverSel === "BioLogicOleCom";
+  const sequenceUsesEis = useMemo(
+    () => sequence.steps.some((s) => requiresEisTechnique(s.technique)),
+    [sequence.steps]
+  );
+  const showOleComEisOverride = Boolean(
+    isOleComDriver && activeChannel && !activeChannel.has_eis && sequenceUsesEis
+  );
+  const effectiveAllowEisOverride = isOleComDriver && allowEisOverride;
+
+  // Reset manual EIS override whenever active channel or driver changes.
+  useEffect(() => {
+    setAllowEisOverride(false);
+  }, [activeChannel?.channel_id, driverSel]);
+
   // Client-side safety preflight check
   const safetyReport = useMemo(
-    () => evaluateClientSafetyPreflight(activeChannel, sequence, halStatus.estop_latched),
-    [activeChannel, sequence, halStatus.estop_latched]
+    () =>
+      evaluateClientSafetyPreflight(activeChannel, sequence, halStatus.estop_latched, {
+        allowEisOverride: effectiveAllowEisOverride,
+      }),
+    [activeChannel, sequence, halStatus.estop_latched, effectiveAllowEisOverride]
   );
 
   // Handlers
@@ -578,6 +612,7 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
         autolabNoxPath: autolabNoxPath.trim() || null,
         autolabHwSetupPath: autolabHwSetupPath.trim() || null,
         customFilePrefix: customFilePrefix.trim() || null,
+        allowEisOverride: effectiveAllowEisOverride,
       });
       onHalStatusChange(st);
       backend.watchFolderStatus().then(onWatchStatusChange).catch(() => {});
@@ -705,13 +740,18 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
     return DEFAULT_RECIPE_PRESETS.filter((preset) => {
       if (recipeCategory !== "all" && preset.category !== recipeCategory) return false;
       if (!q) return true;
+      const key = presetTitleKey(preset.preset_id);
+      const localName = key ? t(key as TranslationKey) : preset.name;
+      const chainLabel = formatStepChainLabel(preset.steps);
       return (
+        localName.toLowerCase().includes(q) ||
         preset.name.toLowerCase().includes(q) ||
         preset.description.toLowerCase().includes(q) ||
+        chainLabel.toLowerCase().includes(q) ||
         preset.steps.some((s) => s.technique.toLowerCase().includes(q))
       );
     });
-  }, [recipeCategory, recipeSearch]);
+  }, [recipeCategory, recipeSearch, t]);
 
   const updateStep = (idx: number, next: ExperimentStep) => {
     setSequence((prev) => ({
@@ -968,7 +1008,7 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
           <button
             type="button"
             data-testid="workbench-focus-toggle-btn"
-            onClick={() => setFocusMode((v) => !v)}
+            onClick={toggleLeftSidebar}
             className={`ec-btn !py-1 !px-2 !text-xs ${focusMode ? "ec-btn-primary" : ""}`}
             title={focusMode ? t("workbench.focusModeExit") : t("workbench.focusModeEnter")}
           >
@@ -1328,18 +1368,21 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
 
                   {controlTab === "quick" && (
                     <div className="space-y-3">
-                      {/* 4 Big Crisp Technique Buttons */}
+                      {/* 6 Clear Single-Technique Buttons (Localized Name + Abbreviation) */}
                       <div
                         data-testid="workbench-common-techniques"
                         className="grid grid-cols-2 gap-1.5"
                       >
-                        {(["OCV", "CV", "GCD", "PEIS"] as const).map((tech) => {
+                        {COMMON_QUICK_TECHNIQUES.map((item) => {
+                          const { technique: tech, labelKey } = item;
                           const active =
                             sequence.steps.length === 1 && sequence.steps[0].technique === tech;
-                          const eisBlocked =
+                          const eisFlagFalse =
                             requiresEisTechnique(tech) &&
                             activeChannel !== null &&
                             !activeChannel.has_eis;
+                          // Only hard-disable EIS on non-OLE-COM drivers; OLE-COM shows a yellow warning + override option.
+                          const eisBlocked = eisFlagFalse && !isOleComDriver;
                           return (
                             <button
                               key={tech}
@@ -1348,8 +1391,8 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                               disabled={eisBlocked}
                               onClick={() =>
                                 setSequence({
-                                  schema_version: "1.9.0",
-                                  name: tech,
+                                  schema_version: "1.9.1",
+                                  name: t(labelKey as TranslationKey),
                                   description: "",
                                   preset_id: null,
                                   category: "basic",
@@ -1357,12 +1400,16 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                                   created_at_iso8601: "",
                                 })
                               }
-                              title={eisBlocked ? t("workbench.noEisWarning") : undefined}
-                              className={`ec-btn !py-2.5 !text-xs font-mono font-semibold justify-center disabled:opacity-35 ${
+                              title={
+                                eisFlagFalse
+                                  ? t("workbench.noEisWarning")
+                                  : t(labelKey as TranslationKey)
+                              }
+                              className={`ec-btn !py-2 !px-2 !text-[11px] font-medium justify-center text-center leading-tight disabled:opacity-35 ${
                                 active ? "ec-btn-primary" : ""
                               }`}
                             >
-                              {tech}
+                              <span className="truncate">{t(labelKey as TranslationKey)}</span>
                             </button>
                           );
                         })}
@@ -1388,10 +1435,11 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                         </div>
                       )}
 
-                      {/* Collapsible Classic Recipe Library (quiet by default) */}
+                      {/* Collapsible Experiment Templates (full 4-locale titles + step chain subtitle) */}
                       <div className="pt-0.5">
                         <button
                           type="button"
+                          data-testid="workbench-recipe-library-toggle"
                           onClick={() => setShowRecipeLibrary((v) => !v)}
                           className="ec-btn ec-btn-ghost w-full justify-between !px-1 !py-1 !text-[11px]"
                           style={{ color: "var(--ec-text-muted)" }}
@@ -1444,25 +1492,40 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                                 className="ec-input w-full !pl-6 !py-1 !text-[11px]"
                               />
                             </div>
-                            <div className="grid grid-cols-1 gap-1 max-h-44 overflow-y-auto">
-                              {filteredPresets.map((preset) => (
-                                <button
-                                  key={preset.preset_id}
-                                  type="button"
-                                  onClick={() =>
-                                    setSequence({
-                                      ...preset,
-                                      steps: preset.steps.map((s) => ({ ...s })),
-                                    })
-                                  }
-                                  className={`ec-btn !py-1 !px-2 !text-[10px] justify-start truncate ${
-                                    sequence.preset_id === preset.preset_id ? "ec-btn-primary" : ""
-                                  }`}
-                                  title={preset.description}
-                                >
-                                  <span className="truncate">{preset.name}</span>
-                                </button>
-                              ))}
+                            <div
+                              data-testid="workbench-recipe-list"
+                              className="grid grid-cols-1 gap-1 max-h-52 overflow-y-auto"
+                            >
+                              {filteredPresets.map((preset) => {
+                                const key = presetTitleKey(preset.preset_id);
+                                const localTitle = key ? t(key as TranslationKey) : preset.name;
+                                const chainLabel = formatStepChainLabel(preset.steps);
+                                return (
+                                  <button
+                                    key={preset.preset_id}
+                                    type="button"
+                                    data-testid={`workbench-recipe-${preset.preset_id}`}
+                                    onClick={() =>
+                                      setSequence({
+                                        ...preset,
+                                        name: localTitle,
+                                        steps: preset.steps.map((s) => ({ ...s })),
+                                      })
+                                    }
+                                    className={`ec-btn !py-1.5 !px-2.5 flex-col !items-start !gap-0.5 text-left ${
+                                      sequence.preset_id === preset.preset_id ? "ec-btn-primary" : ""
+                                    }`}
+                                    title={`${localTitle} (${chainLabel})`}
+                                  >
+                                    <span className="text-[11px] font-medium truncate w-full">
+                                      {localTitle}
+                                    </span>
+                                    <span className="text-[9px] font-mono opacity-75 truncate w-full">
+                                      {chainLabel}
+                                    </span>
+                                  </button>
+                                );
+                              })}
                             </div>
                           </div>
                         )}
@@ -1519,10 +1582,11 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                           const q = recipeSearch.trim().toLowerCase();
                           return !q || tech.toLowerCase().includes(q);
                         }).map((tech) => {
-                          const eisBlocked =
+                          const eisFlagFalse =
                             requiresEisTechnique(tech) &&
                             activeChannel !== null &&
                             !activeChannel.has_eis;
+                          const eisBlocked = eisFlagFalse && !isOleComDriver;
                           const active =
                             sequence.steps.length === 1 && sequence.steps[0].technique === tech;
                           return (
@@ -1532,7 +1596,7 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                               disabled={eisBlocked}
                               onClick={() =>
                                 setSequence({
-                                  schema_version: "1.9.0",
+                                  schema_version: "1.9.1",
                                   name: tech,
                                   description: "",
                                   preset_id: null,
@@ -1541,7 +1605,7 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                                   created_at_iso8601: "",
                                 })
                               }
-                              title={eisBlocked ? t("workbench.noEisWarning") : tech}
+                              title={eisFlagFalse ? t("workbench.noEisWarning") : tech}
                               className={`ec-btn !py-1 !px-2 !text-[10px] font-mono disabled:opacity-35 ${
                                 active ? "ec-btn-primary" : ""
                               }`}
@@ -1650,10 +1714,11 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
 
                       <div className="flex flex-wrap gap-1">
                         {STEP_TECHNIQUES.map((tech) => {
-                          const eisBlocked =
+                          const eisFlagFalse =
                             requiresEisTechnique(tech) &&
                             activeChannel !== null &&
                             !activeChannel.has_eis;
+                          const eisBlocked = eisFlagFalse && !isOleComDriver;
                           return (
                             <button
                               key={tech}
@@ -1670,7 +1735,7 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                                   steps: [...prev.steps, createDefaultStep(tech)],
                                 }));
                               }}
-                              title={eisBlocked ? t("workbench.noEisWarning") : t("workbench.addStep")}
+                              title={eisFlagFalse ? t("workbench.noEisWarning") : t("workbench.addStep")}
                               className="ec-btn !py-0.5 !px-1.5 !text-[10px] disabled:opacity-35"
                             >
                               <Plus size={10} />
@@ -1747,6 +1812,29 @@ export const LiveWorkbench: React.FC<LiveWorkbenchProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {showOleComEisOverride && (
+                  <label
+                    data-testid="workbench-eis-override-box"
+                    className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[10px] leading-snug cursor-pointer"
+                    style={{
+                      backgroundColor: "rgba(245, 158, 11, 0.14)",
+                      color: "var(--ec-warning)",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      data-testid="workbench-eis-override-checkbox"
+                      checked={allowEisOverride}
+                      onChange={(e) => setAllowEisOverride(e.target.checked)}
+                      className="mt-0.5 shrink-0"
+                    />
+                    <span>
+                      <strong className="block">{t("workbench.eisOverrideHint")}</strong>
+                      <span>{t("workbench.allowEisOverride")}</span>
+                    </span>
+                  </label>
+                )}
 
                 <div className="flex items-center justify-between text-[10px]">
                   <span

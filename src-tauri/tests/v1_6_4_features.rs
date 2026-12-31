@@ -35,7 +35,7 @@ fn sp50e_real_78020_plus_15_empty_slots_returns_single_idle_dc_channel_and_passe
                 channel_index: plugged[0].0,
                 channel_serial: Some(plugged[0].1.clone()),
                 status_code: Some(0),     // Stop -> Idle
-                eis_code: Some(1),        // DC Only (No EIS)
+                eis_code: Some(0),        // 0 = DC Only (No EIS)
                 connection_code: Some(0), // Ok
             }],
         }],
@@ -81,7 +81,7 @@ fn sp50e_real_78020_plus_15_empty_slots_returns_single_idle_dc_channel_and_passe
         report.violations
     );
 
-    // PEIS must still be blocked on DC-only SP-50e.
+    // PEIS must be blocked by default when eis_code == 0, and allowed with explicit OLE-COM override.
     let peis_seq = ExperimentSequence {
         schema_version: RECIPE_SCHEMA_VERSION.to_string(),
         name: "PEIS".to_string(),
@@ -105,6 +105,54 @@ fn sp50e_real_78020_plus_15_empty_slots_returns_single_idle_dc_channel_and_passe
         .violations
         .iter()
         .any(|v| v.code == "instErr.SAFETY_EIS_UNSUPPORTED"));
+
+    let override_report =
+        SafetyInterlock::preflight_check_with_options(ch, &peis_seq, false, true);
+    assert!(
+        override_report.ok,
+        "Explicit OLE-COM EIS override must pass preflight; got {:?}",
+        override_report.violations
+    );
+
+    // E-STOP must still block even when EIS override is enabled.
+    let estop_report =
+        SafetyInterlock::preflight_check_with_options(ch, &peis_seq, true, true);
+    assert!(!estop_report.ok);
+    assert!(estop_report
+        .violations
+        .iter()
+        .any(|v| v.code == "instErr.ESTOP_ACTIVE"));
+}
+
+#[test]
+fn sp50e_real_eis_code_one_is_detected_as_eis_capable() {
+    let payload = OleComDiscoveryPayload {
+        ok: true,
+        error: None,
+        devices: vec![OleComDiscoveredDevice {
+            device_index: 0,
+            device_type: Some("SP-50e".to_string()),
+            device_serial: None,
+            is_online: true,
+            channels: vec![OleComDiscoveredChannel {
+                channel_index: 0,
+                channel_serial: Some("78020".to_string()),
+                status_code: Some(0),
+                eis_code: Some(1), // Verified real SP-50e SN 78020: idx3_eis=1
+                connection_code: Some(0),
+            }],
+        }],
+    };
+    let caps = build_olecom_capabilities_from_discovery(&payload).unwrap();
+    assert_eq!(caps.channels.len(), 1);
+    assert!(
+        caps.channels[0].has_eis,
+        "Real SP-50e reporting MeasureStatus[3]=1 MUST be detected as has_eis=true"
+    );
+    assert_eq!(caps.channels[0].state, InstrumentState::Idle);
+    assert!(electrochem_studio_lib::instrument::biologic_bridge::parse_measure_status_has_eis(None));
+    assert!(!electrochem_studio_lib::instrument::biologic_bridge::parse_measure_status_has_eis(Some(0)));
+    assert!(electrochem_studio_lib::instrument::biologic_bridge::parse_measure_status_has_eis(Some(1)));
 }
 
 #[test]

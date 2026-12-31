@@ -23,7 +23,7 @@ fn olecom_discovery_single_channel_sp50e_returns_exact_one_channel() {
                 channel_index: 0,
                 channel_serial: Some("9001".to_string()),
                 status_code: Some(0), // Stop -> Idle
-                eis_code: Some(0),    // 0 = EIS capable
+                eis_code: Some(1),    // 1 = EIS capable (verified on real SP-50e SN 78020)
                 connection_code: Some(0),
             }],
         }],
@@ -61,14 +61,14 @@ fn olecom_discovery_multi_device_status_mapping_running_stopped_paused_disconnec
                         channel_index: 0,
                         channel_serial: Some("2001".to_string()),
                         status_code: Some(1), // Run
-                        eis_code: Some(0),    // EIS
+                        eis_code: Some(1),    // 1 = EIS capable
                         connection_code: Some(0),
                     },
                     OleComDiscoveredChannel {
                         channel_index: 1,
                         channel_serial: Some("2002".to_string()),
                         status_code: Some(2), // Pause
-                        eis_code: Some(1),    // No EIS
+                        eis_code: Some(0),    // 0 = No EIS
                         connection_code: Some(0),
                     },
                 ],

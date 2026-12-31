@@ -28,11 +28,13 @@ export const WelcomeEmptyState: React.FC<WelcomeEmptyStateProps> = ({
       style={{ backgroundColor: "var(--ec-bg)" }}
     >
       <div className="max-w-3xl w-full space-y-8">
-        <div className="text-center space-y-2">
-          <h1 className="text-2xl font-semibold tracking-tight">{t("welcome.title")}</h1>
-          <p className="text-sm max-w-xl mx-auto" style={{ color: "var(--ec-text-muted)" }}>
-            {t("welcome.subtitle")}
-          </p>
+        <div className="text-center space-y-1.5">
+          <h1 className="text-xl font-semibold tracking-tight">{t("welcome.title")}</h1>
+          {t("welcome.subtitle").trim() && (
+            <p className="text-xs max-w-xl mx-auto" style={{ color: "var(--ec-text-muted)" }}>
+              {t("welcome.subtitle")}
+            </p>
+          )}
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

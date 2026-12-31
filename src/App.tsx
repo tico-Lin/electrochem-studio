@@ -47,9 +47,10 @@ export const App: React.FC = () => {
   // Top-level workspace mode: Analysis Studio vs Independent Full-Page Live Workbench
   const [workspaceView, setWorkspaceView] = useState<WorkspaceViewMode>("analysis");
 
-  // Desktop collapsible panels + right-panel 2-tab switcher (Analysis & Params | Style & Export)
-  const [leftOpen, setLeftOpen] = useState(true);
-  const [rightOpen, setRightOpen] = useState(true);
+  // Desktop collapsible panels — strictly independent per workspace tab
+  const [analysisLeftOpen, setAnalysisLeftOpen] = useState(true);
+  const [analysisRightOpen, setAnalysisRightOpen] = useState(true);
+  const [liveLeftOpen, setLiveLeftOpen] = useState(true);
   const [rightTab, setRightTab] = useState<RightPanelTab>("analyze");
   const [mobileTab, setMobileTab] = useState<MobileTab>("plot");
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -215,10 +216,16 @@ export const App: React.FC = () => {
         latestVersion={updater.checkResult?.latest_version ?? null}
         currentVersion={updater.settings.current_version}
         onOpenUpdater={() => setUpdaterModalOpen(true)}
-        leftOpen={leftOpen}
-        rightOpen={rightOpen}
-        onToggleLeft={() => setLeftOpen((v) => !v)}
-        onToggleRight={() => setRightOpen((v) => !v)}
+        leftOpen={workspaceView === "live" ? liveLeftOpen : analysisLeftOpen}
+        rightOpen={analysisRightOpen}
+        onToggleLeft={() => {
+          if (workspaceView === "live") {
+            setLiveLeftOpen((v) => !v);
+          } else {
+            setAnalysisLeftOpen((v) => !v);
+          }
+        }}
+        onToggleRight={() => setAnalysisRightOpen((v) => !v)}
         hasActiveDataset={ws.activeDataset !== null}
       />
 
@@ -365,6 +372,8 @@ export const App: React.FC = () => {
             }
             setWorkspaceView("analysis");
           }}
+          leftOpen={liveLeftOpen}
+          onToggleLeft={() => setLiveLeftOpen((v) => !v)}
         />
       )}
 
@@ -381,10 +390,11 @@ export const App: React.FC = () => {
         <>
         {/* Zone 2: Collapsible Left Project Explorer */}
         <div
+          data-testid="analysis-left-sidebar"
           className={`${
             mobileTab === "files" ? "flex w-full" : "hidden"
           } md:flex flex-col shrink-0 transition-all overflow-hidden ${
-            leftOpen ? "md:w-64 lg:w-72" : "md:w-0 md:hidden"
+            analysisLeftOpen ? "md:w-64 lg:w-72" : "md:w-0 md:hidden"
           }`}
         >
           <ProjectExplorer
@@ -490,7 +500,7 @@ export const App: React.FC = () => {
           className={`${
             mobileTab === "analyze" || mobileTab === "inspect" ? "flex w-full" : "hidden"
           } md:flex flex-col ec-panel border-l shrink-0 overflow-hidden ${
-            rightOpen ? "md:w-80 lg:w-96" : "md:w-0 md:hidden"
+            analysisRightOpen ? "md:w-80 lg:w-96" : "md:w-0 md:hidden"
           }`}
           style={{ borderColor: "var(--ec-border-subtle)" }}
         >

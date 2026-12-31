@@ -1671,7 +1671,7 @@ pub struct OleComDiscoveredChannel {
     /// EC-Lab `MeasureStatus[0]`: 0=Stop, 1=Run, 2=Pause, 3=Sync, 4/5=Stop_rec, 6=Pause_rec.
     #[serde(default)]
     pub status_code: Option<i32>,
-    /// EC-Lab `MeasureStatus[3]`: 0=EIS capable, 1=No EIS.
+    /// EC-Lab `MeasureStatus[3]`: 1=EIS capable, 0=No EIS (`None` = unknown, let EC-Lab verify).
     #[serde(default)]
     pub eis_code: Option<i32>,
     /// EC-Lab `MeasureStatus[31]`: 0=Ok, 1=Disconnected.
@@ -1700,6 +1700,13 @@ pub struct OleComDiscoveryPayload {
     pub error: Option<String>,
     #[serde(default)]
     pub devices: Vec<OleComDiscoveredDevice>,
+}
+
+/// Interpret EC-Lab `MeasureStatus[3]` EIS capability flag.
+/// Verified on real BioLogic SP-50e (SN 78020) + EC-Lab 11.61:
+/// `Some(1)` = EIS capable, `Some(0)` = No EIS, `None` = unknown (do not falsely lock out).
+pub fn parse_measure_status_has_eis(eis_code: Option<i32>) -> bool {
+    eis_code != Some(0)
 }
 
 /// Convert a real EC-Lab OLE-COM discovery payload into `DeviceCapabilities`.
@@ -1785,8 +1792,8 @@ pub fn build_olecom_capabilities_from_discovery(
                 }
             }
 
-            // MeasureStatus[3]: 0 = EIS, 1 = No EIS
-            let has_eis = ch.eis_code != Some(1);
+            // Real SP-50e (SN 78020) with EIS reports MeasureStatus[3] == 1.
+            let has_eis = parse_measure_status_has_eis(ch.eis_code);
 
             channels.push(ChannelCapabilities {
                 channel_id: next_ui_id,
@@ -2905,6 +2912,23 @@ pub fn query_biologic_olecom_capabilities(
                                 },
                             );
                         }
+                    }
+                    if let Ok(ci_res) = sess.invoke_method(
+                        "GetChannelInfos",
+                        &[
+                            olecom_native::ComInArg::Int(dev_idx as i32),
+                            olecom_native::ComInArg::Int(ch_idx as i32),
+                        ],
+                    ) {
+                        let _ = crate::logger::log_debug(
+                            crate::logger::LogCategory::Instrument,
+                            None,
+                            format!(
+                                "OLE-COM GetChannelInfos(dev={dev_idx}, ch={ch_idx}, sn={sn_str}): retval={:?}, out={:?}",
+                                ci_res.retval, ci_res.out_args
+                            ),
+                            None,
+                        );
                     }
                     ch_list.push(OleComDiscoveredChannel {
                         channel_index: ch_idx,

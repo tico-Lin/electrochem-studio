@@ -595,6 +595,7 @@ export const backend = {
     autolabNoxPath?: string | null;
     autolabHwSetupPath?: string | null;
     customFilePrefix?: string | null;
+    allowEisOverride?: boolean;
   }): Promise<HalHubStatus> =>
     invoke("hal_start_sequence_cmd", {
       channelId: opts.channelId,
@@ -603,6 +604,7 @@ export const backend = {
       autolabNoxPath: opts.autolabNoxPath ?? null,
       autolabHwSetupPath: opts.autolabHwSetupPath ?? null,
       customFilePrefix: opts.customFilePrefix ?? null,
+      allowEisOverride: opts.allowEisOverride ?? false,
     }),
 
   halStopChannel: (channelId: number): Promise<HalHubStatus> =>

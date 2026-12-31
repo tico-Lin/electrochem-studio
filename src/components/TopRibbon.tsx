@@ -84,7 +84,7 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
   onTriggerEstop,
   updateAvailable = false,
   latestVersion = null,
-  currentVersion = "1.9.0",
+  currentVersion = "1.9.1",
   onOpenUpdater,
   leftOpen,
   rightOpen,
@@ -116,10 +116,13 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
     };
   }, [menuOpen]);
 
-  const showGlobalEstop = Boolean(
-    onTriggerEstop && (halConnected || halAnyRunning || estopLatched)
-  );
   const isLiveMode = workspaceView === "live";
+  // LiveWorkbench renders its own single E-STOP button inside the Live toolbar.
+  // TopRibbon only surfaces the global E-STOP while browsing the Analysis tab with active hardware.
+  const showGlobalEstop = Boolean(
+    !isLiveMode && onTriggerEstop && (halConnected || halAnyRunning || estopLatched)
+  );
+  const showLeftToggle = isLiveMode || hasActiveDataset;
 
   return (
     <header
@@ -127,15 +130,22 @@ export const TopRibbon: React.FC<TopRibbonProps> = ({
       className="ec-panel grid grid-cols-[auto_1fr_auto] items-center gap-3 border-b px-3 select-none shrink-0"
       style={{ height: 46, borderColor: "var(--ec-border-subtle)" }}
     >
-      {/* Left: Brand mark + Primary segmented pill */}
+      {/* Left: Sidebar toggle (per-tab independent) + Brand mark + Primary segmented pill */}
       <div className="flex items-center gap-2 min-w-0">
-        {!isLiveMode && (
+        {showLeftToggle && (
           <button
             type="button"
+            data-testid="ribbon-toggle-left-btn"
             onClick={onToggleLeft}
             className="ec-btn ec-btn-ghost hidden md:inline-flex !p-1.5"
             style={{ color: leftOpen ? "var(--ec-text)" : "var(--ec-text-muted)" }}
-            title={t("explorer.title")}
+            title={
+              isLiveMode
+                ? leftOpen
+                  ? t("workbench.focusModeEnter")
+                  : t("workbench.focusModeExit")
+                : t("explorer.title")
+            }
             aria-pressed={leftOpen}
           >
             <PanelLeft size={15} />

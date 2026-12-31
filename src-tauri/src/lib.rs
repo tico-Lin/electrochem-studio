@@ -1658,6 +1658,7 @@ mod tauri_commands {
         custom_file_prefix: Option<String>,
         autolab_nox_path: Option<String>,
         autolab_hw_setup_path: Option<String>,
+        allow_eis_override: Option<bool>,
         app: AppHandle,
         state: State<'_, Arc<WorkspaceState>>,
         watcher: State<'_, Arc<WatchFolderManager>>,
@@ -1674,7 +1675,7 @@ mod tauri_commands {
 
             let app_stream = app.clone();
             let ws_start = Arc::clone(&ws);
-            let st = h.start_sequence_with_prefix(
+            let st = h.start_sequence_with_options(
                 channel_id,
                 sequence,
                 ws_start,
@@ -1682,6 +1683,7 @@ mod tauri_commands {
                 custom_file_prefix,
                 autolab_nox_path,
                 autolab_hw_setup_path,
+                allow_eis_override.unwrap_or(false),
                 18,
                 move |update| {
                     let _ = app_stream.emit("hal-stream-update", &update);

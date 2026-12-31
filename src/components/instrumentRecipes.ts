@@ -6,7 +6,7 @@ import type {
   SafetyViolation,
 } from "../types/electrochem";
 
-export const RECIPE_SCHEMA_VERSION = "1.8.0";
+export const RECIPE_SCHEMA_VERSION = "1.9.1";
 
 export type RecipeCategory = "all" | "basic" | "storage" | "impedance" | "catalysis";
 
@@ -38,6 +38,83 @@ export const STEP_TECHNIQUES: ExperimentStep["technique"][] = [
   "WAIT",
   "CUSTOM_MPS",
 ];
+
+export interface CommonQuickTechniqueDef {
+  technique: ExperimentStep["technique"];
+  shortLabel: string;
+  labelKey: string;
+}
+
+export const COMMON_QUICK_TECHNIQUES: CommonQuickTechniqueDef[] = [
+  { technique: "OCV", shortLabel: "OCV", labelKey: "workbench.quick.ocv" },
+  { technique: "CV", shortLabel: "CV", labelKey: "workbench.quick.cv" },
+  { technique: "GCD", shortLabel: "GCD", labelKey: "workbench.quick.gcd" },
+  { technique: "PEIS", shortLabel: "PEIS", labelKey: "workbench.quick.peis" },
+  { technique: "LSV", shortLabel: "LSV", labelKey: "workbench.quick.lsv" },
+  { technique: "MODULO_BAT", shortLabel: "Modulo Bat", labelKey: "workbench.quick.moduloBat" },
+];
+
+export function formatTechniqueShort(tech: ExperimentStep["technique"]): string {
+  switch (tech) {
+    case "MODULO_BAT":
+      return "Modulo Bat";
+    case "MOTT_SCHOTTKY":
+      return "Mott-Schottky";
+    case "CUSTOM_MPS":
+      return ".mps";
+    case "TAFEL":
+      return "Tafel";
+    case "WAIT":
+      return "Wait";
+    default:
+      return tech;
+  }
+}
+
+export function formatStepChainLabel(steps: ExperimentStep[]): string {
+  if (steps.length === 0) return "";
+  const out: string[] = [];
+  for (const s of steps) {
+    const label = formatTechniqueShort(s.technique);
+    if (out.length === 0 || out[out.length - 1] !== label) {
+      out.push(label);
+    }
+  }
+  return out.join(" → ");
+}
+
+export function presetTitleKey(presetId: string | null | undefined): string | null {
+  switch (presetId) {
+    case "ocv_rest":
+      return "hub.recipe.ocv_rest";
+    case "supercap_cv":
+      return "hub.recipe.supercap_cv";
+    case "zir_cv_chain":
+      return "hub.recipe.zir_cv_chain";
+    case "battery_gcd":
+      return "hub.recipe.battery_gcd";
+    case "battery_rate":
+      return "hub.recipe.battery_rate";
+    case "peis_mb_peis":
+      return "hub.recipe.peis_mb_peis";
+    case "ocv_gitt":
+      return "hub.recipe.ocv_gitt";
+    case "standard_peis":
+      return "hub.recipe.standard_peis";
+    case "ocv_mott_schottky":
+      return "hub.recipe.ocv_mott_schottky";
+    case "ocv_lsv_peis":
+      return "hub.recipe.ocv_lsv_peis";
+    case "catalysis_lsv":
+      return "hub.recipe.catalysis_lsv";
+    case "ocv_tafel":
+      return "hub.recipe.ocv_tafel";
+    case "analytical_dpv":
+      return "hub.recipe.analytical_dpv";
+    default:
+      return null;
+  }
+}
 
 export const I_RANGE_OPTIONS: string[] = [
   "Auto",
@@ -695,10 +772,12 @@ function stepPeakCurrentA(step: ExperimentStep): number | null {
 export function evaluateClientSafetyPreflight(
   channel: ChannelCapabilities | null,
   sequence: ExperimentSequence,
-  estopLatched: boolean
+  estopLatched: boolean,
+  options?: { allowEisOverride?: boolean }
 ): SafetyCheckReport {
   const est = sequence.steps.reduce((acc, s) => acc + estimateStepDurationSec(s), 0);
   const violations: SafetyViolation[] = [];
+  const allowEisOverride = Boolean(options?.allowEisOverride);
 
   if (estopLatched) {
     violations.push({
@@ -741,7 +820,7 @@ export function evaluateClientSafetyPreflight(
       return;
     }
 
-    if (requiresEisTechnique(step.technique) && !channel.has_eis) {
+    if (requiresEisTechnique(step.technique) && !channel.has_eis && !allowEisOverride) {
       violations.push({
         step_index: idx,
         code: "instErr.SAFETY_EIS_UNSUPPORTED",

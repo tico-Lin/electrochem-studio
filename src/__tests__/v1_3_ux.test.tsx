@@ -88,7 +88,7 @@ describe("v1.3.0 Single-Source JSON i18n & Zero Hardcoded English Check", () => 
         </ThemeProvider>
       </I18nProvider>
     );
-    expect(themeHtml).toContain("自訂主題視覺工作室");
+    expect(themeHtml).toContain("主題設定");
     expect(themeHtml).not.toContain("JSON preset generated below");
     expect(themeHtml).not.toContain("Invalid preset JSON");
 

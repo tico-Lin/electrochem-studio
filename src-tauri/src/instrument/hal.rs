@@ -781,6 +781,18 @@ impl SafetyInterlock {
         sequence: &ExperimentSequence,
         estop_latched: bool,
     ) -> SafetyCheckReport {
+        Self::preflight_check_with_options(channel, sequence, estop_latched, false)
+    }
+
+    /// Run safety preflight checks; when `allow_eis_override` is true (restricted to
+    /// BioLogic OLE-COM mode by the hub), `has_eis == false` is downgraded so EC-Lab
+    /// performs the final hardware validation instead of locking out real EIS units.
+    pub fn preflight_check_with_options(
+        channel: &ChannelCapabilities,
+        sequence: &ExperimentSequence,
+        estop_latched: bool,
+        allow_eis_override: bool,
+    ) -> SafetyCheckReport {
         let mut violations = Vec::new();
         let est = sequence.estimated_total_duration_s();
 
@@ -830,7 +842,7 @@ impl SafetyInterlock {
                 });
             }
 
-            if step.requires_eis() && !channel.has_eis {
+            if step.requires_eis() && !channel.has_eis && !allow_eis_override {
                 violations.push(SafetyViolation {
                     step_index: Some(idx),
                     code: "instErr.SAFETY_EIS_UNSUPPORTED".to_string(),
@@ -908,7 +920,17 @@ impl SafetyInterlock {
         sequence: &ExperimentSequence,
         estop_latched: bool,
     ) -> std::result::Result<(), String> {
-        let report = Self::preflight_check(channel, sequence, estop_latched);
+        Self::enforce_with_options(channel, sequence, estop_latched, false)
+    }
+
+    pub fn enforce_with_options(
+        channel: &ChannelCapabilities,
+        sequence: &ExperimentSequence,
+        estop_latched: bool,
+        allow_eis_override: bool,
+    ) -> std::result::Result<(), String> {
+        let report =
+            Self::preflight_check_with_options(channel, sequence, estop_latched, allow_eis_override);
         if report.ok {
             Ok(())
         } else {
